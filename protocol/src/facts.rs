@@ -126,15 +126,15 @@ pub fn schedule_facts_with_params(
     let mut findings = Vec::new();
     findings.extend(main_address_findings(tx.main()));
     findings.extend(addr_version_findings(&tx.addrs()));
-    if let Some(gas_max) = wire_gas_max(tx) {
-        if let Some(note) = gas_max_finding_with_params(params, tx.ty(), gas_max) {
-            findings.push(note);
-        }
+    if let Some(gas_max) = wire_gas_max(tx)
+        && let Some(note) = gas_max_finding_with_params(params, tx.ty(), gas_max)
+    {
+        findings.push(note);
     }
-    if let Some(ano_mark) = wire_ano_mark(tx) {
-        if let Some(note) = ano_mark_finding(tx.ty(), ano_mark) {
-            findings.push(note);
-        }
+    if let Some(ano_mark) = wire_ano_mark(tx)
+        && let Some(note) = ano_mark_finding(tx.ty(), ano_mark)
+    {
+        findings.push(note);
     }
     if let Some(height) = height {
         if let Some(note) = type1_deprecated_finding_with_params(params, tx.ty(), height) {
@@ -144,10 +144,10 @@ pub fn schedule_facts_with_params(
             findings.push(note);
         }
     }
-    if let Some(flags) = flags {
-        if let Some(note) = activation_finding(tx.ty(), tx.required_flags(), flags) {
-            findings.push(note);
-        }
+    if let Some(flags) = flags
+        && let Some(note) = activation_finding(tx.ty(), tx.required_flags(), flags)
+    {
+        findings.push(note);
     }
     ScheduleFacts { findings }
 }

@@ -3,7 +3,7 @@
 
 use base::{
     MemDB, PERSIST_KEY_ROOT_HASH, PERSIST_KEY_ROOT_HEIGHT, PkgOrigin, STATE_DECODE_FAILED_CODE,
-    STATE_READ_FAILED_CODE,
+    STATE_READ_FAILED_CODE, StoreForEach,
 };
 use field::Hash;
 use sys::{Rerr, Ret};
@@ -205,7 +205,7 @@ impl MemDB for RootBatch<'_> {
         writes + 2
     }
 
-    fn for_each(&self, each: &mut dyn FnMut(&[u8], Option<&[u8]>)) {
+    fn for_each(&self, each: &mut StoreForEach<'_>) {
         // Oldest first, so a key written by several blocks keeps last-write-wins.
         for chunk in &self.job.chain {
             if let Some(writes) = chunk.frozen_state() {

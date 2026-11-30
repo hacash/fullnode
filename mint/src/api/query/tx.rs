@@ -19,6 +19,8 @@ fn contract_address_field(tx: &dyn base::TransactionSign) -> Option<String> {
     None
 }
 
+// P1 exception (clippy::too_many_arguments): pass-through of mint query/API parameters
+#[allow(clippy::too_many_arguments)]
 fn basic_json_with_contract_address(
     tx: &dyn base::TransactionSign,
     block: Option<&dyn base::Block>,

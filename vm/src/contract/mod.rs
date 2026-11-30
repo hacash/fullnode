@@ -285,10 +285,7 @@ fn check_rv64im_pmdf(pmdf: &FuncArgvTypes) -> VmrtErr {
     match params.as_slice() {
         [] | [crate::ValueTy::Bytes] => {}
         _ => {
-            return itr_err_fmt!(
-                ContractError,
-                "calc pmdf params must be empty or one bytes"
-            );
+            return itr_err_fmt!(ContractError, "calc pmdf params must be empty or one bytes");
         }
     }
     match pmdf.output_type().map_ire(ContractError)? {
@@ -297,7 +294,7 @@ fn check_rv64im_pmdf(pmdf: &FuncArgvTypes) -> VmrtErr {
     }
 }
 
-fn list_replace<T>(list: &mut Vec<T>, idx: usize, value: T, err: ItrErrCode) -> VmrtErr {
+fn list_replace<T>(list: &mut [T], idx: usize, value: T, err: ItrErrCode) -> VmrtErr {
     if idx >= list.len() {
         return Err(ItrErr::code(err));
     }
@@ -388,7 +385,10 @@ impl ContractSto {
 
         // v0 inheritance is fixed at deployment; retain the edit fields on the wire.
         if edit.inherit_add.length() > 0 || edit.inherit_replace_at.length() > 0 {
-            return itr_err_fmt!(InheritError, "contract inherit cannot be changed after deployment");
+            return itr_err_fmt!(
+                InheritError,
+                "contract inherit cannot be changed after deployment"
+            );
         }
 
         let edit_empty = edit.inherit_add.length() == 0
@@ -666,7 +666,7 @@ impl ContractSto {
 #[cfg(all(test, feature = "execute"))]
 mod calc_io_load_tests {
     use super::*;
-    use crate::machine::test_ctx::{StubServices, STUB_VM_PARAMS};
+    use crate::machine::test_ctx::{STUB_VM_PARAMS, StubServices};
     use field::{BytesW2, Fixed1, Fixed4, Uint1};
 
     /// HALT ecall (exit 0, empty output) - a verifier-clean kernel body.
@@ -676,14 +676,14 @@ mod calc_io_load_tests {
 
     fn calc_user(input_max: u16, output_max: u16) -> ContractUserFunc {
         let c = crate::calc::pack_code(
-        &crate::rt::SpaceCap::new(0),
-        crate::calc::CALC_PROFILE_RV64IM,
-        64,
-        crate::calc::CALC_CODE_BASE as u32,
-        input_max,
-        output_max,
-        KERNEL_CODE.to_vec(),
-    )
+            &crate::rt::SpaceCap::new(0),
+            crate::calc::CALC_PROFILE_RV64IM,
+            64,
+            crate::calc::CALC_CODE_BASE as u32,
+            input_max,
+            output_max,
+            KERNEL_CODE.to_vec(),
+        )
         .expect("test container must pack");
         let mut func = ContractUserFunc::default();
         func.sign = Fixed4::from([1, 2, 3, 4]);
@@ -731,13 +731,17 @@ mod calc_io_load_tests {
         let mut sto = ContractSto::default();
         sto.userfuncs.push(calc_user(5120, 16)).unwrap();
         check_at_100(&sto).expect("input_max 5120 equals L1 call_data_size");
-        sto.into_obj(&cap).expect("load uses the same call_data_size");
+        sto.into_obj(&cap)
+            .expect("load uses the same call_data_size");
 
         let mut over = ContractSto::default();
         over.userfuncs.push(calc_user(6000, 16)).unwrap();
         let e = check_at_100(&over).unwrap_err();
         assert!(e.1.contains("call_data_size"), "{e:?}");
-        let e = over.into_obj(&cap).err().expect("load rejects the same input_max");
+        let e = over
+            .into_obj(&cap)
+            .err()
+            .expect("load rejects the same input_max");
         assert!(e.1.contains("call_data_size"), "{e:?}");
     }
 
@@ -747,7 +751,10 @@ mod calc_io_load_tests {
         sto.userfuncs.push(calc_user(16, 16)).unwrap();
         check_at_100(&sto).expect("io within value_size must pass check");
         assert_eq!(sto.calcfuncs.length(), 0);
-        assert_eq!(sto.userfuncs[0].code_stuff.conf.uint(), CodeType::RV64IM as u8);
+        assert_eq!(
+            sto.userfuncs[0].code_stuff.conf.uint(),
+            CodeType::RV64IM as u8
+        );
     }
 
     #[test]
@@ -769,15 +776,18 @@ mod calc_io_load_tests {
         let svc = StubServices::new(STUB_VM_PARAMS);
         let e = sto().check(100, &cap, &gas, &svc).unwrap_err();
         assert!(e.1.contains("mem_kib"), "{e:?}");
-        let e = sto().into_obj(&cap).err().expect("load rejects the same mem cap");
+        let e = sto()
+            .into_obj(&cap)
+            .err()
+            .expect("load rejects the same mem cap");
         assert!(e.1.contains("mem_kib"), "{e:?}");
 
         let mut wide = SpaceCap::new(0);
         wide.calc_mem_kib_max = 128;
-        sto().check(100, &wide, &gas, &svc)
+        sto()
+            .check(100, &wide, &gas, &svc)
             .expect("raised mem cap admits the kernel");
-        sto().into_obj(&wide)
-            .expect("load uses the same mem cap");
+        sto().into_obj(&wide).expect("load uses the same mem cap");
     }
 
     #[test]
@@ -794,14 +804,14 @@ mod calc_io_load_tests {
     #[test]
     fn mem_kib_above_v1_cap_is_rejected_at_deploy() {
         let c = crate::calc::pack_code(
-        &crate::rt::SpaceCap::new(0),
-        crate::calc::CALC_PROFILE_RV64IM,
-        64,
-        crate::calc::CALC_CODE_BASE as u32,
-        16,
-        16,
-        KERNEL_CODE.to_vec(),
-    )
+            &crate::rt::SpaceCap::new(0),
+            crate::calc::CALC_PROFILE_RV64IM,
+            64,
+            crate::calc::CALC_CODE_BASE as u32,
+            16,
+            16,
+            KERNEL_CODE.to_vec(),
+        )
         .expect("64 KiB container packs");
         let mut bytes = c.encode().unwrap();
         bytes[8..12].copy_from_slice(&65u32.to_be_bytes());
@@ -832,7 +842,6 @@ mod calc_io_load_tests {
             .expect("into_obj must reject external calc");
         assert!(e.1.contains("cannot be external"), "unexpected: {:?}", e);
     }
-
 
     #[test]
     fn load_path_rejects_output_max_over_hvm_value_size() {
@@ -974,7 +983,10 @@ mod calc_io_load_tests {
         assert!(!changed, "fresh sign selects Append");
         assert_eq!(sto.userfuncs.length(), 1);
         assert_eq!(sto.calcfuncs.length(), 0);
-        assert_eq!(sto.userfuncs[0].code_stuff.conf.uint(), CodeType::RV64IM as u8);
+        assert_eq!(
+            sto.userfuncs[0].code_stuff.conf.uint(),
+            CodeType::RV64IM as u8
+        );
 
         let mut replaced = calc_user(32, 16);
         replaced.sign = added.sign;
@@ -986,4 +998,3 @@ mod calc_io_load_tests {
         assert_eq!(sto.calcfuncs.length(), 0);
     }
 }
-

@@ -8,15 +8,29 @@ mod mem;
 mod store_mem;
 pub use store_mem::StoreInst;
 
-#[cfg(feature = "db-leveldb-sys")]
+// Backend modules are gated on the exact predicate under which `DiskKV::open`
+// can select them (the priority below). Gating on the bare feature alone would
+// compile a backend that no branch can reach when a higher-priority backend
+// feature is enabled alongside it (feature unification), producing dead-code
+// warnings without any reachable constructor.
+#[cfg(all(feature = "db-leveldb-sys", not(feature = "db-rocksdb")))]
 mod leveldb_sys_backend;
-#[cfg(feature = "db-leveldb-sys")]
+#[cfg(all(feature = "db-leveldb-sys", not(feature = "db-rocksdb")))]
 mod leveldb_sys_raw;
 #[cfg(feature = "db-rocksdb")]
 mod rocksdb_backend;
-#[cfg(feature = "db-rusty-leveldb")]
+#[cfg(all(
+    feature = "db-rusty-leveldb",
+    not(feature = "db-rocksdb"),
+    not(feature = "db-leveldb-sys")
+))]
 mod rusty_leveldb_backend;
-#[cfg(feature = "db-sled")]
+#[cfg(all(
+    feature = "db-sled",
+    not(feature = "db-rocksdb"),
+    not(feature = "db-leveldb-sys"),
+    not(feature = "db-rusty-leveldb")
+))]
 mod sled_backend;
 
 use std::path::Path;
@@ -75,9 +89,9 @@ impl DiskKV {
             not(feature = "db-rusty-leveldb")
         ))]
         {
-            return Ok(Self {
+            Ok(Self {
                 inner: Box::new(sled_backend::SledDisk::open(dir)?),
-            });
+            })
         }
         #[cfg(not(any(
             feature = "db-sled",

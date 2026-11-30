@@ -103,10 +103,10 @@ fn check_tex_repeat_gas(ctx: &dyn Context, actions: &[ActionRef]) -> Rerr {
 
 fn precheck_tx(ctx: &dyn Context, tx: &dyn Transaction, actions: &[ActionRef]) -> Rerr {
     let params = crate::execution_params(ctx.services().as_ref())?;
-    if tx.ty() == hacash_params::TX_TYPE_3 {
-        if let Some(tx) = tx.as_any().downcast_ref::<StdTransaction>() {
-            tx.validate_signer_limit(params.max_type3_signers)?;
-        }
+    if tx.ty() == hacash_params::TX_TYPE_3
+        && let Some(tx) = tx.as_any().downcast_ref::<StdTransaction>()
+    {
+        tx.validate_signer_limit(params.max_type3_signers)?;
     }
     if ctx.env().chain.fast_sync {
         return Ok(());
@@ -155,10 +155,13 @@ fn prepare_tx_execute(tx: &dyn TransactionSign, ctx: &mut dyn Context) -> Ret<Tx
     let fee = tx.fee().clone();
     let has_ast_control = tx.actions().iter().any(|a| a.nested_actions().is_some());
     if !env.chain.fast_sync {
-        for note in crate::facts::main_address_findings(main) {
+        if let Some(note) = crate::facts::main_address_findings(main).into_iter().next() {
             return errf!("{}", note);
         }
-        for note in crate::facts::addr_version_findings(&tx.addrs()) {
+        if let Some(note) = crate::facts::addr_version_findings(&tx.addrs())
+            .into_iter()
+            .next()
+        {
             return errf!("{}", note);
         }
         let params = crate::execution_params(ctx.services().as_ref())?;
@@ -333,23 +336,21 @@ impl TransactionExecute for StdTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use crate::codec::action::tex::{TexCell, TexCellExecute, TexCellRepeat};
     use field::{Address, Fold64, ListW1, Sign, Uint2};
+    use std::sync::Arc;
 
     fn repeat(times: u16, cells: usize) -> ActionRef {
         Arc::new(TexCellRepeat {
             kind: Uint2::from(TexCellRepeat::KIND),
             times: Uint2::from(times),
             addr: Address::default(),
-            cells: ListW1::from(
-                vec![
-                    TexCell::ZhuPay {
-                        haczhu: Fold64::from(1).unwrap(),
-                    };
-                    cells
-                ],
-            )
+            cells: ListW1::from(vec![
+                TexCell::ZhuPay {
+                    haczhu: Fold64::from(1).unwrap(),
+                };
+                cells
+            ])
             .unwrap(),
             sign: Sign::default(),
         })

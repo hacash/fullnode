@@ -30,7 +30,11 @@ impl Tokenizer<'_> {
     fn emit(&mut self, t: Token) {
         self.sync_to(self.tok_start);
         self.tokens.push(t);
-        self.spans.push(TokenSpan { line: self.line, col: self.col + 1 });
+        self.spans.push(TokenSpan {
+            line: self.line,
+            col: self.col + 1,
+            file: 0,
+        });
     }
 
     fn sync_to(&mut self, target: usize) {
@@ -85,7 +89,7 @@ impl Tokenizer<'_> {
             )));
             let v = s.to_owned().split_off(2);
             let vl = v.len();
-            if vl == 0 || vl % 8 != 0 || vl > 128 {
+            if vl == 0 || !vl.is_multiple_of(8) || vl > 128 {
                 return e;
             }
             let n = vl / 8;
@@ -110,7 +114,7 @@ impl Tokenizer<'_> {
 
     fn parse_address(s: &str) -> Option<Token> {
         let sl = s.len();
-        if sl < 30 || sl > 34 {
+        if !(30..=34).contains(&sl) {
             return None;
         }
         match FieldAddress::from_readable(s) {
@@ -269,6 +273,45 @@ impl Tokenizer<'_> {
             }
         }
 
+        // T11: tight-form `Int':'Int` amount literal (e.g. `100:248`). Both
+        // sides of the colon must hug it (no whitespace — the token stream
+        // cannot carry that distinction, so the scan happens here at char
+        // level), the unit must be plain decimal digits closed by a
+        // non-identifier boundary, and the mantissa must be plain decimal
+        // (not `0x`/`0b`/suffix forms). A recognized form converts through
+        // the `field::Amount` authority to an exact zhu integer and lands as
+        // `IntegerWithSuffix(zhu, u64|u128)` — compile-time desugaring, the
+        // bytecode face stays a plain integer literal. An illegal unit,
+        // sub-zhu precision or a >u128 zhu value is a directed tokenize-time
+        // error quoting the source text and the authority's reason. Every
+        // non-matching shape falls through and keeps the legacy
+        // `Integer Colon Integer` stream (spaced `100 : 248` is NOT an
+        // amount literal — the colon stays free for paths, map keys and the
+        // ternary separator).
+        if suffix_kw.is_none() && num_part.bytes().all(|b| b.is_ascii_digit())
+            && let Some((unit_digits, unit_end)) = self.scan_amount_unit_after_colon(max) {
+                let raw = String::from_utf8_lossy(&self.texts[self.tok_start..unit_end])
+                    .into_owned();
+                let pre = self.pos_prefix(self.tok_start);
+                let directed = |reason: String| {
+                    Error::fault(format!("{pre}amount literal '{raw}' is invalid: {reason}"))
+                };
+                let amount_text = format!("{num_part}:{unit_digits}");
+                let amount = field::Amount::from(&amount_text)
+                    .map_err(|e| directed(e.to_string()))?;
+                let zhu = amount
+                    .to_zhu_u128_exact()
+                    .map_err(|e| directed(e.to_string()))?;
+                let kw = if zhu <= u64::MAX as u128 {
+                    KwTy::U64
+                } else {
+                    KwTy::U128
+                };
+                self.idx = unit_end;
+                self.emit(IntegerWithSuffix(zhu, kw));
+                return Ok(());
+            }
+
         // Parse the number part first
         let token =
             Self::parse_num_bytes_or_address(&num_part, &self.pos_prefix(self.tok_start))?;
@@ -281,6 +324,39 @@ impl Tokenizer<'_> {
             (token, None) => self.emit(token),
         }
         Ok(())
+    }
+
+    /// T11 tight-form amount unit scan. `self.idx` sits right after the
+    /// mantissa digits. Recognizes `':'` immediately followed by a decimal
+    /// digit run whose closing boundary is not an identifier character or
+    /// `.`; returns the unit digits and the end offset. Any deviation
+    /// (`':'` absent / spaced, non-digit after the colon, identifier or `.`
+    /// touching the unit's tail — `100:248u8`, `1:2abc`, `1:2.5`) returns
+    /// `None` and the caller keeps the legacy token stream byte-identical.
+    fn scan_amount_unit_after_colon(&self, max: usize) -> Option<(String, usize)> {
+        if self.idx >= max || self.texts[self.idx] != b':' {
+            return None;
+        }
+        let unit_start = self.idx + 1;
+        if unit_start >= max || !self.texts[unit_start].is_ascii_digit() {
+            return None;
+        }
+        let mut i = unit_start;
+        while i < max && self.texts[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i < max
+            && matches!(
+                self.texts[i],
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | b'.'
+            )
+        {
+            return None;
+        }
+        Some((
+            String::from_utf8_lossy(&self.texts[unit_start..i]).into_owned(),
+            i,
+        ))
     }
 
     pub fn parse_symbol(&mut self, max: usize, c: char) -> Rerr {
@@ -344,6 +420,11 @@ impl Tokenizer<'_> {
         Ok(())
     }
 
+    /// Single-quoted literal (T7): `'a'` stays the historical one-byte
+    /// `Character` token; a longer body `'debug a'` tokenizes as `Bytes`
+    /// (same as a double-quoted string), so `log('my.tag', x)` and
+    /// friends accept readable multi-char tags. Empty `''` remains an error,
+    /// and escapes follow the double-quoted rules.
     pub fn parse_char(&mut self, max: usize, _c: char) -> Rerr {
         let err_msg = format!(
             "{}char format invalid",
@@ -353,25 +434,36 @@ impl Tokenizer<'_> {
             return Err(err_msg.clone().into());
         }
 
-        let byte = if self.texts[self.idx] == b'\\' {
-            let (byte, consumed) = self.parse_escape_byte(max, &err_msg)?;
-            self.idx += consumed;
-            byte
-        } else {
-            let byte = self.texts[self.idx];
-            self.idx += 1;
-            if byte == b'\'' || !byte.is_ascii() {
+        let mut s: Vec<u8> = Vec::new();
+        loop {
+            if self.idx >= max {
                 return Err(err_msg.clone().into());
             }
-            byte
-        };
+            if self.texts[self.idx] == b'\'' {
+                self.idx += 1;
+                break;
+            }
+            if self.texts[self.idx] == b'\\' {
+                let (byte, consumed) = self.parse_escape_byte(max, &err_msg)?;
+                s.push(byte);
+                self.idx += consumed;
+                continue;
+            }
+            let byte = self.texts[self.idx];
+            if !byte.is_ascii() {
+                return Err(err_msg.clone().into());
+            }
+            s.push(byte);
+            self.idx += 1;
+        }
 
-        if self.idx >= max || self.texts[self.idx] != b'\'' {
+        if s.len() == 1 {
+            self.emit(Character(s[0]));
+        } else if s.len() > 1 {
+            self.emit(Bytes(s));
+        } else {
             return Err(err_msg.clone().into());
         }
-        self.idx += 1;
-
-        self.emit(Character(byte));
         Ok(())
     }
 
@@ -384,11 +476,10 @@ impl Tokenizer<'_> {
             let c = self.texts[self.idx] as char;
             self.idx += 1;
             self.tok_start = self.idx - 1;
-            if c == '/' && self.idx < max {
-                if self.parse_comments(max)? {
+            if c == '/' && self.idx < max
+                && self.parse_comments(max)? {
                     continue;
                 }
-            }
             match c {
                 '0'..='9' => self.parse_number(max, c)?,
                 'A'..='Z' | 'a'..='z' | '$' | '_' => self.parse_identifier(max, c)?,

@@ -53,10 +53,10 @@ fn walk_actions<'a>(
 fn count_diamond_names(review: &Review) -> u32 {
     let mut total = 0u32;
     walk_actions(&review.actions, &mut |action| {
-        if let Some(transfer) = &action.transfer {
-            if let crate::audit::PayloadDesc::Hacd { count, .. } = &transfer.payload {
-                total = total.saturating_add(*count);
-            }
+        if let Some(transfer) = &action.transfer
+            && let crate::audit::PayloadDesc::Hacd { count, .. } = &transfer.payload
+        {
+            total = total.saturating_add(*count);
         }
         // TEX bundles move named diamonds outside `transfer_intent`, so their
         // cells count toward the same cap (a directed get can pull them from
@@ -71,13 +71,13 @@ fn count_diamond_names(review: &Review) -> u32 {
 /// `policy.evaluate`: apply the policy to a review. Default (empty) policy
 /// allows; all checks walk the action tree (children included).
 pub fn evaluate_policy(review: &Review, policy: &Policy) -> Result<PolicyDecision, SdkError> {
-    if let Some(schema) = &policy.schema {
-        if schema != SCHEMA_POLICY {
-            return Err(SdkError::new(
-                crate::error::SdkErrorCode::UnsupportedSchema,
-                format!("unsupported policy schema {schema:?}"),
-            ));
-        }
+    if let Some(schema) = &policy.schema
+        && schema != SCHEMA_POLICY
+    {
+        return Err(SdkError::new(
+            crate::error::SdkErrorCode::UnsupportedSchema,
+            format!("unsupported policy schema {schema:?}"),
+        ));
     }
     let mut findings = Vec::new();
     let mut decision = "allow";
@@ -115,27 +115,27 @@ pub fn evaluate_policy(review: &Review, policy: &Policy) -> Result<PolicyDecisio
     }
     if let Some(max_times) = policy.max_repeat_times {
         walk_actions(&review.actions, &mut |action| {
-            if let Some(times) = action.tex.as_ref().and_then(|tex| tex.times) {
-                if times > max_times {
-                    decision = "deny";
-                    findings.push(format!(
-                        "TEX repeat times {times} exceeds policy maximum {max_times} (path {})",
-                        action.path
-                    ));
-                }
+            if let Some(times) = action.tex.as_ref().and_then(|tex| tex.times)
+                && times > max_times
+            {
+                decision = "deny";
+                findings.push(format!(
+                    "TEX repeat times {times} exceeds policy maximum {max_times} (path {})",
+                    action.path
+                ));
             }
         });
     }
-    if let Some(confirm_grades) = &policy.confirm_auditability {
-        if confirm_grades.contains(&review.auditability) {
-            if decision == "allow" {
-                decision = "confirm";
-            }
-            findings.push(format!(
-                "auditability {} requires confirmation",
-                review.auditability
-            ));
+    if let Some(confirm_grades) = &policy.confirm_auditability
+        && confirm_grades.contains(&review.auditability)
+    {
+        if decision == "allow" {
+            decision = "confirm";
         }
+        findings.push(format!(
+            "auditability {} requires confirmation",
+            review.auditability
+        ));
     }
     if decision == "allow" {
         findings.push("no policy restrictions matched".to_owned());

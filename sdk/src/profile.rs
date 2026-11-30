@@ -241,7 +241,7 @@ impl RequestField {
             | RequestField::OptionalU64(a)
             | RequestField::U8(a)
             | RequestField::U16(a)
-            | RequestField::OptionalInspectContext(a) => *a,
+            | RequestField::OptionalInspectContext(a) => a,
         }
     }
 }

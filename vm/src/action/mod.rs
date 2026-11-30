@@ -21,7 +21,9 @@ pub use contract_exec::{
     contract_protocol_cost_min, quote_contract_storage_fee,
 };
 pub use maincall::ContractMainCall;
-pub use p2sh::{P2SHScriptProve, P2shEntryPayload, ScriptmhCalc, UnlockScript};
+pub use p2sh::{
+    MerkelStuffs, P2SHScriptProve, P2shEntryPayload, PosiHash, ScriptmhCalc, UnlockScript,
+};
 pub use p2sh_tool::{P2shLeaf, P2shLeafSpec, P2shMerkleTree, P2shTool, P2shTreeCalc};
 
 /// `codeconf` type bits. Authority: `crate::rt::CodeType::TYPE_MASK`.

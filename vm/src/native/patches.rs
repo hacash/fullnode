@@ -324,21 +324,25 @@ mod tests {
             Value::U32(7),
         ]);
         let raw = mixed.extract_call_data(&cap).unwrap();
-        let via_list =
-            NativeFunc::call(env, NativeFunc::sha2_prefix_u32 as u8, &raw).unwrap().0;
+        let via_list = NativeFunc::call(env, NativeFunc::sha2_prefix_u32 as u8, &raw)
+            .unwrap()
+            .0;
         let mut flat = b"HBX1".to_vec();
         flat.push(1);
         flat.extend_from_slice(&7u32.to_be_bytes());
-        let via_flat =
-            NativeFunc::call(env, NativeFunc::sha2_prefix_u32 as u8, &flat).unwrap().0;
+        let via_flat = NativeFunc::call(env, NativeFunc::sha2_prefix_u32 as u8, &flat)
+            .unwrap()
+            .0;
         assert_eq!(via_list, via_flat);
         assert!(matches!(via_list, Value::U32(_)));
-        assert!(NativeFunc::call_packed(
-            env,
-            NativeFunc::sha2_prefix_u32 as u8,
-            Value::bytes(b"abc".to_vec())
-        )
-        .is_err());
+        assert!(
+            NativeFunc::call_packed(
+                env,
+                NativeFunc::sha2_prefix_u32 as u8,
+                Value::bytes(b"abc".to_vec())
+            )
+            .is_err()
+        );
     }
 
     #[test]

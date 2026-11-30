@@ -1,0 +1,487 @@
+//! `fitshc test`: the TEST frontend runner entry (`*.test.fitsh`).
+
+use super::*;
+use serde_json::{Value, json};
+use std::fs;
+
+#[derive(Debug)]
+struct TestArgs {
+    file: String,
+    state: Option<String>,
+    bless: bool,
+    locked: bool,
+    json: bool,
+    debug_mode: bool,
+    junit: Option<String>,
+    help: bool,
+    prune: bool,
+    selectors: Vec<String>,
+    guards: fitshc::testrt::GuardConfig,
+    assert_as_require_line: Option<bool>,
+    require_as_assert: Option<bool>,
+    verbose: bool,
+}
+
+fn parse_test_args(args: &[String]) -> Result<TestArgs, String> {
+    let mut me = TestArgs {
+        file: String::new(),
+        state: None,
+        bless: false,
+        locked: false,
+        json: false,
+        debug_mode: true,
+        junit: None,
+        help: false,
+        prune: false,
+        selectors: Vec::new(),
+        guards: fitshc::testrt::GuardConfig::default(),
+        assert_as_require_line: None,
+        require_as_assert: None,
+        verbose: false,
+    };
+    let mut i = 0;
+    let mut saw_debug = false;
+    let mut saw_release = false;
+    while i < args.len() {
+        let a = &args[i];
+        let guard_value = |args: &[String], i: &mut usize, what: &str| -> Result<u64, String> {
+            *i += 1;
+            args.get(*i)
+                .and_then(|v| v.parse::<u64>().ok())
+                .ok_or_else(|| format!("missing/invalid value for {what}"))
+        };
+        match a.as_str() {
+            "--state" => {
+                i += 1;
+                me.state = Some(args.get(i).cloned().ok_or("missing value for --state")?);
+            }
+            "--bless" => me.bless = true,
+            "--locked" => me.locked = true,
+            "--json" => me.json = true,
+            "--debug" => {
+                saw_debug = true;
+                me.debug_mode = true;
+            }
+            "--release" => {
+                saw_release = true;
+                me.debug_mode = false;
+            }
+            "--verbose" | "-v" => me.verbose = true,
+            "--junit" => {
+                i += 1;
+                me.junit = Some(args.get(i).cloned().ok_or("missing value for --junit")?);
+            }
+            // F8.1: help is a flag of its own on the test subcommand (the
+            // command used to answer `unknown flag '--help'` and exit 1).
+            "--help" | "-h" => me.help = true,
+            // WP5 (C-2): contract assert/abort source-line receipts.
+            "--assert-as-require-line" => me.assert_as_require_line = Some(true),
+            "--no-assert-as-require-line" => me.assert_as_require_line = Some(false),
+            "--require-as-assert" => me.require_as_assert = Some(true),
+            "--no-require-as-assert" => me.require_as_assert = Some(false),
+            // WP3 F3.3: `--bless --prune` = the old whole-write law.
+            "--prune" => me.prune = true,
+            "--sandbox-gas" => {
+                let gas = guard_value(args, &mut i, "--sandbox-gas")?;
+                // gas_budget is an i64 downstream; a bare cast used to wrap
+                // u64::MAX into -1 and instantly exhaust the sandbox budget.
+                // Reject anything past i64::MAX at the parse surface.
+                if gas > i64::MAX as u64 {
+                    return Err(format!(
+                        "--sandbox-gas {gas} exceeds the i64 gas budget (max {})",
+                        i64::MAX
+                    ));
+                }
+                me.guards.gas_budget = gas as i64;
+            }
+            "--message-max" => {
+                me.guards.message_max = guard_value(args, &mut i, "--message-max")? as usize;
+            }
+            "--blob-max" => {
+                me.guards.blob_max = guard_value(args, &mut i, "--blob-max")? as usize;
+            }
+            "--dispatch-cap" => {
+                me.guards.dispatch_cap = guard_value(args, &mut i, "--dispatch-cap")?;
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown flag '{other}' for `fitshc test`"));
+            }
+            _ => {
+                // PLAN T8: only a path claims the <file.fitsh> slot. Without
+                // a file argument the rest are selectors (`section::name`,
+                // `[a, b]` lists) — the entry comes from [project] main.
+                if me.file.is_empty() && fitshcfg::arg_claims_file(a) {
+                    me.file = a.clone();
+                } else {
+                    me.selectors.push(a.clone());
+                }
+            }
+        }
+        i += 1;
+    }
+    // F8.1: `--help` wins over every other check (no file is required).
+    if me.help {
+        return Ok(me);
+    }
+    if me.bless && me.locked {
+        return Err("--bless and --locked are mutually exclusive".to_string());
+    }
+    if saw_debug && saw_release {
+        return Err("--debug and --release are mutually exclusive".to_string());
+    }
+    if me.prune && !me.bless {
+        return Err(
+            "--prune only applies to --bless (the old whole-write law; a \
+                    selector-scoped --bless merges by default)"
+                .to_string(),
+        );
+    }
+    Ok(me)
+}
+
+/// F8.1 — `fitshc test --help`: the flag surface of the test subcommand.
+fn test_usage() {
+    println!(
+        "fitshc test — run a `*.test.fitsh` entry (new track; lock file `--bless`/`--locked`)\n\
+         \n\
+         USAGE:\n\
+         \x20   fitshc test <file.test.fitsh> [selectors...] [flags]\n\
+         \x20   fitshc test <dir> [selectors...] [flags]     pack dir: [test] files, else *.test.fitsh\n\
+         \x20   fitshc test [selectors...] [flags]           [test] files / pack glob / [project] main\n\
+         \n\
+         SELECTORS:\n\
+         \x20   section::root                                 run only this test root\n\
+         \x20   [section::a, section::b]                      run a list of roots\n\
+         \x20   Any other selector form is an explicit error (never a silent full run).\n\
+         \n\
+         SECTION DSL (one parser shared by test / call / gas):\n\
+         \x20   debug <Section> {{ ... }}   the declaration area is the closed set\n\
+         \x20     account / define / include / deploy / const / function\n\
+         \x20   deploy <name> = {{ by: …, gas: …, construct: … }}   map form (GP-B1 T3);\n\
+         \x20     src: \"stem\" names the source file (the fused slot); the old tuple\n\
+         \x20     form `(by, gas, construct)` is retired\n\
+         \x20   account / const bind names at prepare time; deploy is the one\n\
+         \x20     ordered prelude step (test: before the roots; call / gas: on the\n\
+         \x20     one chain). World writes live in the roots as the test.* hooks:\n\
+         \x20     set_hac / set_sat / set_asset / set_diamonds / set_storage /\n\
+         \x20     advance / advance_to (GP-B1 T2 retired the declaration-area\n\
+         \x20     balance / storage / advance lines)\n\
+         \x20   Hooks: test.view(target, \"fn name\", ...) resolves the fn ALWAYS as a\n\
+         \x20     UTF-8 name; test.view_raw(target, 0x1234abcd, ...) takes the raw\n\
+         \x20     4-byte selector; test.expect_log([receipt,] sender?, topic?, contains?)\n\
+         \x20     scopes the match to that receipt's logs when a receipt tuple leads;\n\
+         \x20     test.fee(<Amount>) (amount literal N:unit — a bare integer counts\n\
+         \x20     zhu — or zhu_to_hac / unit_to_hac bytes; the text form is\n\
+         \x20     a directed error)\n\
+         \x20   `call` / `gas` read the same sections and auto-deploy a bare-name\n\
+         \x20     dependency the source did not list (--deploy Name=path extras ride\n\
+         \x20     after the sections' steps)\n\
+         \n\
+         FLAGS:\n\
+         \x20   --state <file>       chain state JSON (default: fitsh.toml [test] state)\n\
+         \x20   --bless              write the lock file (selector-scoped = merge); a\n\
+         \x20                        failed root keeps its old entry and is counted as\n\
+         \x20                        `, N not blessed` (exit stays nonzero)\n\
+         \x20   --bless --prune      whole-write law (the lock holds exactly this run,\n\
+         \x20                        failed roots included in the drop)\n\
+         \x20   --locked             require the lock to match; a test absent from the\n\
+         \x20                        lock is an error (CI guard)\n\
+         \x20   --json               stdout carries one JSON document only (logs, lint\n\
+         \x20                        and file headers go to stderr)\n\
+         \x20   --debug              debug flavor (default)\n\
+         \x20   --release            release flavor (deploys the release artifact;\n\
+         \x20                        the fitsh.toml reads stay debug-overlay anchored)\n\
+         \x20   --verbose            print log()/reverted receipts live\n\
+         \x20   --junit <path>       one JUnit XML for the whole run (one <testsuite>\n\
+         \x20                        per file; a lock mismatch is a `lock` failure\n\
+         \x20                        case, a file-level error an <error> case)\n\
+         \x20   --assert-as-require-line / --no-assert-as-require-line\n\
+         \x20   --require-as-assert / --no-require-as-assert\n\
+         \x20   --sandbox-gas <n>    orchestration instruction budget (default 2^30)\n\
+         \x20   --message-max <n>    message entry cap in bytes (default 255)\n\
+         \x20   --blob-max <n>       blob entry cap in bytes (default 65535)\n\
+         \x20   --dispatch-cap <n>   orchestration dispatch cap (default 10000)\n\
+         \n\
+         JSON REPORT: {{files: [{{file, passed, failed, lock_mismatch, error,\n\
+         \x20   roots: [{{id, ok, failure}}], lock?, not_blessed?}}], passed, failed,\n\
+         \x20   lock_mismatch, errors, not_blessed?}}  — a single file has the same\n\
+         \x20   shape (one `files` entry). `lock` appears when a bless wrote the lock;\n\
+         \x20   `not_blessed` only when a bless withheld failed roots.\n\
+         \n\
+         RELATED (read-only tools):\n\
+         \x20   fitshc gas-report <lock|dir>...   aggregate the locked gas buckets\n\
+         \n\
+         EXIT: 0 when every root passes, the lock matches and no file failed; 1 otherwise.\n\
+         \x20   Default flavor is debug (`<file>.lock`). `--release` uses `<file>.release.lock`."
+    );
+}
+
+/// CLI `--require-as-assert` > fitsh.toml `[build] require_as_assert` > false.
+fn resolve_require_as_assert(
+    entry: &Path,
+    cli: Option<bool>,
+    flavor: fitshcfg::TomlFlavor,
+) -> Result<Option<bool>, String> {
+    if cli.is_some() {
+        return Ok(cli);
+    }
+    let fcfg = fitshcfg::load_for_entry_flavor(entry, flavor)?;
+    Ok(fcfg.build_require_as_assert)
+}
+
+/// BUILD-TEST-PLAN T1 (§10.3): `cmd_test` is the single render site for a
+/// whole run. Each file produces a `FileReport`; the plain-text surface
+/// renders per file (streaming, same shapes as before), the `--json`
+/// document and the `--junit` report render ONCE for the whole run. Exit
+/// code: any root failure, lock mismatch or file-level error is nonzero.
+pub(super) fn cmd_test(args: &[String]) -> Result<(), String> {
+    let targs = parse_test_args(args)?;
+    if targs.help {
+        test_usage();
+        return Ok(());
+    }
+    // Pack-aware: a directory or omitted file expands via `[test] files`
+    // (else `*.test.fitsh` next to the toml). A single `*.test.fitsh` is
+    // unchanged. `[project] main` is only a fallback when it is itself a
+    // test file.
+    let cli = if targs.file.is_empty() {
+        None
+    } else {
+        Some(Path::new(&targs.file))
+    };
+    let targets = fitshcfg::resolve_test_targets(cli)?;
+    let multi = targets.len() > 1;
+    let mut reports: Vec<fitshc::testrt::FileReport> = Vec::new();
+    for entry in &targets {
+        // `==== file ====` header: stdout in plain mode, stderr under
+        // `--json` (stdout carries only the report document).
+        if multi {
+            let header = format!("======== {} ========", entry.display());
+            if targs.json {
+                eprintln!("{header}");
+            } else {
+                println!("{header}");
+            }
+        }
+        // IA-TESTFR-01: the test track anchors EVERY fitsh.toml read to the
+        // DEBUG overlay — `[test] state` and the `[build]` rewrite switches
+        // below come from the same overlay as the compile-side
+        // `[src]`/`[addr]`/`[const]` (testrt_front's `debug_toml`), so a
+        // `fitsh.release.toml` difference key can never split state from
+        // compile. `--release` decides ONLY which of the dbg/rel artifacts
+        // deploys and executes (plus the `<file>.release.lock` name); the
+        // Release overlay stays `build`/`verify`'s face (README).
+        let flavor = fitshcfg::TomlFlavor::Debug;
+        let state_path = resolve_state_arg(entry, &targs.state, flavor)?;
+        let toml_require = resolve_require_as_assert(entry, targs.require_as_assert, flavor)?;
+        let toml_assert =
+            fitshcfg::load_for_entry_flavor(entry, flavor)?.build_assert_as_require_line;
+        let (assert_lines, require_as_assert) = resolve_rewrites(
+            targs.debug_mode,
+            targs.assert_as_require_line,
+            toml_require,
+            None,
+            toml_assert,
+        )?;
+        let report = fitshc::testrt::run_test_file(
+            entry,
+            fitshc::testrt::TestRtOptions {
+                state: state_path.map(PathBuf::from),
+                bless: targs.bless,
+                locked: targs.locked,
+                debug_mode: targs.debug_mode,
+                guards: targs.guards.clone(),
+                selectors: targs.selectors.clone(),
+                json: targs.json,
+                prune: targs.prune,
+                assert_lines,
+                require_as_assert,
+                verbose: targs.verbose,
+            },
+        );
+        if !targs.json {
+            render_plain_report(&report);
+        }
+        reports.push(report);
+    }
+    // T1: one JSON document for the whole run — top level `files` plus the
+    // totals; a single file is the same shape (one entry in `files`).
+    if targs.json {
+        let files: Vec<Value> = reports
+            .iter()
+            .map(|r| {
+                let roots: Vec<Value> = r
+                    .roots
+                    .iter()
+                    .map(|o| {
+                        json!({
+                            "id": o.id,
+                            "ok": o.ok,
+                            "failure": o.failure.clone().unwrap_or_default(),
+                        })
+                    })
+                    .collect();
+                let mut doc = json!({
+                    "file": r.file,
+                    "passed": r.passed,
+                    "failed": r.failed,
+                    "lock_mismatch": r.lock_mismatches.len(),
+                    "error": r.error,
+                    "roots": roots,
+                });
+                if r.lock_written {
+                    doc["lock"] = json!(r.lock_path.display().to_string());
+                }
+                // BUILD-TEST-PLAN T7: present only when a bless withheld
+                // failed roots (the shape stays byte-stable otherwise).
+                if r.not_blessed > 0 {
+                    doc["not_blessed"] = json!(r.not_blessed);
+                }
+                doc
+            })
+            .collect();
+        let mut doc = json!({
+            "files": files,
+            "passed": reports.iter().map(|r| r.passed).sum::<usize>(),
+            "failed": reports.iter().map(|r| r.failed).sum::<usize>(),
+            "lock_mismatch": reports.iter().map(|r| r.lock_mismatches.len()).sum::<usize>(),
+            "errors": reports.iter().filter(|r| r.error.is_some()).count(),
+        });
+        // BUILD-TEST-PLAN T7: total of withheld failed roots (only when
+        // non-zero — the green-run document shape stays byte-stable).
+        let not_blessed: usize = reports.iter().map(|r| r.not_blessed).sum();
+        if not_blessed > 0 {
+            doc["not_blessed"] = json!(not_blessed);
+        }
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+    }
+    // T1: one JUnit document for the whole run — one `<testsuite>` per file
+    // (the old per-file write let the last file overwrite the report).
+    if let Some(path) = &targs.junit {
+        let suites: Vec<fitshc::junit::Suite> = reports
+            .iter()
+            .map(|r| fitshc::junit::Suite {
+                name: r.file.clone(),
+                cases: r
+                    .roots
+                    .iter()
+                    .map(|o| fitshc::junit::Case {
+                        id: o.id.clone(),
+                        failure: o.failure.clone(),
+                        time_ms: o.time_ms,
+                    })
+                    .collect(),
+                lock_failure: if r.lock_mismatches.is_empty() {
+                    None
+                } else {
+                    Some(r.lock_mismatches.join("\n"))
+                },
+                error: r.error.clone(),
+                time_ms: r.elapsed_ms,
+            })
+            .collect();
+        let xml = fitshc::junit::render(&suites);
+        fs::write(path, xml).map_err(|e| format!("write {path}: {e}"))?;
+    }
+    // T1 exit rule: any root failure, lock mismatch or file-level error
+    // fails the run (nonzero), exactly the old contract.
+    let bad: Vec<&str> = reports
+        .iter()
+        .filter(|r| !r.ok())
+        .map(|r| r.file.as_str())
+        .collect();
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} of {} test file(s) failed: {}",
+            bad.len(),
+            targets.len(),
+            bad.join(", ")
+        ))
+    }
+}
+
+/// Plain-text rendering of one file's report (BUILD-TEST-PLAN T1: the exact
+/// old shapes — `id ... ok (Nms)` lines, `lock file written` / mismatch
+/// details, the `--- N passed, M failed, K lock mismatch` summary and the
+/// `finished in` total). A file-level error prints on stderr only (the run
+/// never produced comparable roots, so there are no id lines or summary).
+fn render_plain_report(report: &fitshc::testrt::FileReport) {
+    if let Some(err) = &report.error {
+        eprintln!("{err}");
+        return;
+    }
+    for root in &report.roots {
+        let status = if root.ok {
+            "ok".to_string()
+        } else {
+            format!("FAILED: {}", root.failure.clone().unwrap_or_default())
+        };
+        println!("{} ... {} ({}ms)", root.id, status, root.time_ms);
+    }
+    if report.lock_written {
+        println!("lock file written: {}", report.lock_path.display());
+    } else if !report.lock_mismatches.is_empty() {
+        for p in &report.lock_mismatches {
+            eprintln!("lock mismatch: {p}");
+        }
+    }
+    println!(
+        "--- {} passed, {} failed, {} lock mismatch{}",
+        report.passed,
+        report.failed,
+        report.lock_mismatches.len(),
+        // BUILD-TEST-PLAN T7: a bless that withheld failed roots notes the
+        // count in the summary (only appears when it is non-zero — the
+        // green-run shape of this line stays byte-stable).
+        if report.not_blessed > 0 {
+            format!(", {} not blessed", report.not_blessed)
+        } else {
+            String::new()
+        }
+    );
+    println!("finished in {:.3}s", report.elapsed_ms as f64 / 1000.0);
+}
+
+#[cfg(test)]
+mod parse_test_args_tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn sandbox_gas_accepts_values_within_i64() {
+        let a = parse_test_args(&args(&["--sandbox-gas", "5000"])).unwrap();
+        assert_eq!(a.guards.gas_budget, 5000);
+        let a = parse_test_args(&args(&["--sandbox-gas", "9223372036854775807"])).unwrap();
+        assert_eq!(a.guards.gas_budget, i64::MAX);
+    }
+
+    /// Regression: `--sandbox-gas` parsed a u64 and cast it to the i64
+    /// budget, so u64::MAX silently wrapped to -1 and the orchestration VM
+    /// reported `sandbox budget exhausted (guard: -1)`. Values past i64::MAX
+    /// are now rejected at the parse surface.
+    #[test]
+    fn sandbox_gas_rejects_values_beyond_i64() {
+        for bad in ["18446744073709551615", "9223372036854775808"] {
+            let err = parse_test_args(&args(&["--sandbox-gas", bad])).unwrap_err();
+            assert!(err.contains("--sandbox-gas"), "{bad}: {err}");
+        }
+    }
+
+    /// Negative, non-numeric, empty and missing values keep their old
+    /// "missing/invalid value" rejection.
+    #[test]
+    fn sandbox_gas_still_rejects_negative_junk_and_missing() {
+        for bad in ["-1", "abc", ""] {
+            assert!(
+                parse_test_args(&args(&["--sandbox-gas", bad])).is_err(),
+                "{bad:?} must stay rejected"
+            );
+        }
+        assert!(parse_test_args(&args(&["--sandbox-gas"])).is_err());
+    }
+}

@@ -42,6 +42,10 @@ pub struct ContextInst {
     vm: Option<Box<dyn Vm>>,
     vm_active: bool,
     tex: TexLedger,
+    /// T7: relaxed log values (`print` complex data slot) for simulation
+    /// debug runs; default off (see `Context::vm_log_relaxed`).
+    /// Test seam, never enabled in mainnet builds (decision C-5).
+    vm_log_relaxed: bool,
 }
 
 #[allow(dead_code)] // diagnostic / reserved methods for future debug tooling
@@ -68,6 +72,7 @@ impl ContextInst {
             vm: None,
             vm_active: false,
             tex: TexLedger::default(),
+            vm_log_relaxed: false,
         })
     }
 
@@ -189,6 +194,14 @@ impl Context for ContextInst {
 
     fn emit_log(&mut self, entry: LogEntry) {
         self.chunk.emit_log(entry);
+    }
+
+    fn vm_log_relaxed(&self) -> bool {
+        self.vm_log_relaxed
+    }
+
+    fn set_vm_log_relaxed(&mut self, on: bool) {
+        self.vm_log_relaxed = on;
     }
 
     fn gas_remaining(&self) -> i64 {
@@ -417,11 +430,8 @@ mod tests {
         let acc_other = sys::Account::create_by_secret_key_value([8u8; 32]).unwrap();
         let main = Address::from(*acc_main.address());
         let other = Address::from(*acc_other.address());
-        let mut tx = crate::codec::tx::StdTransaction::new(
-            hacash_params::TX_TYPE_2,
-            main,
-            Amount::mei(1),
-        );
+        let mut tx =
+            crate::codec::tx::StdTransaction::new(hacash_params::TX_TYPE_2, main, Amount::mei(1));
         tx.fill_sign_account(&acc_main).unwrap();
         (tx, main, other)
     }

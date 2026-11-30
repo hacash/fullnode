@@ -5,28 +5,28 @@
 #![cfg(test)]
 #![cfg(feature = "execute")]
 
+use crate::Value;
 use crate::calc::container::CalcContainer;
 use crate::contract::{ContractAbstCall, ContractCalcFunc, ContractSto, ContractUserFunc};
-use crate::machine::test_ctx::TestCtx;
 use crate::machine::VmRequest;
+use crate::machine::test_ctx::TestCtx;
 use crate::rt::{
-    AbstCall, Bytecode::*, CodePkg, CodeType, CodeStuff, FuncArgvTypes, GasExtra, SpaceCap,
+    AbstCall, Bytecode::*, CodePkg, CodeStuff, CodeType, FuncArgvTypes, GasExtra, SpaceCap,
     calc_func_sign,
 };
 use crate::state::{VMState, VMStateRead};
 use crate::value::ContractAddress;
-use crate::Value;
 use base::Context as _;
 
 fn container_with(code: Vec<u8>) -> CalcContainer {
     CalcContainer::from_code(
-            crate::calc::CALC_PROFILE_RV64IM,
-            8,
-            crate::calc::CALC_CODE_BASE as u32,
-            code,
-            128,
-            128,
-        )
+        crate::calc::CALC_PROFILE_RV64IM,
+        8,
+        crate::calc::CALC_CODE_BASE as u32,
+        code,
+        128,
+        128,
+    )
 }
 
 fn halt_len(n: i32) -> Vec<u8> {
@@ -61,7 +61,10 @@ fn trap_container() -> CalcContainer {
 }
 
 fn make_sto(container: &CalcContainer) -> ContractSto {
-    let pkg = CodePkg { conf: CodeType::RV64IM as u8, data: container.encode().expect("encode") };
+    let pkg = CodePkg {
+        conf: CodeType::RV64IM as u8,
+        data: container.encode().expect("encode"),
+    };
     let mut cf = ContractUserFunc::default();
     cf.sign = field::Fixed4::from(calc_func_sign("echo8"));
     cf.code_stuff = CodeStuff::try_from(pkg).unwrap();
@@ -92,11 +95,17 @@ fn run_construct(
     addr: &ContractAddress,
     body: Vec<u8>,
 ) -> sys::Ret<(base::GasBuckets, Value)> {
-    let mut sto = VMStateRead::wrap(&ctx.layer).contract(addr).unwrap().unwrap();
+    let mut sto = VMStateRead::wrap(&ctx.layer)
+        .contract(addr)
+        .unwrap()
+        .unwrap();
     let mut abst = ContractAbstCall::default();
     abst.sign = field::Fixed1::from([AbstCall::Construct as u8]);
-    abst.code_stuff =
-        CodeStuff::try_from(CodePkg { conf: CodeType::Bytecode as u8, data: body }).unwrap();
+    abst.code_stuff = CodeStuff::try_from(CodePkg {
+        conf: CodeType::Bytecode as u8,
+        data: body,
+    })
+    .unwrap();
     sto.abstcalls.push(abst).unwrap();
     install(ctx, &sto, addr);
     ctx.vm_call(base::VmEntry::Raw(Box::new(VmRequest::Abst {
@@ -117,22 +126,34 @@ fn deploy_check_accepts_calcfunc() {
     let params = crate::machine::test_ctx::STUB_VM_PARAMS;
     let gas = GasExtra::new(0, &params);
     let cap = SpaceCap::new(0);
-    let reg: std::sync::Arc<dyn base::ExecutionServices> = std::sync::Arc::new(crate::machine::test_ctx::StubServices::new(params.clone()));
-    sto.check(0, &cap, &gas, reg.as_ref()).expect("valid container accepted");
+    let reg: std::sync::Arc<dyn base::ExecutionServices> =
+        std::sync::Arc::new(crate::machine::test_ctx::StubServices::new(params.clone()));
+    sto.check(0, &cap, &gas, reg.as_ref())
+        .expect("valid container accepted");
 
     let mut bad = make_sto(&echo8_container());
     bad.userfuncs.as_mut()[0].fncnf = field::Fixed1::from([0x80]);
-    let err = bad.check(0, &cap, &gas, reg.as_ref()).expect_err("external calc");
+    let err = bad
+        .check(0, &cap, &gas, reg.as_ref())
+        .expect_err("external calc");
     assert!(err.1.contains("cannot be external"), "{}", err.1);
 
     let mut reserved = ContractSto::default();
-    reserved.calcfuncs.push(ContractCalcFunc::default()).unwrap();
-    let err = reserved.check(0, &cap, &gas, reg.as_ref()).expect_err("reserved");
+    reserved
+        .calcfuncs
+        .push(ContractCalcFunc::default())
+        .unwrap();
+    let err = reserved
+        .check(0, &cap, &gas, reg.as_ref())
+        .expect_err("reserved");
     assert!(err.1.contains("calcfuncs reserved"), "{}", err.1);
 
     // garbage container bytes must be rejected too
     let mut bad2 = make_sto(&echo8_container());
-    let pkg = CodePkg { conf: CodeType::RV64IM as u8, data: vec![0xff; 40] };
+    let pkg = CodePkg {
+        conf: CodeType::RV64IM as u8,
+        data: vec![0xff; 40],
+    };
     bad2.userfuncs.as_mut()[0].code_stuff = CodeStuff::try_from(pkg).unwrap();
     assert!(bad2.check(0, &cap, &gas, reg.as_ref()).is_err());
 }
@@ -142,7 +163,9 @@ fn calc_call_success_gas_deterministic() {
     let sto = make_sto(&echo8_container());
     let mut ctx = TestCtx::new();
     ctx.install_native_vm();
-    let addr = ContractAddress::must([1u8, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]);
+    let addr = ContractAddress::must([
+        1u8, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    ]);
     install(&mut ctx, &sto, &addr);
     let input = b"calc-call-gas-test!!".to_vec();
     // Construct must return nil, so the echoed bytes are POPped; the kernel
@@ -154,7 +177,9 @@ fn calc_call_success_gas_deterministic() {
     let sto2 = make_sto(&echo8_container());
     let mut ctx2 = TestCtx::new();
     ctx2.install_native_vm();
-    let addr2 = ContractAddress::must([1u8, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]);
+    let addr2 = ContractAddress::must([
+        1u8, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    ]);
     install(&mut ctx2, &sto2, &addr2);
     let (gas2, _) = run_construct(&mut ctx2, &addr2, abst_body(&input)).expect("rerun ok");
     assert_eq!(gas, gas2, "gas must be bit-identical across runs");
@@ -169,7 +194,10 @@ fn calc_call_success_gas_deterministic() {
     body.push(RET as u8);
     let err = run_construct(&mut ctx, &addr, body).unwrap_err();
     let msg = err.to_string();
-    assert!(msg.contains("6300"), "kernel output must surface in return: {msg}");
+    assert!(
+        msg.contains("6300"),
+        "kernel output must surface in return: {msg}"
+    );
 }
 
 #[test]
@@ -177,11 +205,16 @@ fn calc_call_trap_charges_consumed_only() {
     let sto = make_sto(&trap_container());
     let mut ctx = TestCtx::new();
     ctx.install_native_vm();
-    let addr = ContractAddress::must([1u8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8]);
+    let addr = ContractAddress::must([
+        1u8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    ]);
     install(&mut ctx, &sto, &addr);
     let err = run_construct(&mut ctx, &addr, abst_body(b"x")).unwrap_err();
     let msg = err.to_string();
-    assert!(msg.contains("CalcTrap") || msg.contains("calc"), "err={msg}");
+    assert!(
+        msg.contains("CalcTrap") || msg.contains("calc"),
+        "err={msg}"
+    );
 }
 
 #[test]
@@ -190,7 +223,9 @@ fn calc_call_host_remaining_caps_unpaid_cycles() {
     let mut ctx = TestCtx::new();
     ctx.install_native_vm();
     ctx.gas = 500;
-    let addr = ContractAddress::must([1u8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9]);
+    let addr = ContractAddress::must([
+        1u8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+    ]);
     install(&mut ctx, &sto, &addr);
     let err = run_construct(&mut ctx, &addr, abst_body(b"loop")).unwrap_err();
     let msg = err.to_string();
@@ -212,16 +247,15 @@ fn calc_call_nil_rejected_when_pmdf_declares_bytes() {
             .unwrap();
     let mut ctx = TestCtx::new();
     ctx.install_native_vm();
-    let addr = ContractAddress::must([1u8, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6]);
+    let addr = ContractAddress::must([
+        1u8, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    ]);
     install(&mut ctx, &sto, &addr);
-    let body = vec![
-        PNIL as u8,
-        CALLSELFPURE as u8,
-    ]
-    .into_iter()
-    .chain(calc_func_sign("echo8"))
-    .chain([RET as u8])
-    .collect();
+    let body = vec![PNIL as u8, CALLSELFPURE as u8]
+        .into_iter()
+        .chain(calc_func_sign("echo8"))
+        .chain([RET as u8])
+        .collect();
     let err = run_construct(&mut ctx, &addr, body).unwrap_err();
     let msg = err.to_string();
     assert!(
@@ -238,7 +272,9 @@ fn calc_call_infinite_loop_stops_at_budget() {
     // Default test gas is 1<<30. A self-loop is bounded only by remaining
     // compute, so give this call a small bucket or it runs for minutes.
     ctx.gas = 2_000;
-    let addr = ContractAddress::must([1u8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9]);
+    let addr = ContractAddress::must([
+        1u8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+    ]);
     install(&mut ctx, &sto, &addr);
     let err = run_construct(&mut ctx, &addr, abst_body(b"loop")).unwrap_err();
     let msg = err.to_string();
@@ -322,10 +358,13 @@ fn run_external(
 
 #[test]
 fn fitsh_calc_executes_echo8_and_sha256_and_rejects_sign_collision() {
-    let blob = format!("0x{}", hex::encode({
-        let c = echo8_container();
-        c.encode().unwrap()
-    }));
+    let blob = format!(
+        "0x{}",
+        hex::encode({
+            let c = echo8_container();
+            c.encode().unwrap()
+        })
+    );
     let src = format!(
         r#"
 pragma fitsh 1.0.0
@@ -337,19 +376,25 @@ contract EchoExec {{
 }}
 "#
     );
-    let (contract, _, _, _) = crate::fitshc::compile(&src).expect("compile echo");
+    let (contract, ..) = crate::fitshc::compile(&src).expect("compile echo");
     let sto = contract.into_sto();
     let params = crate::machine::test_ctx::STUB_VM_PARAMS;
     let gas = GasExtra::new(0, &params);
     let cap = SpaceCap::new(0);
     let reg: std::sync::Arc<dyn base::ExecutionServices> =
         std::sync::Arc::new(crate::machine::test_ctx::StubServices::new(params));
-    sto.check(0, &cap, &gas, reg.as_ref()).expect("echo contract checks");
+    sto.check(0, &cap, &gas, reg.as_ref())
+        .expect("echo contract checks");
     assert_eq!(sto.calcfuncs.length(), 0);
     assert_eq!(sto.userfuncs[0].sign.0, calc_func_sign("echo8"));
-    assert_eq!(sto.userfuncs[0].code_stuff.conf.uint(), CodeType::RV64IM as u8);
+    assert_eq!(
+        sto.userfuncs[0].code_stuff.conf.uint(),
+        CodeType::RV64IM as u8
+    );
 
-    let addr = ContractAddress::must([1u8, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]);
+    let addr = ContractAddress::must([
+        1u8, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    ]);
     let input = b"abcdefghij";
     let (spent, val) = run_external(&sto, &addr, "probe", input).expect("echo8 run");
     assert!(spent.compute > 0 && spent.resource > 0, "gas={spent:?}");
@@ -367,13 +412,12 @@ contract ShaExec {
     }
 }
 "#;
-    let (contract, _, _, _) = crate::fitshc::compile_with_rv64im(
-        sha_src,
-        &[("sha256kernel", sha256_container_bytes())],
-    )
-    .expect("compile sha256");
+    let (contract, ..) =
+        crate::fitshc::compile_with_rv64im(sha_src, &[("sha256kernel", sha256_container_bytes())])
+            .expect("compile sha256");
     let sto = contract.into_sto();
-    sto.check(0, &cap, &gas, reg.as_ref()).expect("sha256 contract checks");
+    sto.check(0, &cap, &gas, reg.as_ref())
+        .expect("sha256 contract checks");
     assert_eq!(sto.calcfuncs.length(), 0);
     let sha = sto
         .userfuncs
@@ -381,7 +425,9 @@ contract ShaExec {
         .find(|f| f.sign.0 == calc_func_sign("sha256kernel"))
         .expect("sha256kernel");
     assert_eq!(sha.code_stuff.conf.uint(), CodeType::RV64IM as u8);
-    let addr = ContractAddress::must([1u8, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4]);
+    let addr = ContractAddress::must([
+        1u8, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    ]);
     let (spent, val) = run_external(&sto, &addr, "digest", b"abc").expect("sha256 run");
     assert!(spent.compute > 0 && spent.resource > 0, "gas={spent:?}");
     match val {
@@ -393,7 +439,9 @@ contract ShaExec {
     let mut user = ContractUserFunc::default();
     user.sign = bad.userfuncs[0].sign.clone();
     bad.userfuncs.push(user).unwrap();
-    let err = bad.check(0, &cap, &gas, reg.as_ref()).expect_err("collision");
+    let err = bad
+        .check(0, &cap, &gas, reg.as_ref())
+        .expect_err("collision");
     assert!(
         err.1.contains("userfunc sign already exists"),
         "err={}",
@@ -404,8 +452,12 @@ contract ShaExec {
 #[test]
 fn library_calc_callusepure_and_non_pure_rejected() {
     let blob = format!("0x{}", hex::encode(echo8_container().encode().unwrap()));
-    let kern_addr = ContractAddress::must([1u8, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5]);
-    let caller_addr = ContractAddress::must([1u8, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6]);
+    let kern_addr = ContractAddress::must([
+        1u8, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    ]);
+    let caller_addr = ContractAddress::must([
+        1u8, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    ]);
     let kern_src = format!(
         r#"
 pragma fitsh 1.0.0
@@ -416,21 +468,20 @@ contract Kern {{
 }}
 "#
     );
-    let (kern, _, _, _) = crate::fitshc::compile(&kern_src).expect("compile kern");
+    let (kern, ..) = crate::fitshc::compile(&kern_src).expect("compile kern");
     let kern_sto = kern.into_sto();
-    let caller_src = format!(
-        r#"
+    let caller_src = r#"
 pragma fitsh 1.0.0
-contract Caller {{
-    library [Kern: {}]
-    function external probe(data: bytes) -> bytes {{
+contract Caller {
+    library [Kern]
+    function external probe(data: bytes) -> bytes {
         return Kern::echo8(data)
-    }}
-}}
-"#,
-        kern_addr.to_readable()
-    );
-    let (caller, _, _, _) = crate::fitshc::compile(&caller_src).expect("compile caller");
+    }
+}
+"#;
+    let (caller, ..) =
+        crate::fitshc::compile_with_names(caller_src, &[("Kern".to_string(), *kern_addr)])
+            .expect("compile caller");
     let caller_sto = caller.into_sto();
     let probe = caller_sto
         .userfuncs
@@ -440,7 +491,11 @@ contract Caller {{
     let mut needle = vec![CALLUSEPURE as u8, 0];
     needle.extend_from_slice(&calc_func_sign("echo8"));
     assert!(
-        probe.code_stuff.data.windows(needle.len()).any(|w| w == needle.as_slice()),
+        probe
+            .code_stuff
+            .data
+            .windows(needle.len())
+            .any(|w| w == needle.as_slice()),
         "missing CALLUSEPURE: {:?}",
         probe.code_stuff.data
     );
@@ -450,8 +505,12 @@ contract Caller {{
     let cap = SpaceCap::new(0);
     let reg: std::sync::Arc<dyn base::ExecutionServices> =
         std::sync::Arc::new(crate::machine::test_ctx::StubServices::new(params));
-    kern_sto.check(0, &cap, &gas, reg.as_ref()).expect("kern checks");
-    caller_sto.check(0, &cap, &gas, reg.as_ref()).expect("caller checks");
+    kern_sto
+        .check(0, &cap, &gas, reg.as_ref())
+        .expect("kern checks");
+    caller_sto
+        .check(0, &cap, &gas, reg.as_ref())
+        .expect("caller checks");
 
     let input = b"abcdefghij";
     let mut ctx = TestCtx::new();
@@ -603,19 +662,11 @@ fn rv64im_list_inputs_cross_value_slot() {
     // A Tuple is packed argv, not a byte-string carrier: rejected before the
     // calc call. The same chunks in a one-layer list flatten.
     let err = run_named(&list_c, "two", call_pure("two", &parts, PACKTUPLE as u8)).unwrap_err();
-    assert!(
-        err.to_string().contains("CastBeCallDataFail"),
-        "err={err}"
-    );
+    assert!(err.to_string().contains("CastBeCallDataFail"), "err={err}");
     run_named(&list_c, "two", call_pure("two", &parts, PACKLIST as u8)).expect("list concat");
 
     let one = wide_container(expect_len_kernel(1280), 4096, 16);
-    run_named(
-        &one,
-        "one",
-        call_pure("one", &[vec![7u8; 1280]], 0),
-    )
-    .expect("single bytes slot");
+    run_named(&one, "one", call_pure("one", &[vec![7u8; 1280]], 0)).expect("single bytes slot");
 
     let params = crate::machine::test_ctx::STUB_VM_PARAMS;
     let gas = GasExtra::new(0, &params);
@@ -669,7 +720,7 @@ contract WideCompiled {
     }
 }
 "#;
-    let (contract, _, _, _) = crate::fitshc::compile_with_rv64im(src, &[("probe", image)])
+    let (contract, ..) = crate::fitshc::compile_with_rv64im(src, &[("probe", image)])
         .expect("compiled rv64im contract");
     let sto = contract.into_sto();
     let addr = ContractAddress::must([

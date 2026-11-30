@@ -28,6 +28,45 @@ mod token_t {
         }
     }
 
+    /// T7: single-quoted literals with more than one byte tokenize as `Bytes`
+    /// (same as double-quoted); one byte stays `Character` (compat), and the
+    /// empty / unterminated / non-ascii forms stay errors.
+    #[test]
+    fn test_single_quoted_multi_char_is_bytes() {
+        use super::Token;
+        let multi = [
+            "'debug a'",
+            "'my.debug'",
+            "'ab\\n cd'",
+            "'\\x41\\x42'",
+        ];
+        for input in multi {
+            let tokens = super::Tokenizer::new(input.as_bytes())
+                .parse()
+                .unwrap_or_else(|e| panic!("parse {input}: {e}"));
+            assert_eq!(tokens.len(), 1, "{input}");
+            assert!(
+                matches!(&tokens[0], Token::Bytes(_)),
+                "{input}: expected Bytes, got {:?}",
+                tokens[0]
+            );
+        }
+        // same bytes as the double-quoted spelling
+        let a = super::Tokenizer::new(b"'debug a'").parse().unwrap();
+        let b = super::Tokenizer::new(b"\"debug a\"").parse().unwrap();
+        assert_eq!(a, b);
+        // one byte keeps the historical Character token (d03 compat)
+        let tokens = super::Tokenizer::new(b"'a'").parse().unwrap();
+        assert!(matches!(tokens[0], Token::Character(97)));
+        // errors unchanged: empty, unterminated, non-ascii
+        for bad in ["''", "'ab", "'é'"] {
+            assert!(
+                super::Tokenizer::new(bad.as_bytes()).parse().is_err(),
+                "{bad} should not tokenize"
+            );
+        }
+    }
+
     #[test]
     fn test_char_escape_sequences() {
         let tests = vec![
@@ -77,10 +116,12 @@ mod token_t {
 
     #[test]
     fn test_char_error_handling() {
+        // T7: a multi-byte body ('AB') is no longer an error — it tokenizes
+        // as `Bytes` (see test_single_quoted_multi_char_is_bytes); the error
+        // cases stay: incomplete, empty, invalid escapes.
         let invalid_inputs = vec![
             "'",      // Incomplete
             "''",     // Empty
-            "'AB'",   // Multiple chars
             "'\\x'",  // Invalid escape
             "'\\x4'", // Incomplete hex escape
             "'\\u'",  // Unsupported unicode escape
@@ -893,7 +934,7 @@ mod token_t {
         use crate::ir::IRNode;
 
         let empty_ir = lang_to_irnode("map { }").expect("Failed to compile empty map");
-        let empty_serialized = empty_ir.serialize();
+        let empty_serialized = empty_ir.serialize().unwrap();
 
         let nonempty_ir =
             lang_to_irnode("map { \"k\": \"v\" }").expect("Failed to compile non-empty map");
@@ -906,7 +947,7 @@ mod token_t {
         println!("Non-empty map decompiled: {:?}", nonempty_decompiled);
 
         let ir_after = lang_to_irnode(&empty_decompiled).expect("Failed to compile decompiled");
-        let after_serialized = ir_after.serialize();
+        let after_serialized = ir_after.serialize().unwrap();
 
         println!("Empty map serialized: {:02x?}", empty_serialized);
         println!("After roundtrip serialized: {:02x?}", after_serialized);
@@ -925,14 +966,14 @@ mod token_t {
 
         let list_original = "list { }";
         let list_ir = lang_to_irnode(list_original).expect("Failed to compile empty list");
-        let list_serialized = list_ir.serialize();
+        let list_serialized = list_ir.serialize().unwrap();
         let list_decompiled = irnode_to_lang(list_ir).expect("Failed to decompile empty list");
         let list_ir2 = lang_to_irnode(&list_decompiled).expect("Failed to recompile");
         let list_decompiled2 = irnode_to_lang(list_ir2).expect("Failed to decompile again");
 
         let map_original = "map { }";
         let map_ir = lang_to_irnode(map_original).expect("Failed to compile empty map");
-        let map_serialized = map_ir.serialize();
+        let map_serialized = map_ir.serialize().unwrap();
         let map_decompiled = irnode_to_lang(map_ir).expect("Failed to decompile empty map");
         let map_ir2 = lang_to_irnode(&map_decompiled).expect("Failed to recompile");
         let map_decompiled2 = irnode_to_lang(map_ir2).expect("Failed to decompile again");
@@ -2025,8 +2066,8 @@ mod ternary_t {
         let ir_t = lang_to_irnode(ternary).unwrap_or_else(|e| panic!("{ternary}: {e}"));
         let ir_c = lang_to_irnode(choose).unwrap_or_else(|e| panic!("{choose}: {e}"));
         assert_eq!(
-            ir_t.serialize(),
-            ir_c.serialize(),
+            ir_t.serialize().unwrap(),
+            ir_c.serialize().unwrap(),
             "serialize mismatch:\n  {ternary}\n  {choose}"
         );
         let bc_t = lang_to_bytecode(ternary).unwrap_or_else(|e| panic!("bc {ternary}: {e}"));
@@ -2051,7 +2092,7 @@ mod ternary_t {
         assert_ternary_matches_choose("return 1 + 2 ? 3 : 4", "return choose(1 + 2, 3, 4)");
         let add_choose = lang_to_irnode("return 1 + choose(2, 3, 4)").unwrap();
         let ternary = lang_to_irnode("return 1 + 2 ? 3 : 4").unwrap();
-        assert_ne!(add_choose.serialize(), ternary.serialize());
+        assert_ne!(add_choose.serialize().unwrap(), ternary.serialize().unwrap());
         assert_ne!(
             lang_to_bytecode("return 1 + choose(2, 3, 4)").unwrap(),
             lang_to_bytecode("return 1 + 2 ? 3 : 4").unwrap()
@@ -2261,7 +2302,7 @@ mod codec_matrix_t {
         }
     }
 
-    /// review 通道:零修饰文本也必须可重编译且产物一致(多轮)。
+    /// review channel: plain text without modifiers must also recompile with identical output (multi-round).
     #[test]
     fn review_multi_round_roundtrip_matrix() {
         for Case { src } in cases() {
@@ -2639,7 +2680,7 @@ return big"##,
         }
     }
 
-    /// Named-channel degradation matrix (§4 sourcemap 不完整降级):
+    /// Named-channel degradation matrix (section 4 degraded-sourcemap face):
     /// full / no funcs / no slots / no libs / empty `{}` / no map / hostile.
     /// Every level must recompile to the same ircode and show the documented
     /// fallback shape.
@@ -2739,7 +2780,7 @@ return big"##,
         out
     }
 
-    /// 汇编双向:fitsh 源 → ircode → asm 文本 → 汇编接受器 → 字节不变。
+    /// assembly both ways: fitsh source -> ircode -> asm text -> asm acceptor -> identical bytes.
     #[test]
     fn asm_bidirectional_from_statement_matrix() {
         use super::asm::{assemble_ircode, disassemble_ircode_asm, disassemble_ircode_raw};
@@ -2831,4 +2872,159 @@ return big"##,
         assert_eq!(a.to_json().unwrap(), b.to_json().unwrap());
     }
 
+}
+
+// =====================================================================
+// T11: tight-form `Int':'Int` amount literal. The tokenizer recognizes
+// the colon-hugging spelling, converts through the `field::Amount`
+// authority to an exact zhu integer and lands `IntegerWithSuffix(zhu,
+// u64|u128)` — compile-time desugaring, the bytecode face stays a plain
+// integer literal. Spaced forms keep the legacy `Integer Colon Integer`
+// stream (paths / map keys / ternary keep their colon); every
+// non-matching shape tokenizes byte-identically to before.
+// =====================================================================
+#[cfg(test)]
+mod amount_literal_t {
+    fn toks(src: &str) -> Vec<super::Token> {
+        super::Tokenizer::new(src.as_bytes())
+            .parse()
+            .unwrap_or_else(|e| panic!("tokenize '{src}': {e}"))
+    }
+
+    fn expect_amount(src: &str, zhu: u128, u64_landing: bool) {
+        let ts = toks(src);
+        assert_eq!(ts.len(), 1, "{src}: one token, got {ts:?}");
+        assert!(
+            matches!(&ts[0], super::Token::IntegerWithSuffix(n, k)
+                if *n == zhu && *k == if u64_landing { super::KwTy::U64 } else { super::KwTy::U128 }),
+            "{src}: want IntegerWithSuffix({zhu}, {}) got {:?}",
+            if u64_landing { "u64" } else { "u128" },
+            ts[0]
+        );
+    }
+
+    /// Legal tight forms: zhu values land U64 when they fit, else U128;
+    /// the mantissa's own unit scale is the authority's business.
+    #[test]
+    fn tight_forms_desugar_to_zhu_landing_u64_or_u128() {
+        expect_amount("100:248", 10_000_000_000, true); // 100 HAC
+        expect_amount("1:240", 1, true); // 1 zhu
+        expect_amount("0:248", 0, true); // zero
+        expect_amount("549:244", 5_490_000, true); // 0.0549 HAC
+        expect_amount("10:239", 1, true); // 0.1 zhu — exact scaling
+        expect_amount("1_000:248", 100_000_000_000, true); // underscores
+        expect_amount("00100:248", 10_000_000_000, true); // leading zeros
+        // u64 boundary: exactly u64::MAX zhu lands U64, one above lands U128
+        expect_amount("18446744073709551615:240", u64::MAX as u128, true);
+        expect_amount("18446744073709551616:240", u64::MAX as u128 + 1, false);
+        // full u128 range
+        expect_amount("340282366920938463463374607431768211455:240", u128::MAX, false);
+    }
+
+    /// The colon must hug on BOTH sides: every spaced shape keeps the
+    /// legacy `Integer Colon Integer` triple (amount literal NOT claimed).
+    #[test]
+    fn spaced_forms_stay_legacy_triples() {
+        for src in ["100 : 248", "100: 248", "100 :248"] {
+            let ts = toks(src);
+            assert_eq!(ts.len(), 3, "{src}: got {ts:?}");
+            assert!(
+                matches!(&ts[..], [super::Token::Integer(_), super::Token::Keyword(super::KwTy::Colon), super::Token::Integer(_)]),
+                "{src}: want Integer Colon Integer, got {ts:?}"
+            );
+        }
+    }
+
+    /// Boundary fallbacks: anything after the unit digits that is not a
+    /// statement boundary (`u8` suffix, identifier, `.`) or a non-decimal
+    /// mantissa (`0x`) keeps the legacy stream — those shapes never meant
+    /// an amount literal.
+    #[test]
+    fn non_amount_shapes_keep_the_legacy_stream() {
+        // mantissa carried a type suffix → not an amount
+        let ts = toks("100u64:248");
+        assert!(matches!(&ts[..], [super::Token::IntegerWithSuffix(_, _), super::Token::Keyword(super::KwTy::Colon), super::Token::Integer(_)]), "{ts:?}");
+        // unit tail glued to a dot → not an amount; legacy stream stands
+        for src in ["100:248u8", "1:2.5"] {
+            let ts = toks(src);
+            assert!(
+                matches!(&ts[..], [super::Token::Integer(_), super::Token::Keyword(super::KwTy::Colon), ..]),
+                "{src}: legacy lead tokens expected, got {ts:?}"
+            );
+        }
+        // unit tail glued to letters → legacy stream stands and keeps its
+        // historical scan error (`2abc` was never a valid number token)
+        let err = super::Tokenizer::new(b"1:2abc" as &[u8])
+            .parse()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("integer type parse failed for '2abc'"), "{err}");
+        // hex mantissa → Bytes token path untouched
+        let ts = toks("0x1f:248");
+        assert!(matches!(&ts[0], super::Token::Bytes(_)), "{ts:?}");
+        assert!(matches!(&ts[1], super::Token::Keyword(super::KwTy::Colon)), "{ts:?}");
+    }
+
+    /// Directed tokenize-time errors: the message carries the source text
+    /// and the field::Amount authority's reason.
+    #[test]
+    fn illegal_unit_sub_zhu_and_overflow_are_directed_errors() {
+        for (src, reason) in [
+            ("100:300", "amount unit invalid: 300"),
+            ("1:256", "amount unit invalid: 256"),
+            ("1:239", "has precision below unit 240"), // sub-zhu precision
+            ("1:0", "has precision below unit 240"),
+            (
+                "340282366920938463463374607431768211456:240",
+                "amount computing size overflow", // > u128 zhu
+            ),
+            (
+                "34028236692093846346337460743176821145:248",
+                "amount computing size overflow", // u128::MAX/10 HAC → over zhu u128
+            ),
+        ] {
+            let err = super::Tokenizer::new(src.as_bytes())
+                .parse()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(src), "{src}: error quotes the source: {err}");
+            assert!(err.contains(reason), "{src}: error names the reason: {err}");
+            assert!(err.contains("amount literal"), "{src}: directed prefix: {err}");
+        }
+    }
+
+    /// Compile-time face: the tight form compiles to the same bytecode as
+    /// the desugared spelling — no new container or opcode shape.
+    #[test]
+    fn tight_form_compiles_to_the_desugared_spelling() {
+        for (tight, spelling) in [
+            ("100:248", "10000000000u64"),
+            ("1:240", "1u64"),
+            ("18446744073709551615:240", "18446744073709551615u64"),
+            ("18446744073709551616:240", "18446744073709551616u128"),
+        ] {
+            let a = super::lang_to_ircode(tight).unwrap_or_else(|e| panic!("{tight}: {e}"));
+            let b = super::lang_to_ircode(spelling).unwrap_or_else(|e| panic!("{spelling}: {e}"));
+            assert_eq!(a, b, "{tight} must compile like {spelling}");
+        }
+    }
+
+    /// Collision regressions: the colon's other jobs keep working.
+    /// `? :` ternary (spaced, half-spaced), an intentional tight amount as
+    /// a ternary branch followed by a spaced separator, and the `map`
+    /// keyword literal with a spaced integer key. A tight integer map key
+    /// (`map { 1:2 }`) is now the amount literal — the documented ruling.
+    #[test]
+    fn colon_collision_faces_keep_working() {
+        for src in [
+            "var a = 1\na ? 1 : 2",
+            "var a = 1\na ? 100 :248",
+            "var a = 1\na ? 1:240 : 5",
+            "map { 1 : 2 }",
+            "map { \"k\": 1 }",
+        ] {
+            let r = super::lang_to_irnode(src);
+            assert!(r.is_ok(), "'{src}' must still compile: {:?}", r.err());
+        }
+    }
 }

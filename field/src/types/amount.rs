@@ -134,7 +134,7 @@ impl Amount {
         if v == 0 {
             return Self::zero();
         }
-        while v % 10 == 0 {
+        while v.is_multiple_of(10) {
             if u == 255 {
                 break;
             }
@@ -274,7 +274,7 @@ impl Amount {
     }
 
     pub fn to_unit_string(&self, unit_str: &str) -> String {
-        let unit = unit_str.parse::<u8>().ok().or_else(|| match unit_str {
+        let unit = unit_str.parse::<u8>().ok().or(match unit_str {
             "mei" => Some(UNIT_MEI),
             "zhu" => Some(UNIT_ZHU),
             "shuo" => Some(UNIT_SHUO),
@@ -413,9 +413,8 @@ impl Amount {
 
     /// `to_unit_u128_exact` at a u64 width, matching the `to_*_u64` accessors.
     pub fn to_unit_u64_exact(&self, base_unit: u8) -> Ret<u64> {
-        u64::try_from(self.to_unit_u128_exact(base_unit)?).map_err(|_| {
-            sys::Error::fault(format!("amount {} overflow unit u64", self))
-        })
+        u64::try_from(self.to_unit_u128_exact(base_unit)?)
+            .map_err(|_| sys::Error::fault(format!("amount {} overflow unit u64", self)))
     }
 
     /// `is_exact_unit` for the 1-zhu scale (UNIT_ZHU = 240 = 10⁻⁸ HAC).
@@ -1361,7 +1360,10 @@ mod tests {
         assert!(ok.check_store_long().is_ok());
         // 1.21×10⁸ HAC + 1 u232 → mantissa ≥ 2⁸⁰ → 11 bytes → rejected.
         let too_big = Amount::from("121000000.0000000000000001").unwrap();
-        assert_eq!(too_big.to_unit_u128(UNIT_SHUO).unwrap(), 121 * 10u128.pow(22) + 1);
+        assert_eq!(
+            too_big.to_unit_u128(UNIT_SHUO).unwrap(),
+            121 * 10u128.pow(22) + 1
+        );
         assert!(too_big.check_store_long().is_err());
         // exact 2⁸⁰ boundary: 2⁸⁰−1 u232 stores, 2⁸⁰ u232 does not.
         let edge = Amount::coin_u128(2u128.pow(80) - 1, UNIT_SHUO);

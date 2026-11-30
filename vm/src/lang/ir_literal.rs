@@ -22,11 +22,10 @@ pub(crate) fn ir_node_effective_ty(node: &dyn IRNode) -> Option<ValueTy> {
             _ => None,
         };
     }
-    if let Some(single) = node.as_any().downcast_ref::<IRNodeParam1Single>() {
-        if single.inst == CTO {
+    if let Some(single) = node.as_any().downcast_ref::<IRNodeParam1Single>()
+        && single.inst == CTO {
             return ValueTy::build(single.para).ok();
         }
-    }
     None
 }
 
@@ -41,16 +40,14 @@ pub(crate) fn ir_literal_ty(node: &dyn IRNode) -> Option<ValueTy> {
             _ => None,
         };
     }
-    if let Some(param1) = node.as_any().downcast_ref::<IRNodeParam1>() {
-        if param1.inst == PU8 {
+    if let Some(param1) = node.as_any().downcast_ref::<IRNodeParam1>()
+        && param1.inst == PU8 {
             return Some(ValueTy::U8);
         }
-    }
-    if let Some(param2) = node.as_any().downcast_ref::<IRNodeParam2>() {
-        if param2.inst == PU16 {
+    if let Some(param2) = node.as_any().downcast_ref::<IRNodeParam2>()
+        && param2.inst == PU16 {
             return Some(ValueTy::U16);
         }
-    }
     if let Some(params) = node.as_any().downcast_ref::<IRNodeParams>() {
         return match params.inst {
             PBUF | PBUFL => Some(ValueTy::Bytes),
@@ -68,11 +65,10 @@ pub(crate) fn ir_literal_ty(node: &dyn IRNode) -> Option<ValueTy> {
             _ => None,
         };
     }
-    if let Some(single) = node.as_any().downcast_ref::<IRNodeParam1Single>() {
-        if single.inst == CTO {
+    if let Some(single) = node.as_any().downcast_ref::<IRNodeParam1Single>()
+        && single.inst == CTO {
             return ValueTy::build(single.para).ok();
         }
-    }
     None
 }
 
@@ -183,7 +179,7 @@ pub(crate) fn ascii_decode_show_string(data: &[u8]) -> Option<String> {
     }
     if data
         .iter()
-        .all(|&b| (b >= 0x20 && b <= 0x7E) || b == 0x0a || b == 0x0d || b == 0x09)
+        .all(|&b| (0x20..=0x7E).contains(&b) || b == 0x0a || b == 0x0d || b == 0x09)
     {
         std::str::from_utf8(data).ok().map(|s| s.to_string())
     } else {
@@ -261,23 +257,20 @@ fn ir_cast_operand_recovery_value(inner: &dyn IRNode, cast_target: ValueTy) -> O
             _ => {}
         }
     }
-    if let Some(param1) = inner.as_any().downcast_ref::<IRNodeParam1>() {
-        if param1.inst == PU8 {
+    if let Some(param1) = inner.as_any().downcast_ref::<IRNodeParam1>()
+        && param1.inst == PU8 {
             return Some(Value::U8(param1.para));
         }
-    }
-    if let Some(param2) = inner.as_any().downcast_ref::<IRNodeParam2>() {
-        if param2.inst == PU16 {
+    if let Some(param2) = inner.as_any().downcast_ref::<IRNodeParam2>()
+        && param2.inst == PU16 {
             return Some(Value::U16(u16::from_be_bytes(param2.para)));
         }
-    }
-    if let Some(params) = inner.as_any().downcast_ref::<IRNodeParams>() {
-        if matches!(params.inst, PBUF | PBUFL) {
+    if let Some(params) = inner.as_any().downcast_ref::<IRNodeParams>()
+        && matches!(params.inst, PBUF | PBUFL) {
             let data = decode_pbuf_params_borrow(params)?;
             let n = decode_be_uint_payload_u128(data)?;
             return u128_to_scalar_value(n, cast_target);
         }
-    }
     None
 }
 

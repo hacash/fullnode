@@ -52,10 +52,16 @@ mod tests {
         );
 
         let non_ascii = Message::new(BytesW1::from(vec![0x68, 0xc3, 0xa9]).unwrap());
-        assert_eq!(non_ascii.description(), "Attach message (3 bytes): 0x68c3a9");
+        assert_eq!(
+            non_ascii.description(),
+            "Attach message (3 bytes): 0x68c3a9"
+        );
 
         let non_printable = Message::new(BytesW1::from(vec![b'a', 0, b'b']).unwrap());
-        assert_eq!(non_printable.description(), "Attach message (3 bytes): 0x610062");
+        assert_eq!(
+            non_printable.description(),
+            "Attach message (3 bytes): 0x610062"
+        );
     }
 
     #[test]

@@ -231,6 +231,8 @@ fn decode_action_list(reg: &dyn BinaryCodecs, buf: &[u8]) -> Ret<(Vec<ActionRef>
     Ok((actions, r.used()))
 }
 
+// P1 exception (clippy::too_many_arguments): wire codec constructor (consensus-layer byte layout)
+#[allow(clippy::too_many_arguments)]
 fn tx_hash(
     mode: TxHashMode,
     ty: &Uint1,
@@ -546,10 +548,10 @@ pub fn verify_target_signature(adr: &Address, tx: &dyn TransactionSign) -> Ret<b
 }
 
 pub fn verify_tx_signature(tx: &dyn TransactionSign) -> Rerr {
-    if tx.ty() == hacash_params::TX_TYPE_3 {
-        if let Some(t3) = tx.as_any().downcast_ref::<StdTransaction>() {
-            return verify_type3_signatures_exact(t3);
-        }
+    if tx.ty() == hacash_params::TX_TYPE_3
+        && let Some(t3) = tx.as_any().downcast_ref::<StdTransaction>()
+    {
+        return verify_type3_signatures_exact(t3);
     }
     for adr in tx.req_sign()? {
         let hx = sign_hash_for(tx, &adr);

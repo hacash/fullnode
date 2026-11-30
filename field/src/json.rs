@@ -47,6 +47,10 @@ pub trait ToJSON {
     fn to_json_fmt(&self, fmt: &JSONFormater) -> String;
 }
 
+// P1 exception: from_json(&mut self) is the repo-wide "in-place deserialization"
+// convention (dozens of impls); renaming to the conventional form would require
+// a sweeping API change; &mut self is the semantically required form.
+#[allow(clippy::wrong_self_convention)]
 pub trait FromJSON {
     fn from_json(&mut self, json: &str) -> Ret<()>;
 }
@@ -95,7 +99,7 @@ fn json_reject_duplicate_keys<'a>(
 
 /// Split a JSON object while enforcing the codec-wide duplicate-key rule.
 /// Dynamic counterpart to [`json_object_fields`] for second-stage registry decoders (no allow-list).
-pub fn json_object_entries<'a>(json: &'a str) -> Ret<Vec<(&'a str, &'a str)>> {
+pub fn json_object_entries(json: &str) -> Ret<Vec<(&str, &str)>> {
     json_reject_duplicate_keys(json_split_object(json)?, "JSON")
 }
 
@@ -111,7 +115,7 @@ pub fn json_object_pairs<'a>(json: &'a str, context: &str) -> Ret<Vec<(&'a str, 
 /// the message `"{context} field {key} is unknown"`.
 pub fn json_reject_unknown(pairs: &[(&str, &str)], allowed: &[&str], context: &str) -> Ret<()> {
     for (key, _) in pairs {
-        if !allowed.iter().any(|known| *known == *key) {
+        if !allowed.contains(key) {
             return Err(
                 sys::Error::fault(format!("{context} field {key} is unknown"))
                     .with_code(JSON_UNKNOWN_FIELD),
@@ -778,7 +782,7 @@ mod engine_equivalence {
             "\"hello\"",
             "\"\"",
             "\"a b\"",
-            "\"中文\"",
+            "\"αβ\"",
             "\"a\\\"b\"",
             "\"a\\\\b\"",
             "\"\\\\u1234\"",
@@ -840,7 +844,7 @@ mod engine_equivalence {
             "{\"a\":\"{x}\",\"b\":1}",
             "{\"a\":\"\"}",
             "{\"a\":[1,{\"b\":2}]}",
-            "{\"中文\":1}",
+            "{\"αβ\":1}",
             "{\"\":1}",
             "{\"a\":-1}",
             "{\"a\":-0}",
@@ -1068,7 +1072,7 @@ mod engine_equivalence {
             "back\u{8}space",
             "form\u{C}feed",
             "\u{01}control",
-            "中文 emoji 😀",
+            "αβ emoji 😀",
             "mix \"\\\t\n\r\u{1F}\u{7f}end",
         ] {
             assert_eq!(

@@ -49,6 +49,10 @@ macro_rules! list_w {
             pub fn as_list(&self) -> &Vec<T> {
                 &self.0
             }
+            // P1 exception: the name stays consistent with the as_list/as_vec
+            // family; implementing the AsMut trait would change method
+            // resolution at 28 call sites — the risk outweighs the benefit.
+            #[allow(clippy::should_implement_trait)]
             pub fn as_mut(&mut self) -> &mut Vec<T> {
                 &mut self.0
             }

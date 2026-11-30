@@ -301,8 +301,7 @@ pub fn quote_contract_storage_fee(
                 snapshot.capacity,
                 p_max,
             )?;
-            let minimum =
-                calc_contract_protocol_cost_min_with_periods(ctx, charge_bytes, periods)?;
+            let minimum = calc_contract_protocol_cost_min_with_periods(ctx, charge_bytes, periods)?;
             Some((minimum, periods))
         }
         _ => None,
@@ -398,13 +397,13 @@ fn linked_parent_composition_error(
     let mut hook_owner = std::collections::HashMap::new();
     for (parent_index, hooks) in parent_hooks.iter().enumerate() {
         for hook in hooks {
-            if let Some(previous) = hook_owner.insert(*hook, parent_index) {
-                if previous != parent_index {
-                    return Some(format!(
-                        "hook {} is declared by inherit parents at indexes {} and {}",
-                        hook, previous, parent_index
-                    ));
-                }
+            if let Some(previous) = hook_owner.insert(*hook, parent_index)
+                && previous != parent_index
+            {
+                return Some(format!(
+                    "hook {} is declared by inherit parents at indexes {} and {}",
+                    hook, previous, parent_index
+                ));
             }
         }
     }
@@ -431,7 +430,13 @@ fn check_static_inherit_parents(
             return errf!("inherit parent {} must be update-locked", p.to_readable());
         }
         parent_libraries.push(sto.library.as_list().to_vec());
-        parent_hooks.push(sto.abstcalls.as_list().iter().map(|hook| hook.sign[0]).collect());
+        parent_hooks.push(
+            sto.abstcalls
+                .as_list()
+                .iter()
+                .map(|hook| hook.sign[0])
+                .collect(),
+        );
     }
     if let Some(reason) = linked_parent_composition_error(
         root_contract.inherit.as_list(),
@@ -460,9 +465,11 @@ mod linked_parent_composition_tests {
     fn linked_parent_library_must_be_an_instance_member() {
         let members = [contract_address(1), contract_address(2)];
         let parents = [vec![contract_address(3)], vec![]];
-        assert!(linked_parent_composition_error(&members, &parents, &[vec![], vec![]])
-            .unwrap()
-            .contains("not an instance inherit member"));
+        assert!(
+            linked_parent_composition_error(&members, &parents, &[vec![], vec![]])
+                .unwrap()
+                .contains("not an instance inherit member")
+        );
     }
 
     #[test]
@@ -470,13 +477,11 @@ mod linked_parent_composition_tests {
         let members = [contract_address(1), contract_address(2)];
         let hooks = [vec![7], vec![7]];
         assert!(linked_parent_composition_error(&members, &[vec![], vec![]], &hooks).is_none());
-        assert!(linked_parent_composition_error(
-            &members,
-            &[vec![contract_address(1)], vec![]],
-            &hooks
-        )
-        .unwrap()
-        .contains("declared by inherit parents"));
+        assert!(
+            linked_parent_composition_error(&members, &[vec![contract_address(1)], vec![]], &hooks)
+                .unwrap()
+                .contains("declared by inherit parents")
+        );
     }
 }
 
@@ -686,7 +691,13 @@ fn check_static_call_targets(
                 );
             }
             if meta.is_rv64im
-                && !matches!(call, CallSpec::Invoke { effect: crate::rt::EffectMode::Pure, .. })
+                && !matches!(
+                    call,
+                    CallSpec::Invoke {
+                        effect: crate::rt::EffectMode::Pure,
+                        ..
+                    }
+                )
             {
                 return errf!(
                     "{}: rv64im function 0x{} resolved in {} requires pure call",
@@ -1149,7 +1160,10 @@ mod contract_deploy_exec_tests {
         let size = contract_deploy_charge_bytes(&nonempty_contract());
         let min_full = contract_protocol_cost_min(&ctx, size, 10_000).unwrap();
 
-        let mut below = make_deploy(Amount::coin_u128(u232_of(&min_full) - 1, base::FEE_PRICING_UNIT));
+        let mut below = make_deploy(Amount::coin_u128(
+            u232_of(&min_full) - 1,
+            base::FEE_PRICING_UNIT,
+        ));
         // 1 u232 below a 238-aligned minimum is still below it.
         below.contract = nonempty_contract();
         assert!(
@@ -1304,7 +1318,10 @@ mod contract_deploy_exec_tests {
         // each discounted deploy needs its own nonce (fresh contract address)
         let mut nonce = 1u32;
         let mut discounted_deploy = |ctx: &mut TestCtx| {
-            let mut act = make_deploy(Amount::coin_u128(u232_of(&min_full) - 1, base::FEE_PRICING_UNIT));
+            let mut act = make_deploy(Amount::coin_u128(
+                u232_of(&min_full) - 1,
+                base::FEE_PRICING_UNIT,
+            ));
             act.nonce = Uint4::from(nonce);
             nonce += 1;
             act.contract = nonempty_contract();
@@ -1338,11 +1355,11 @@ mod contract_deploy_exec_tests {
         // periods → HAC, per the §3.4 table. All rows are multiples of 10⁶ u232
         // so ceil-to-238 leaves the u232 figure unchanged.
         let table: [(u64, u128); 5] = [
-            (10, 5_000_000_000_000_000),           // 0.5 HAC
-            (1_000, 500_000_000_000_000_000),      // 50 HAC
-            (5_000, 2_500_000_000_000_000_000),    // 250 HAC
-            (9_000, 4_500_000_000_000_000_000),    // 450 HAC
-            (10_000, 5_000_000_000_000_000_000),   // 500 HAC
+            (10, 5_000_000_000_000_000),         // 0.5 HAC
+            (1_000, 500_000_000_000_000_000),    // 50 HAC
+            (5_000, 2_500_000_000_000_000_000),  // 250 HAC
+            (9_000, 4_500_000_000_000_000_000),  // 450 HAC
+            (10_000, 5_000_000_000_000_000_000), // 500 HAC
         ];
         for (periods, expected_u232) in table {
             let min = contract_protocol_cost_min(&ctx, bytes, periods).unwrap();
@@ -1377,7 +1394,10 @@ mod contract_deploy_exec_tests {
         let size = contract_deploy_charge_bytes(&nonempty_contract());
         let min_full = contract_protocol_cost_min(&ctx, size, 10_000).unwrap();
         // discount-band fee (below full price) books quota exactly like strict mode
-        let mut disc = make_deploy(Amount::coin_u128(u232_of(&min_full) - 1, base::FEE_PRICING_UNIT));
+        let mut disc = make_deploy(Amount::coin_u128(
+            u232_of(&min_full) - 1,
+            base::FEE_PRICING_UNIT,
+        ));
         disc.contract = nonempty_contract();
         disc.execute(&mut ctx).unwrap();
         assert_eq!(used_discount_bytes(&ctx), size as u128);
@@ -1392,7 +1412,10 @@ mod contract_deploy_exec_tests {
         );
         // below the discount floor: no price-curve check in fast sync (still booked)
         let min_disc = contract_protocol_cost_min(&ctx, size, 10).unwrap();
-        let mut below = make_deploy(Amount::coin_u128(u232_of(&min_disc) - 1, base::FEE_PRICING_UNIT));
+        let mut below = make_deploy(Amount::coin_u128(
+            u232_of(&min_disc) - 1,
+            base::FEE_PRICING_UNIT,
+        ));
         below.contract = nonempty_contract();
         below.execute(&mut ctx).unwrap();
         assert_eq!(used_discount_bytes(&ctx), size as u128 * 2);
@@ -1492,7 +1515,10 @@ mod contract_deploy_exec_tests {
         let nonce = Uint4::from(1);
         let caddr = ContractAddress::calculate(&addr, &nonce);
         let min_full = contract_protocol_cost_min(&ctx, deploy_charge_bytes, 10_000).unwrap();
-        let mut deploy = make_deploy(Amount::coin_u128(u232_of(&min_full) - 1, base::FEE_PRICING_UNIT));
+        let mut deploy = make_deploy(Amount::coin_u128(
+            u232_of(&min_full) - 1,
+            base::FEE_PRICING_UNIT,
+        ));
         deploy.nonce = nonce;
         deploy.contract = contract;
         deploy.execute(&mut ctx).unwrap();
@@ -1560,7 +1586,10 @@ mod contract_deploy_exec_tests {
         let min_full =
             contract_protocol_cost_min(&ctx, contract_deploy_charge_bytes(&contract), 10_000)
                 .unwrap();
-        let mut deploy = make_deploy(Amount::coin_u128(u232_of(&min_full) - 1, base::FEE_PRICING_UNIT));
+        let mut deploy = make_deploy(Amount::coin_u128(
+            u232_of(&min_full) - 1,
+            base::FEE_PRICING_UNIT,
+        ));
         deploy.nonce = nonce;
         deploy.contract = contract;
         deploy.execute(&mut ctx).unwrap();
@@ -1592,13 +1621,10 @@ mod contract_deploy_exec_tests {
     #[test]
     fn quote_omits_discount_when_charge_exceeds_remaining_quota() {
         let mut ctx = seeded_discount_ctx(false, DISCOUNT_H0 + 1000, 1_000_000, 1_000_000);
-        let snapshot = read_block_contract_storage_snapshot(
-            &ctx.layer,
-            &ctx.vm_params,
-            ctx.env.block.height,
-        )
-        .unwrap()
-        .unwrap();
+        let snapshot =
+            read_block_contract_storage_snapshot(&ctx.layer, &ctx.vm_params, ctx.env.block.height)
+                .unwrap()
+                .unwrap();
         consume_block_contract_storage_discount(&mut ctx.layer, &snapshot, 16_000).unwrap();
         let too_big = quote_contract_storage_fee(&mut ctx, 1_000).unwrap();
         assert!(too_big.discount.is_none());

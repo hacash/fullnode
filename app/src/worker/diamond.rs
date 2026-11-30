@@ -155,9 +155,10 @@ fn result_loop(conf: DiaWorkConf, rx: mpsc::Receiver<DiamondMiningResult>, worke
         while let Ok(result) = rx.try_recv() {
             total_nonce_space = total_nonce_space.saturating_add(result.nonce_space);
             total_elapsed += result.elapsed_secs;
-            if best_batch.as_ref().map_or(true, |best| {
-                diamond_more_power(&result.diamond_string, &best.diamond_string)
-            }) {
+            if best_batch
+                .as_ref()
+                .is_none_or(|best| diamond_more_power(&result.diamond_string, &best.diamond_string))
+            {
                 best_batch = Some(result.clone());
             }
             if let Some(success) = result.success {

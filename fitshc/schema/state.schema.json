@@ -1,0 +1,155 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hacash.fitsh/schema/state.schema.json",
+  "title": "fitshc test state.json",
+  "description": "Simulation prelude for `fitshc test` (the new *.test.fitsh track): chain height, author, genesis balances, asset metadata registrations, contract storage writes and world-layer names. Two parsers accept this document and MUST stay in agreement: the world layer `fitshc/src/teststate.rs::parse_state_json` (CLI side, reads everything including `names`) and the chain layer `testkit/src/sim/simchain.rs::parse_state_json` (skips `names` unread). Unknown fields are errors in both, which this schema mirrors with additionalProperties: false. Constraint finer than JSON Schema (duplicate keys are rejected by the position-annotated parser `testkit/src/sim/posjson.rs`, and cross-field checks like issuer resolvability, serial/cap > 0, ticket/name readability) is enforced by the parsers and pinned by the testkit round-trip test (testkit/tests/state_json_roundtrip.rs), not by this file.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "height": {
+      "description": "Starting block height of the simulated chain (u64). Default 0 when absent.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "author": {
+      "description": "Readable address (base58 text) of the default block author; also the default block-reward recipient. Absent = the all-zero address.",
+      "type": "string"
+    },
+    "balances": {
+      "description": "Genesis ledger writes. Keys are account names (resolved through the run's name table: `names` entries, declared accounts, preallocated deploy names, `caller`) or readable addresses.",
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/balanceEntry" }
+    },
+    "asset_metas": {
+      "description": "Per-serial asset metadata registrations, applied before balances (production AssetCreate order: metadata precedes the issuer balance grant). Keys are canonical decimal serials: no leading zero and not \"0\". The mainnet min-serial / issuance pacing and protocol fee are deliberately NOT enforced here (test genesis registers arbitrary serials, e.g. LP tokens).",
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[1-9][0-9]*$"
+      },
+      "additionalProperties": { "$ref": "#/$defs/assetMeta" }
+    },
+    "storage": {
+      "description": "Direct contract KV writes. Keys are contract names or readable addresses; values are lists of {key, value} pairs whose text is an --args-style literal: decimal integer, 0x-prefixed hex bytes, or a readable address.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": { "$ref": "#/$defs/storageItem" }
+      }
+    },
+    "names": {
+      "description": "World-layer name base (REFACTOR-LIST section 4.1), consumed in JSON object order by the fitshc world layer. Two entry forms: a readable address string (fixed anchor / display name) or an object with a `pass` field (account derived from the passphrase). The chain-layer parser skips this field unread, so files carrying it are accepted byte-for-byte identically by both.",
+      "type": "object",
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "string",
+            "description": "Readable address anchor."
+          },
+          {
+            "type": "object",
+            "description": "Derived account.",
+            "additionalProperties": false,
+            "required": ["pass"],
+            "properties": {
+              "pass": { "type": "string" }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "balanceEntry": {
+      "description": "One account's genesis balance; omitted subfields mean zero (PLAN T6).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "hac": {
+          "description": "HAC amount text parsed with `field::Amount::from`: `<digits>:<unit u8>` (e.g. \"100:248\"), a plain mei integer, a decimal fraction (\"1.5\"), or the same with comma grouping (\"1,000:248\").",
+          "type": "string",
+          "pattern": "^-?[0-9][0-9,]*(?:[.:][0-9]+)?$"
+        },
+        "sat": {
+          "description": "Satoshi balance, plain integer (u64).",
+          "type": "integer",
+          "minimum": 0
+        },
+        "diamonds": {
+          "description": "Diamond names held by this account (the whole holding is built from this list).",
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "assets": {
+          "description": "Fungible asset holdings per serial.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["serial", "amount"],
+            "properties": {
+              "serial": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Asset serial (u64)."
+              },
+              "amount": {
+                "description": "Holding amount: non-negative integer, or the same as a decimal string (string form is accepted by the world layer via Amount::from; the chain layer reads integers).",
+                "oneOf": [
+                  { "type": "integer", "minimum": 0 },
+                  { "type": "string", "pattern": "^[0-9]+$" }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "assetMeta": {
+      "description": "Metadata for one asset serial, mirroring the production AssetCreate invariants that are height- and policy-independent.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["issuer", "cap", "decimals"],
+      "properties": {
+        "issuer": {
+          "description": "Account name, (not-yet-)deployed contract name, or readable address; resolved against the run's name table. Must be a supported, non-system address.",
+          "type": "string"
+        },
+        "cap": {
+          "description": "Total supply in atoms (production AssetCreate `supply`), must be > 0; a non-negative integer or the same as a decimal string.",
+          "oneOf": [
+            { "type": "integer", "minimum": 1 },
+            { "type": "string", "pattern": "^[0-9]+$" }
+          ]
+        },
+        "decimals": {
+          "description": "Decimal places, 0..=16.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16
+        },
+        "ticket": {
+          "description": "Ticker, 1..=10 readable ASCII characters. Default \"TEST\".",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 10
+        },
+        "name": {
+          "description": "Display name, 1..=32 readable ASCII characters. Default \"asset <serial>\".",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        }
+      }
+    },
+    "storageItem": {
+      "description": "One contract storage cell write; both fields are --args-style literal text (decimal integer, 0x hex bytes, readable address) and both are required.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "value"],
+      "properties": {
+        "key": { "type": "string" },
+        "value": { "type": "string" }
+      }
+    }
+  }
+}

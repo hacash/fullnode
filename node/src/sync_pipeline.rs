@@ -20,6 +20,18 @@ const MAX_BLOCKING_ENQUEUE_TASKS: usize = 4;
 const SYNC_WATCH_INTERVAL: Duration = Duration::from_secs(5);
 const SYNC_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Buffered out-of-order block responses keyed by height: header, meta
+/// payload bytes, peer height-bitmap sources and block refs.
+type PendingBlocks = BTreeMap<
+    u64,
+    (
+        crate::p2p::syncwire::BlocksHeader,
+        Vec<u8>,
+        Arc<Vec<u32>>,
+        Arc<Vec<base::BlockRef>>,
+    ),
+>;
+
 fn blocking_enqueue_gate() -> &'static Arc<tokio::sync::Semaphore> {
     static GATE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
     GATE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_BLOCKING_ENQUEUE_TASKS)))
@@ -93,15 +105,7 @@ pub(crate) struct SyncSession {
     pub inflight: BTreeMap<u64, (u64, u32)>,
     /// Out-of-order responses (each is dispatched independently) buffered here
     /// until the next contiguous height is ready for the ordered chain pipeline.
-    pub pending: BTreeMap<
-        u64,
-        (
-            crate::p2p::syncwire::BlocksHeader,
-            Vec<u8>,
-            Arc<Vec<u32>>,
-            Arc<Vec<base::BlockRef>>,
-        ),
-    >,
+    pub pending: PendingBlocks,
     pub next_apply_start: u64,
     /// Updated on either a network response or applying another 200 blocks.
     /// The watchdog must treat both as liveness during queue backpressure.
@@ -210,12 +214,14 @@ impl P2PNode {
         let cancel = Arc::new(AtomicBool::new(false));
         let last_activity = Arc::new(Mutex::new(Instant::now()));
         let pending_print_batches = Arc::new(Mutex::new(VecDeque::new()));
-        let mut opts = PipelineOptions::default();
-        opts.cancel = Some(cancel.clone());
-        opts.progress_sink = Some(Arc::new(SyncProgressPrinter::new(
-            last_activity.clone(),
-            pending_print_batches.clone(),
-        )));
+        let opts = PipelineOptions {
+            cancel: Some(cancel.clone()),
+            progress_sink: Some(Arc::new(SyncProgressPrinter::new(
+                last_activity.clone(),
+                pending_print_batches.clone(),
+            ))),
+            ..Default::default()
+        };
         let sync_mode = if self.engine.config().fast_sync {
             ApplyMode::FastSync
         } else {
@@ -279,14 +285,13 @@ impl P2PNode {
                             .unwrap_or(report.final_height);
                         // The apply pipeline may stop at a held external block while
                         // responses are in flight: stop that session before replaying.
-                        if let Ok(mut g) = sync_session.lock() {
-                            if g.as_ref().is_some_and(|s| {
+                        if let Ok(mut g) = sync_session.lock()
+                            && g.as_ref().is_some_and(|s| {
                                 s.generation == generation && s.peer_id == cleanup_peer_id
-                            }) {
-                                if let Some(session) = g.take() {
-                                    session.cancel();
-                                }
-                            }
+                            })
+                            && let Some(session) = g.take()
+                        {
+                            session.cancel();
                         }
                         node_for_apply.drain_all_orphans();
                         if report.held_blocks.is_empty() {
@@ -609,8 +614,8 @@ impl P2PNode {
             if let Ok(mut batches) = pending_print_batches.lock() {
                 batches.push_back(print);
             }
-            if !blocks.is_empty() {
-                if let Err(e) = push_validated_blocks(
+            if !blocks.is_empty()
+                && let Err(e) = push_validated_blocks(
                     sender.clone(),
                     blocks,
                     remote_tip,
@@ -619,10 +624,9 @@ impl P2PNode {
                     decoded_blocks,
                 )
                 .await
-                {
-                    self.stop_sync_session(&peer_id, &format!("enqueue blocks failed: {}", e));
-                    return Err(e);
-                }
+            {
+                self.stop_sync_session(&peer_id, &format!("enqueue blocks failed: {}", e));
+                return Err(e);
             }
         }
         if caught_up {

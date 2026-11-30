@@ -326,10 +326,8 @@ pub(crate) fn diamond_bidding_handler(ctx: &ApiExecCtx, req: ApiRequest) -> ApiR
         format!("\"number\":{}", lastdia.number.uint() + 1),
         format!("\"list\":[{}]", datalist.join(",")),
     ];
-    if since {
-        if let Ok(blk) = load_block_by_key(ctx, &lastdia.born_height.uint().to_string()) {
-            fields.push(format!("\"since\":{}", blk.block().timestamp()));
-        }
+    if since && let Ok(blk) = load_block_by_key(ctx, &lastdia.born_height.uint().to_string()) {
+        fields.push(format!("\"since\":{}", blk.block().timestamp()));
     }
     if !ctx.engine.validate_optimistic(start_epoch) {
         return api_error("state changed");

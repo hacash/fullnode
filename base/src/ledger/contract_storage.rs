@@ -43,9 +43,7 @@ pub struct ContractStorageBudget {
 
 impl Encode for ContractStorageBudget {
     fn size(&self) -> usize {
-        self.state_version.size()
-            + self.remaining_bytes.size()
-            + self.applied_capacity_bytes.size()
+        self.state_version.size() + self.remaining_bytes.size() + self.applied_capacity_bytes.size()
     }
 
     fn encode_to(&self, out: &mut Vec<u8>) {
@@ -76,8 +74,7 @@ impl Decode for ContractStorageBudget {
 /// Fatal lifecycle/state error: a budget invariant broke, replaying with any other
 /// outcome cannot reach consensus, so the node must stop loudly.
 fn budget_fatal(msg: impl std::fmt::Display) -> sys::Error {
-    sys::Error::abort(format!("contract storage budget: {msg}"))
-        .with_code(STATE_DECODE_FAILED_CODE)
+    sys::Error::abort(format!("contract storage budget: {msg}")).with_code(STATE_DECODE_FAILED_CODE)
 }
 
 /// Read the persisted budget record (state decode failures surface as Abort).
@@ -86,10 +83,7 @@ pub fn read_contract_storage_budget(read: &dyn StateRead) -> Ret<Option<Contract
 }
 
 /// Write the persisted budget record.
-pub fn set_contract_storage_budget(
-    layer: &mut dyn StateLayer,
-    budget: &ContractStorageBudget,
-) {
+pub fn set_contract_storage_budget(layer: &mut dyn StateLayer, budget: &ContractStorageBudget) {
     let mut out = Vec::new();
     budget.encode_to(&mut out);
     layer.set(&[KEY_CONTRACT_STORAGE_BUDGET], out);
@@ -144,7 +138,9 @@ pub fn init_block_contract_storage_budget(
         return Ok(None);
     }
     let Some((_, rate)) = storage.active_entry(height) else {
-        return Err(budget_fatal(format!("no active schedule entry at {height}")));
+        return Err(budget_fatal(format!(
+            "no active schedule entry at {height}"
+        )));
     };
     let capacity = storage.capacity_at(height)?;
     let rate = u128::from(rate);
@@ -208,7 +204,9 @@ pub fn read_block_contract_storage_snapshot(
         return Ok(None);
     }
     let Some((_, rate)) = storage.active_entry(height) else {
-        return Err(budget_fatal(format!("no active schedule entry at {height}")));
+        return Err(budget_fatal(format!(
+            "no active schedule entry at {height}"
+        )));
     };
     let capacity = storage.capacity_at(height)?;
     let start = read_u128_transient(read, BLOCK_BUDGET_START_KEY)?
@@ -365,10 +363,14 @@ pub fn verify_block_contract_storage_state(
 ) -> Rerr {
     let storage = vp.contract_storage_fee;
     if read_u128_transient(read, BLOCK_BUDGET_START_KEY)?.is_some() {
-        return Err(budget_fatal("transient budget start key leaked into settled state"));
+        return Err(budget_fatal(
+            "transient budget start key leaked into settled state",
+        ));
     }
     if read_u128_transient(read, BLOCK_BUDGET_USED_KEY)?.is_some() {
-        return Err(budget_fatal("transient budget used key leaked into settled state"));
+        return Err(budget_fatal(
+            "transient budget used key leaked into settled state",
+        ));
     }
     if storage.is_disabled() {
         if read_contract_storage_budget(read)?.is_some() {
@@ -491,8 +493,11 @@ pub fn contract_storage_fee_facts(
     let periods = storage.discount_periods(remaining, capacity, p_max)?;
     let quota = storage.block_quota(remaining);
     let refill_lo = remaining.saturating_sub(quota);
-    let next_lo = refill_lo.checked_add(rate).unwrap_or(u128::MAX).min(capacity);
-    let next_hi = remaining.checked_add(rate).unwrap_or(capacity).min(capacity);
+    let next_lo = refill_lo.saturating_add(rate).min(capacity);
+    let next_hi = remaining
+        .checked_add(rate)
+        .unwrap_or(capacity)
+        .min(capacity);
     let next_periods_lo = storage.discount_periods(next_lo, capacity, p_max)?;
     let next_periods_hi = storage.discount_periods(next_hi, capacity, p_max)?;
     Ok(ContractStorageFeeFacts {
@@ -618,15 +623,26 @@ mod tests {
         vp: &VmExecutionParams,
         discount_bytes: &[usize],
     ) -> StateChunkRef {
-        let mut b = StateChunkRef::block_exec_on(parent, block(height, Hash::from([height as u8; 32])), ForkChoiceKey::from_height(height)).unwrap();
+        let mut b = StateChunkRef::block_exec_on(
+            parent,
+            block(height, Hash::from([height as u8; 32])),
+            ForkChoiceKey::from_height(height),
+        )
+        .unwrap();
         let snapshot = init_block_contract_storage_budget(&mut b, vp, height).unwrap();
         for &bytes in discount_bytes {
             let snapshot = snapshot.expect("discount tx only when active");
             // tx-level read-modify-write then commit
             let mut tx = b.spawn_tx_child(Hash::from([bytes as u8; 32])).unwrap();
-            let tx_snap = read_block_contract_storage_snapshot(&tx, vp, height).unwrap().unwrap();
-            let consumed = consume_block_contract_storage_discount(&mut tx, &tx_snap, bytes).unwrap();
-            assert_eq!(consumed.used_discount - tx_snap.used_discount, bytes as u128);
+            let tx_snap = read_block_contract_storage_snapshot(&tx, vp, height)
+                .unwrap()
+                .unwrap();
+            let consumed =
+                consume_block_contract_storage_discount(&mut tx, &tx_snap, bytes).unwrap();
+            assert_eq!(
+                consumed.used_discount - tx_snap.used_discount,
+                bytes as u128
+            );
             let parent = tx.commit_to_parent().unwrap();
             assert!(parent.ptr_eq(&b));
             let _ = snapshot;
@@ -676,8 +692,16 @@ mod tests {
             ..mainnet_like_params()
         };
         let mut b = StateChunkRef::block_draft_on(&root, 1);
-        assert!(init_block_contract_storage_budget(&mut b, &vp_disabled, 1).unwrap().is_none());
-        assert!(settle_block_contract_storage_budget(&mut b, &vp_disabled, 1).unwrap().is_none());
+        assert!(
+            init_block_contract_storage_budget(&mut b, &vp_disabled, 1)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            settle_block_contract_storage_budget(&mut b, &vp_disabled, 1)
+                .unwrap()
+                .is_none()
+        );
         verify_block_contract_storage_state(&b, &vp_disabled, 1).unwrap();
         assert!(read_contract_storage_budget(&b).unwrap().is_none());
         // the transient keys must not leak even in a no-op lifecycle
@@ -711,8 +735,15 @@ mod tests {
         let mut start_remaining = Vec::new();
         for i in 0..=1000u64 {
             let height = 10_000 + i;
-            let mut b = StateChunkRef::block_exec_on(&tip, block(height, Hash::from([(height % 256) as u8; 32])), ForkChoiceKey::from_height(height)).unwrap();
-            let snap = init_block_contract_storage_budget(&mut b, &vp, height).unwrap().unwrap();
+            let mut b = StateChunkRef::block_exec_on(
+                &tip,
+                block(height, Hash::from([(height % 256) as u8; 32])),
+                ForkChoiceKey::from_height(height),
+            )
+            .unwrap();
+            let snap = init_block_contract_storage_budget(&mut b, &vp, height)
+                .unwrap()
+                .unwrap();
             start_remaining.push(snap.remaining_start);
             settle_block_contract_storage_budget(&mut b, &vp, height).unwrap();
             verify_block_contract_storage_state(&b, &vp, height).unwrap();
@@ -740,7 +771,12 @@ mod tests {
         let mut tip = root.clone();
         for i in 0..=1000u64 {
             let h = 10_000 + i;
-            let mut b = StateChunkRef::block_exec_on(&tip, block(h, Hash::from([1; 32])), ForkChoiceKey::from_height(h)).unwrap();
+            let mut b = StateChunkRef::block_exec_on(
+                &tip,
+                block(h, Hash::from([1; 32])),
+                ForkChoiceKey::from_height(h),
+            )
+            .unwrap();
             init_block_contract_storage_budget(&mut b, &vp, h).unwrap();
             settle_block_contract_storage_budget(&mut b, &vp, h).unwrap();
             tip.attach_block_child(&b).unwrap();
@@ -749,10 +785,16 @@ mod tests {
         assert_eq!(head_budget(&tip).remaining_bytes.uint(), 1_000_000);
         // block uses 15,000 discount bytes across three txs (≤ K_max 16,384)
         let b1 = execute_block_lifecycle(&tip, 11_001, &vp, &[5_000, 5_000, 5_000]);
-        assert_eq!(head_budget(&b1).remaining_bytes.uint(), 1_000_000 - 15_000 + 1_000);
+        assert_eq!(
+            head_budget(&b1).remaining_bytes.uint(),
+            1_000_000 - 15_000 + 1_000
+        );
         // an idle block refills by R
         let b2 = execute_block_lifecycle(&b1, 11_002, &vp, &[]);
-        assert_eq!(head_budget(&b2).remaining_bytes.uint(), 1_000_000 - 15_000 + 2_000);
+        assert_eq!(
+            head_budget(&b2).remaining_bytes.uint(),
+            1_000_000 - 15_000 + 2_000
+        );
     }
 
     /// §9 rows: a transaction above the remaining quota is rejected (all-or-nothing);
@@ -764,39 +806,62 @@ mod tests {
         let mut tip = root.clone();
         for i in 0..=1000u64 {
             let h = 10_000 + i;
-            let mut b = StateChunkRef::block_exec_on(&tip, block(h, Hash::from([1; 32])), ForkChoiceKey::from_height(h)).unwrap();
+            let mut b = StateChunkRef::block_exec_on(
+                &tip,
+                block(h, Hash::from([1; 32])),
+                ForkChoiceKey::from_height(h),
+            )
+            .unwrap();
             init_block_contract_storage_budget(&mut b, &vp, h).unwrap();
             settle_block_contract_storage_budget(&mut b, &vp, h).unwrap();
             tip.attach_block_child(&b).unwrap();
             tip = b;
         }
-        let mut b = StateChunkRef::block_exec_on(&tip, block(11_001, Hash::from([2; 32])), ForkChoiceKey::from_height(11_001)).unwrap();
-        let snap = init_block_contract_storage_budget(&mut b, &vp, 11_001).unwrap().unwrap();
+        let mut b = StateChunkRef::block_exec_on(
+            &tip,
+            block(11_001, Hash::from([2; 32])),
+            ForkChoiceKey::from_height(11_001),
+        )
+        .unwrap();
+        let snap = init_block_contract_storage_budget(&mut b, &vp, 11_001)
+            .unwrap()
+            .unwrap();
         // quota = min(1MB, 16KB) = 16,384
         assert_eq!(snap.quota, 16_384);
         // a single 20 KB discount tx is rejected
         let mut tx = b.spawn_tx_child(Hash::from([3; 32])).unwrap();
-        let tx_snap = read_block_contract_storage_snapshot(&tx, &vp, 11_001).unwrap().unwrap();
+        let tx_snap = read_block_contract_storage_snapshot(&tx, &vp, 11_001)
+            .unwrap()
+            .unwrap();
         assert!(consume_block_contract_storage_discount(&mut tx, &tx_snap, 20_000).is_err());
         tx.discard().unwrap();
         // 12 KB then 5 KB > 16,384: committed in tx order, the second must reject
         let mut tx1 = b.spawn_tx_child(Hash::from([4; 32])).unwrap();
-        let s1 = read_block_contract_storage_snapshot(&tx1, &vp, 11_001).unwrap().unwrap();
+        let s1 = read_block_contract_storage_snapshot(&tx1, &vp, 11_001)
+            .unwrap()
+            .unwrap();
         consume_block_contract_storage_discount(&mut tx1, &s1, 12_000).unwrap();
         tx1.commit_to_parent().unwrap();
         let mut tx2 = b.spawn_tx_child(Hash::from([5; 32])).unwrap();
-        let s2 = read_block_contract_storage_snapshot(&tx2, &vp, 11_001).unwrap().unwrap();
+        let s2 = read_block_contract_storage_snapshot(&tx2, &vp, 11_001)
+            .unwrap()
+            .unwrap();
         assert_eq!(s2.used_discount, 12_000);
         assert!(consume_block_contract_storage_discount(&mut tx2, &s2, 5_000).is_err());
         tx2.discard().unwrap();
         // exactly-at-cap allowed: 4,384 more
         let mut tx3 = b.spawn_tx_child(Hash::from([6; 32])).unwrap();
-        let s3 = read_block_contract_storage_snapshot(&tx3, &vp, 11_001).unwrap().unwrap();
+        let s3 = read_block_contract_storage_snapshot(&tx3, &vp, 11_001)
+            .unwrap()
+            .unwrap();
         assert_eq!(s3.remaining_quota(), 16_384 - 12_000);
         consume_block_contract_storage_discount(&mut tx3, &s3, 4_384).unwrap();
         tx3.commit_to_parent().unwrap();
         settle_block_contract_storage_budget(&mut b, &vp, 11_001).unwrap();
-        assert_eq!(head_budget(&b).remaining_bytes.uint(), 1_000_000 - 16_384 + 1_000);
+        assert_eq!(
+            head_budget(&b).remaining_bytes.uint(),
+            1_000_000 - 16_384 + 1_000
+        );
     }
 
     /// §9 row: a failed transaction rolls its discount back with its chunk.
@@ -807,21 +872,35 @@ mod tests {
         let mut tip = root.clone();
         for i in 0..=1000u64 {
             let h = 10_000 + i;
-            let mut b = StateChunkRef::block_exec_on(&tip, block(h, Hash::from([1; 32])), ForkChoiceKey::from_height(h)).unwrap();
+            let mut b = StateChunkRef::block_exec_on(
+                &tip,
+                block(h, Hash::from([1; 32])),
+                ForkChoiceKey::from_height(h),
+            )
+            .unwrap();
             init_block_contract_storage_budget(&mut b, &vp, h).unwrap();
             settle_block_contract_storage_budget(&mut b, &vp, h).unwrap();
             tip.attach_block_child(&b).unwrap();
             tip = b;
         }
-        let mut b = StateChunkRef::block_exec_on(&tip, block(11_001, Hash::from([2; 32])), ForkChoiceKey::from_height(11_001)).unwrap();
+        let mut b = StateChunkRef::block_exec_on(
+            &tip,
+            block(11_001, Hash::from([2; 32])),
+            ForkChoiceKey::from_height(11_001),
+        )
+        .unwrap();
         init_block_contract_storage_budget(&mut b, &vp, 11_001).unwrap();
         // consume on a tx layer then fail/discard it
         let mut tx = b.spawn_tx_child(Hash::from([7; 32])).unwrap();
-        let s = read_block_contract_storage_snapshot(&tx, &vp, 11_001).unwrap().unwrap();
+        let s = read_block_contract_storage_snapshot(&tx, &vp, 11_001)
+            .unwrap()
+            .unwrap();
         consume_block_contract_storage_discount(&mut tx, &s, 8_000).unwrap();
         tx.discard().unwrap();
         // the used accumulator still reads zero after rollback
-        let s2 = read_block_contract_storage_snapshot(&b, &vp, 11_001).unwrap().unwrap();
+        let s2 = read_block_contract_storage_snapshot(&b, &vp, 11_001)
+            .unwrap()
+            .unwrap();
         assert_eq!(s2.used_discount, 0);
         settle_block_contract_storage_budget(&mut b, &vp, 11_001).unwrap();
         // nothing was consumed, refill +1000 is capped at C
@@ -846,8 +925,15 @@ mod tests {
         let tip = fabricate_record_head(&tip, 11_500, 500_000, 1_000_000);
         assert_eq!(head_budget(&tip).remaining_bytes.uint(), 500_000);
         // expansion block at 20_000 under the new schedule (C=2MB)
-        let mut b = StateChunkRef::block_exec_on(&tip, block(20_000, Hash::from([9; 32])), ForkChoiceKey::from_height(20_000)).unwrap();
-        let snap = init_block_contract_storage_budget(&mut b, &expanded, 20_000).unwrap().unwrap();
+        let mut b = StateChunkRef::block_exec_on(
+            &tip,
+            block(20_000, Hash::from([9; 32])),
+            ForkChoiceKey::from_height(20_000),
+        )
+        .unwrap();
+        let snap = init_block_contract_storage_budget(&mut b, &expanded, 20_000)
+            .unwrap()
+            .unwrap();
         // used 500,000 stays put; B jumps to 1,500,000
         assert_eq!(snap.remaining_start, 1_500_000);
         assert_eq!(snap.capacity, 2_000_000);
@@ -856,11 +942,26 @@ mod tests {
         assert_eq!(used_old, used_new);
         // §7.1: the expansion never raises prices — the used fraction is preserved
         // or diluted (full budget keeps the floor, exhausted budget gets cheaper).
-        let p_old = vp.contract_storage_fee.discount_periods(500_000, 1_000_000, 10_000).unwrap();
-        let p_new = expanded.contract_storage_fee.discount_periods(1_500_000, 2_000_000, 10_000).unwrap();
-        assert!(p_new <= p_old, "capacity expansion must never raise the current price");
-        let floor_old = vp.contract_storage_fee.discount_periods(1_000_000, 1_000_000, 10_000).unwrap();
-        let floor_new = expanded.contract_storage_fee.discount_periods(2_000_000, 2_000_000, 10_000).unwrap();
+        let p_old = vp
+            .contract_storage_fee
+            .discount_periods(500_000, 1_000_000, 10_000)
+            .unwrap();
+        let p_new = expanded
+            .contract_storage_fee
+            .discount_periods(1_500_000, 2_000_000, 10_000)
+            .unwrap();
+        assert!(
+            p_new <= p_old,
+            "capacity expansion must never raise the current price"
+        );
+        let floor_old = vp
+            .contract_storage_fee
+            .discount_periods(1_000_000, 1_000_000, 10_000)
+            .unwrap();
+        let floor_new = expanded
+            .contract_storage_fee
+            .discount_periods(2_000_000, 2_000_000, 10_000)
+            .unwrap();
         assert_eq!(floor_old, floor_new);
         settle_block_contract_storage_budget(&mut b, &expanded, 20_000).unwrap();
         let record = head_budget(&b);
@@ -881,7 +982,12 @@ mod tests {
             let mut tip = root.clone();
             for i in 0..=1000u64 {
                 let h = 10_000 + i;
-                let mut b = StateChunkRef::block_exec_on(&tip, block(h, Hash::from([1; 32])), ForkChoiceKey::from_height(h)).unwrap();
+                let mut b = StateChunkRef::block_exec_on(
+                    &tip,
+                    block(h, Hash::from([1; 32])),
+                    ForkChoiceKey::from_height(h),
+                )
+                .unwrap();
                 init_block_contract_storage_budget(&mut b, &profile, h).unwrap();
                 settle_block_contract_storage_budget(&mut b, &profile, h).unwrap();
                 tip.attach_block_child(&b).unwrap();
@@ -898,7 +1004,12 @@ mod tests {
         let root = root();
         let vp = mainnet_like_params();
         // leak of a start key into a settled block
-        let mut b = StateChunkRef::block_exec_on(&root, block(10_000, Hash::from([3; 32])), ForkChoiceKey::from_height(10_000)).unwrap();
+        let mut b = StateChunkRef::block_exec_on(
+            &root,
+            block(10_000, Hash::from([3; 32])),
+            ForkChoiceKey::from_height(10_000),
+        )
+        .unwrap();
         init_block_contract_storage_budget(&mut b, &vp, 10_000).unwrap();
         settle_block_contract_storage_budget(&mut b, &vp, 10_000).unwrap();
         b.set(BLOCK_BUDGET_START_KEY, Uint12::from(1u128).encode());
@@ -906,14 +1017,24 @@ mod tests {
         assert!(err.is_err());
         assert!(err.unwrap_err().is_abort());
         // missing persistent record after a transient setup (no settle ran)
-        let mut b2 = StateChunkRef::block_exec_on(&root, block(10_001, Hash::from([4; 32])), ForkChoiceKey::from_height(10_001)).unwrap();
+        let mut b2 = StateChunkRef::block_exec_on(
+            &root,
+            block(10_001, Hash::from([4; 32])),
+            ForkChoiceKey::from_height(10_001),
+        )
+        .unwrap();
         b2.set(BLOCK_BUDGET_START_KEY, Uint12::from(5u128).encode());
         b2.set(BLOCK_BUDGET_USED_KEY, Uint12::from(0u128).encode());
         let err = verify_block_contract_storage_state(&b2, &vp, 10_001);
         assert!(err.is_err());
         assert!(err.unwrap_err().is_abort());
         // capacity shrink: record applied at 1 MB, active capacity re-keyed smaller
-        let mut b3 = StateChunkRef::block_exec_on(&root, block(10_000, Hash::from([5; 32])), ForkChoiceKey::from_height(10_000)).unwrap();
+        let mut b3 = StateChunkRef::block_exec_on(
+            &root,
+            block(10_000, Hash::from([5; 32])),
+            ForkChoiceKey::from_height(10_000),
+        )
+        .unwrap();
         init_block_contract_storage_budget(&mut b3, &vp, 10_000).unwrap();
         settle_block_contract_storage_budget(&mut b3, &vp, 10_000).unwrap();
         let shrunk = {
@@ -928,7 +1049,12 @@ mod tests {
             contract_storage_fee: ContractStorageFeeParams::disabled(),
             ..vp
         };
-        let mut b4 = StateChunkRef::block_exec_on(&root, block(1, Hash::from([6; 32])), ForkChoiceKey::from_height(1)).unwrap();
+        let mut b4 = StateChunkRef::block_exec_on(
+            &root,
+            block(1, Hash::from([6; 32])),
+            ForkChoiceKey::from_height(1),
+        )
+        .unwrap();
         b4.set(&[KEY_CONTRACT_STORAGE_BUDGET], vec![1, 0, 0]);
         let err = verify_block_contract_storage_state(&b4, &vp_disabled, 1);
         assert!(err.is_err());
@@ -958,10 +1084,7 @@ mod tests {
         )
         .unwrap();
         init_block_contract_storage_budget(&mut oversized_start, &vp, 10_000).unwrap();
-        oversized_start.set(
-            BLOCK_BUDGET_START_KEY,
-            Uint12::from(1_000_001u128).encode(),
-        );
+        oversized_start.set(BLOCK_BUDGET_START_KEY, Uint12::from(1_000_001u128).encode());
         let err = read_block_contract_storage_snapshot(&oversized_start, &vp, 10_000)
             .expect_err("B_start above C must be a lifecycle error");
         assert!(err.is_abort());
@@ -976,7 +1099,9 @@ mod tests {
         // deterministic pseudo-random sweep over every possible remaining budget
         let mut x = 0x9e3779b97f4a7c15u64;
         let mut next = move || {
-            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             x >> 33
         };
         for _ in 0..5_000 {
@@ -991,14 +1116,20 @@ mod tests {
             if b > 1_000 && b < c {
                 let step_1000_more = storage.discount_periods(b - 1_000, c, 10_000).unwrap();
                 let diff = step_1000_more.saturating_sub(periods);
-                assert!(diff <= 20, "1000 more used bytes may step the price by at most two steps: {diff} at B {b}");
+                assert!(
+                    diff <= 20,
+                    "1000 more used bytes may step the price by at most two steps: {diff} at B {b}"
+                );
             }
         }
         // monotone sweep over the whole range at 1 KiB resolution
         let mut prev = u64::MAX;
         for step in (0u128..=c).step_by(1_000) {
             let p = storage.discount_periods(step, c, 10_000).unwrap();
-            assert!(p <= prev, "price must not rise as remaining grows: {p} > {prev} at B {step}");
+            assert!(
+                p <= prev,
+                "price must not rise as remaining grows: {p} > {prev} at B {step}"
+            );
             prev = p;
         }
         assert_eq!(prev, 10);
@@ -1014,32 +1145,53 @@ mod tests {
         // warm up to full capacity
         for i in 0..=1000u64 {
             let h = 10_000 + i;
-            let mut b = StateChunkRef::block_exec_on(&tip, block(h, Hash::from([1; 32])), ForkChoiceKey::from_height(h)).unwrap();
+            let mut b = StateChunkRef::block_exec_on(
+                &tip,
+                block(h, Hash::from([1; 32])),
+                ForkChoiceKey::from_height(h),
+            )
+            .unwrap();
             init_block_contract_storage_budget(&mut b, &vp, h).unwrap();
             settle_block_contract_storage_budget(&mut b, &vp, h).unwrap();
             tip.attach_block_child(&b).unwrap();
             tip = b;
         }
         // attacker submits 4-byte edits until quota is exhausted within one block
-        let mut b = StateChunkRef::block_exec_on(&tip, block(11_001, Hash::from([9; 32])), ForkChoiceKey::from_height(11_001)).unwrap();
-        let snap = init_block_contract_storage_budget(&mut b, &vp, 11_001).unwrap().unwrap();
+        let mut b = StateChunkRef::block_exec_on(
+            &tip,
+            block(11_001, Hash::from([9; 32])),
+            ForkChoiceKey::from_height(11_001),
+        )
+        .unwrap();
+        let snap = init_block_contract_storage_budget(&mut b, &vp, 11_001)
+            .unwrap()
+            .unwrap();
         let mut used = 0u128;
         while used + 4 <= snap.quota {
-            let mut tx = b.spawn_tx_child(Hash::from([(used % 255) as u8; 32])).unwrap();
-            let s = read_block_contract_storage_snapshot(&tx, &vp, 11_001).unwrap().unwrap();
+            let mut tx = b
+                .spawn_tx_child(Hash::from([(used % 255) as u8; 32]))
+                .unwrap();
+            let s = read_block_contract_storage_snapshot(&tx, &vp, 11_001)
+                .unwrap()
+                .unwrap();
             consume_block_contract_storage_discount(&mut tx, &s, 4).unwrap();
             tx.commit_to_parent().unwrap();
             used += 4;
         }
         // the next 4-byte edit must fail: quota fully drained
         let mut tx = b.spawn_tx_child(Hash::from([8; 32])).unwrap();
-        let s = read_block_contract_storage_snapshot(&tx, &vp, 11_001).unwrap().unwrap();
+        let s = read_block_contract_storage_snapshot(&tx, &vp, 11_001)
+            .unwrap()
+            .unwrap();
         assert!(consume_block_contract_storage_discount(&mut tx, &s, 4).is_err());
         tx.discard().unwrap();
         assert_eq!(used, 16_384);
         settle_block_contract_storage_budget(&mut b, &vp, 11_001).unwrap();
         // B dropped by exactly the quota; the refill cannot produce a negative balance
-        assert_eq!(head_budget(&b).remaining_bytes.uint(), 1_000_000 - 16_384 + 1_000);
+        assert_eq!(
+            head_budget(&b).remaining_bytes.uint(),
+            1_000_000 - 16_384 + 1_000
+        );
     }
 
     /// Arbitrary tx-set permutation never changes per-tx minima or the final D
@@ -1051,26 +1203,47 @@ mod tests {
         let mut tip = root.clone();
         for i in 0..=1000u64 {
             let h = 10_000 + i;
-            let mut b = StateChunkRef::block_exec_on(&tip, block(h, Hash::from([1; 32])), ForkChoiceKey::from_height(h)).unwrap();
+            let mut b = StateChunkRef::block_exec_on(
+                &tip,
+                block(h, Hash::from([1; 32])),
+                ForkChoiceKey::from_height(h),
+            )
+            .unwrap();
             init_block_contract_storage_budget(&mut b, &vp, h).unwrap();
             settle_block_contract_storage_budget(&mut b, &vp, h).unwrap();
             tip.attach_block_child(&b).unwrap();
             tip = b;
         }
         // two different orders of the same tx sizes under the full 16 KiB quota
-        for order in [[8_000u128, 4_000, 3_000], [3_000, 8_000, 4_000], [4_000, 3_000, 8_000]] {
-            let mut b = StateChunkRef::block_exec_on(&tip, block(11_001, Hash::from([order[0] as u8; 32])), ForkChoiceKey::from_height(11_001)).unwrap();
+        for order in [
+            [8_000u128, 4_000, 3_000],
+            [3_000, 8_000, 4_000],
+            [4_000, 3_000, 8_000],
+        ] {
+            let mut b = StateChunkRef::block_exec_on(
+                &tip,
+                block(11_001, Hash::from([order[0] as u8; 32])),
+                ForkChoiceKey::from_height(11_001),
+            )
+            .unwrap();
             init_block_contract_storage_budget(&mut b, &vp, 11_001).unwrap();
             let mut total = 0u128;
             for &sz in &order {
-                let mut tx = b.spawn_tx_child(Hash::from([(sz % 255) as u8; 32])).unwrap();
-                let s = read_block_contract_storage_snapshot(&tx, &vp, 11_001).unwrap().unwrap();
+                let mut tx = b
+                    .spawn_tx_child(Hash::from([(sz % 255) as u8; 32]))
+                    .unwrap();
+                let s = read_block_contract_storage_snapshot(&tx, &vp, 11_001)
+                    .unwrap()
+                    .unwrap();
                 consume_block_contract_storage_discount(&mut tx, &s, sz as usize).unwrap();
                 tx.commit_to_parent().unwrap();
                 total += sz;
             }
             settle_block_contract_storage_budget(&mut b, &vp, 11_001).unwrap();
-            assert_eq!(head_budget(&b).remaining_bytes.uint(), 1_000_000 - total + 1_000);
+            assert_eq!(
+                head_budget(&b).remaining_bytes.uint(),
+                1_000_000 - total + 1_000
+            );
         }
     }
 
@@ -1109,7 +1282,8 @@ mod tests {
         // discount at the head remaining 1000 bytes: step = ceil(1000·999k/1M) = 999
         // → periods = step × P_min = 9,990 (near full, budget nearly drained).
         // The charge equals K = min(B, K_max), so the discount is still grantable.
-        let p = vp.contract_storage_fee
+        let p = vp
+            .contract_storage_fee
             .discount_periods(1_000, 1_000_000, 10_000)
             .unwrap();
         assert_eq!(p, 9_990);
@@ -1122,10 +1296,7 @@ mod tests {
         assert_eq!(q_over.discount_u232, None);
         // the full-budget activation head quotes the 10-period floor discount
         let q_full = contract_storage_fee_quote(&full_tip, &vp, 10_001, 10_000).unwrap();
-        assert_eq!(
-            q_full.discount_u232,
-            Some(50_000_000_000u128 * 10_000 * 10)
-        );
+        assert_eq!(q_full.discount_u232, Some(50_000_000_000u128 * 10_000 * 10));
         // a missing record at any enabled height quotes the unused full bucket
         let q_missing = contract_storage_fee_quote(&root, &vp, 9_999, 1_000).unwrap();
         assert_eq!(
@@ -1164,7 +1335,12 @@ mod tests {
         assert_eq!(facts.rate, 1_000);
         assert_eq!(facts.capacity, 1_000_000);
         assert_eq!(facts.max_periods, 10_000);
-        assert_eq!(facts.periods, vp.contract_storage_fee.discount_periods(1_000, 1_000_000, 10_000).unwrap());
+        assert_eq!(
+            facts.periods,
+            vp.contract_storage_fee
+                .discount_periods(1_000, 1_000_000, 10_000)
+                .unwrap()
+        );
         // next range: worst case consumes the whole quota min(1,000, K_max) = 1,000
         assert_eq!(facts.next_remaining_hi, 1_000 + 1_000);
         assert_eq!(facts.next_remaining_lo, 1_000);
@@ -1301,13 +1477,18 @@ mod economic_sim_tests {
         }
         // Dumping to half the budget takes many blocks: 15,384 net drain per block
         // ⇒ a ~500k dump takes ≥ ceil(500_000/15_384) = 33 blocks even at the cap.
-        assert!(blocks >= 32, "single-block dump is blocked by K_max: took {blocks} blocks");
+        assert!(
+            blocks >= 32,
+            "single-block dump is blocked by K_max: took {blocks} blocks"
+        );
         // While the budget depletes the discount price never falls: 100%-…-full dump
         // cannot be executed at floor prices.
         let mut prev = 0u64;
         for (i, p) in periods_seen.iter().enumerate() {
             if i > 0 && *p < prev {
-                panic!("discount price must not fall during a sustained dump (block {i}: {p} < {prev})");
+                panic!(
+                    "discount price must not fall during a sustained dump (block {i}: {p} < {prev})"
+                );
             }
             prev = *p;
         }
@@ -1334,7 +1515,10 @@ mod economic_sim_tests {
             let chunk = MAX_TX.min(total - charged);
             assert!(chunk <= MAX_TX);
             let used = chunk.min(b.min(MAX_TX)); // quota bound
-            assert!(used == chunk, "a 16 KiB chunk fits one block's quota when funded");
+            assert!(
+                used == chunk,
+                "a 16 KiB chunk fits one block's quota when funded"
+            );
             // fee is per real chunk bytes at the current price
             let _ = burn(chunk, periods(&storage, b));
             b = (b - chunk + 1_000).min(1_000_000);
@@ -1369,7 +1553,10 @@ mod economic_sim_tests {
         // the overwrite pays the same per-byte price as a fresh write would.
         assert!(fee_ph > 0 && fee_ow > 0);
         assert_eq!(fee_ow, burn(overwrite, p1));
-        assert!(p1 <= p0, "idle refill may only improve the price, never worsen it");
+        assert!(
+            p1 <= p0,
+            "idle refill may only improve the price, never worsen it"
+        );
     }
 
     /// Sustained small-edit burn (§6.2): an attacker can push the price up to near
@@ -1394,7 +1581,10 @@ mod economic_sim_tests {
             max_periods = max_periods.max(periods(&storage, b));
         }
         // steady state: the budget sits at the 1,000-byte refill floor, price near full
-        assert_eq!(min_b, 1_000, "sustained drain bottoms out at the refill rate");
+        assert_eq!(
+            min_b, 1_000,
+            "sustained drain bottoms out at the refill rate"
+        );
         assert!(
             max_periods >= 9_990,
             "sustained small-edit burn drives the price near full: {max_periods}"

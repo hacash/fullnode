@@ -71,7 +71,36 @@ impl P2shTool {
             let leaf_hash = calc.sha3_path[0];
             leaves.push(P2shLeaf { spec, leaf_hash });
         }
-        leaves.sort_by(|a, b| a.leaf_hash.as_bytes().cmp(&b.leaf_hash.as_bytes()));
+        leaves.sort_by(|a, b| a.leaf_hash.as_bytes().cmp(b.leaf_hash.as_bytes()));
+        for i in 1..leaves.len() {
+            if leaves[i - 1].leaf_hash == leaves[i].leaf_hash {
+                return sys::errf!(
+                    "p2sh tool: duplicate leaf hash {}",
+                    hex::encode(leaves[i].leaf_hash.as_bytes())
+                );
+            }
+        }
+        Self::build_tree_from_sorted_leaves(MerkleRule::PromoteLastWhenOdd, leaves)
+    }
+
+    /// Build a Merkle tree from leaf specs in **source order** (no hash-sort).
+    /// FitSH `lockscript` leaves keep declaration order as their merkle index.
+    pub fn build_source_order_tree(specs: Vec<P2shLeafSpec>) -> Ret<P2shMerkleTree> {
+        if specs.is_empty() {
+            return sys::errf!("p2sh tool: leaf specs cannot be empty");
+        }
+        let empty_path = MerkelStuffs::from(vec![])?;
+        let mut leaves: Vec<P2shLeaf> = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let calc = P2SHScriptProve::calc_scriptmh_from_lockbox(
+                &spec.adrlibs,
+                spec.codeconf,
+                &spec.lockbox,
+                &empty_path,
+            )?;
+            let leaf_hash = calc.sha3_path[0];
+            leaves.push(P2shLeaf { spec, leaf_hash });
+        }
         for i in 1..leaves.len() {
             if leaves[i - 1].leaf_hash == leaves[i].leaf_hash {
                 return sys::errf!(
@@ -112,7 +141,7 @@ impl P2shTool {
         levels.push(cur.clone());
 
         while cur.len() > 1 {
-            let mut next: Vec<Hash> = Vec::with_capacity((cur.len() + 1) / 2);
+            let mut next: Vec<Hash> = Vec::with_capacity(cur.len().div_ceil(2));
             let mut i = 0usize;
             while i < cur.len() {
                 let left = cur[i];
@@ -183,7 +212,7 @@ impl P2shMerkleTree {
         // levels[0] is leaf level, levels.last() is root level (len==1)
         for level in &self.levels[..self.levels.len() - 1] {
             let n = level.len();
-            let sib = if i % 2 == 0 {
+            let sib = if i.is_multiple_of(2) {
                 if i + 1 < n {
                     Some((i + 1, 1u8)) // sibling on the right
                 } else {

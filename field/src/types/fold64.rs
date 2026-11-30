@@ -41,7 +41,7 @@ impl Encode for Fold64 {
         }
         let bits = 64 - v.leading_zeros();
         let extra = bits.saturating_sub(5) as usize;
-        1 + (extra + 7) / 8
+        1 + extra.div_ceil(8)
     }
 
     fn encode_to(&self, out: &mut Vec<u8>) {

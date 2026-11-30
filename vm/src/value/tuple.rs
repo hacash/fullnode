@@ -3,6 +3,12 @@ pub struct TupleItem {
     items: Rc<[Value]>,
 }
 
+impl Display for TupleItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.render())
+    }
+}
+
 impl TupleItem {
     fn read(&self) -> ReadList<'_> {
         ReadList::Slice(self.as_slice())
@@ -133,7 +139,7 @@ impl TupleItem {
         fee
     }
 
-    pub fn to_string(&self) -> String {
+    pub fn render(&self) -> String {
         let items: Vec<_> = self.items.iter().map(ToString::to_string).collect();
         format!("tuple({})[{}]", self.items.len(), items.join(","))
     }

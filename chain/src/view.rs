@@ -210,10 +210,7 @@ impl Engine for ChainEngine {
     fn try_execute_batch(&self, txs: Vec<TxRef>, pending_height: u64) -> Ret<Vec<Hash>> {
         // `Ok(None)` (busy) keeps skip-this-round semantics; a fatal/stopping
         // engine (`Err`) propagates and is never flattened (§5).
-        let Some(snapshot) = (match self.optimistic_canonical() {
-            Ok(snapshot) => snapshot,
-            Err(e) => return Err(e),
-        }) else {
+        let Some(snapshot) = self.optimistic_canonical()? else {
             return Ok(vec![]);
         };
         let mut root = snapshot.begin_block_draft(pending_height);

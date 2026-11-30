@@ -8,7 +8,7 @@ use sys::Rerr;
 /// allocation is NOT counted by the `/query/supply` issuance formula, so a
 /// full-ledger audit will find exactly this much extra "held" HAC.
 pub const GENESIS_INIT_TOTAL_238: u128 =
-    12u128 * 1_000_000 + 1u128 * 1_000_000 + 1u128 * 1_000_000 + 549u128 * 1_000_000 + 527u128 * 1_000_000;
+    12u128 * 1_000_000 + 1_000_000 + 1_000_000 + 549u128 * 1_000_000 + 527u128 * 1_000_000;
 
 pub fn initialize(layer: &mut dyn StateLayer, diamond_form: bool) -> Rerr {
     let addr1 = Address::from_readable("12vi7DEZjh6KrK5PVmmqSgvuJPCsZMmpfi").unwrap();

@@ -293,7 +293,7 @@ fn fold(h: &[u64; 16], m: &[u64; 16]) -> [u64; 16] {
     dh[1] = ((xh >> 7) ^ (qt[17] << 8) ^ m[1]).wrapping_add(xl ^ qt[25] ^ qt[1]);
     dh[2] = ((xh >> 5) ^ (qt[18] << 5) ^ m[2]).wrapping_add(xl ^ qt[26] ^ qt[2]);
     dh[3] = ((xh >> 1) ^ (qt[19] << 5) ^ m[3]).wrapping_add(xl ^ qt[27] ^ qt[3]);
-    dh[4] = ((xh >> 3) ^ (qt[20] << 0) ^ m[4]).wrapping_add(xl ^ qt[28] ^ qt[4]);
+    dh[4] = ((xh >> 3) ^ qt[20] ^ m[4]).wrapping_add(xl ^ qt[28] ^ qt[4]);
     dh[5] = ((xh << 6) ^ (qt[21] >> 6) ^ m[5]).wrapping_add(xl ^ qt[29] ^ qt[5]);
     dh[6] = ((xh >> 4) ^ (qt[22] << 6) ^ m[6]).wrapping_add(xl ^ qt[30] ^ qt[6]);
     dh[7] = ((xh >> 11) ^ (qt[23] << 2) ^ m[7]).wrapping_add(xl ^ qt[31] ^ qt[7]);

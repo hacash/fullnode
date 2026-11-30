@@ -89,11 +89,17 @@ mod tests {
     fn hac_decimals_are_exact_and_trim_trailing_zeros() {
         assert_eq!(Amount::from("0:0").unwrap().to_hac_string(), "0");
         assert_eq!(Amount::from("1:248").unwrap().to_hac_string(), "1");
-        assert_eq!(Amount::from("37947332:240").unwrap().to_hac_string(), "0.37947332");
+        assert_eq!(
+            Amount::from("37947332:240").unwrap().to_hac_string(),
+            "0.37947332"
+        );
         // sub-unit value keeps leading zeros, trailing zeros are stripped
         assert_eq!(Amount::from("1:244").unwrap().to_hac_string(), "0.0001");
         assert_eq!(Amount::from("120:244").unwrap().to_hac_string(), "0.012");
-        assert_eq!(Amount::from("123:236").unwrap().to_hac_string(), "0.000000000123");
+        assert_eq!(
+            Amount::from("123:236").unwrap().to_hac_string(),
+            "0.000000000123"
+        );
         assert_eq!(Amount::from("-1:244").unwrap().to_hac_string(), "-0.0001");
     }
 

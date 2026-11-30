@@ -1,7 +1,6 @@
 use super::super::*;
 
 impl<'a> Lower<'a> {
-
     /* ---- B14 (impl/arena-mapflow): the len-zero map fact ---- */
 
     /// Establish "map slot `s`'s object was created by THIS body's
@@ -10,10 +9,10 @@ impl<'a> Lower<'a> {
     /// (`place`), by every other map operation and by an alias PUT — the
     /// first INSERT/ITEMSET consumes it.
     pub(crate) fn map_zero_establish(&mut self, s: usize) {
-        if std::env::var("RV64_INV_CHECK").is_ok() {
-            if !is_map_slot(self.slot.get(s).copied().unwrap_or(SlotTy::None)) {
-                panic!("INV B14 len-zero fact established on non-map slot {s}");
-            }
+        if std::env::var("RV64_INV_CHECK").is_ok()
+            && !is_map_slot(self.slot.get(s).copied().unwrap_or(SlotTy::None))
+        {
+            panic!("INV B14 len-zero fact established on non-map slot {s}");
         }
         self.map_zero[s] = true;
     }
@@ -93,7 +92,11 @@ impl<'a> Lower<'a> {
     /// Evaluate a map key's expression only (no key faces yet) — the
     /// two-operand forms must evaluate BOTH operands before the first key
     /// face, exactly like the interpreter's stack build.
-    pub(crate) fn emit_map_key_eval(&mut self, key: &dyn IRNode, op: Bytecode) -> Ret<(Ty, usize, usize)> {
+    pub(crate) fn emit_map_key_eval(
+        &mut self,
+        key: &dyn IRNode,
+        op: Bytecode,
+    ) -> Ret<(Ty, usize, usize)> {
         let ty = node_res_ty(key, self.slot)?;
         let before = self.vstack.len();
         match ty {
@@ -104,7 +107,7 @@ impl<'a> Lower<'a> {
                     "rv64 lower: opcode {op:?} is outside the translatable kernel \
                      subset (the map key must be a uint or bytes scalar, got {})",
                     ty_name(other)
-                )
+                );
             }
         }
         let ent = self.vstack.len() - before;
@@ -190,7 +193,7 @@ impl<'a> Lower<'a> {
                         self.asm.addi(sc1, ZERO, kb.len() as i32);
                         self.map_stage_key(a0, sc1);
                     } else {
-                        let wbytes = ((w / 8) as u32).min(16);
+                        let wbytes = (w / 8).min(16);
                         let lo = loc_reg(self.vstack[before]);
                         let hi = if w == 128 && ent >= 2 {
                             Some(loc_reg(self.vstack[before + 1]))
@@ -279,9 +282,11 @@ impl<'a> Lower<'a> {
             }
             let a0 = self.a0;
             self.asm.mv(a0, S1);
-            self.asm.sd(a0, S0, self.map_scratch_cell(self.map_kptr_cell));
+            self.asm
+                .sd(a0, S0, self.map_scratch_cell(self.map_kptr_cell));
             self.emit_memcpy(src, len);
-            self.asm.sd(len, S0, self.map_scratch_cell(self.map_klen_cell));
+            self.asm
+                .sd(len, S0, self.map_scratch_cell(self.map_klen_cell));
             // re-align the cursor (the copy advanced it by len)
             self.asm.addi(sc1, S1, 7);
             self.asm.andi(sc1, sc1, -8);
@@ -318,7 +323,12 @@ impl<'a> Lower<'a> {
     }
 
     /// Evaluate a value expression of the map's species and stage it.
-    pub(crate) fn emit_map_value_stage(&mut self, value: &dyn IRNode, kind: MapValKind, op: Bytecode) -> Ret<()> {
+    pub(crate) fn emit_map_value_stage(
+        &mut self,
+        value: &dyn IRNode,
+        kind: MapValKind,
+        op: Bytecode,
+    ) -> Ret<()> {
         // The interpreter's `check_scalar` ADMITS Nil, storing a Nil entry
         // that only faults when read back; the arena entry cell has no Nil
         // tag machinery (the list-element BUG-029 precedent). B-family
@@ -391,6 +401,8 @@ impl<'a> Lower<'a> {
 
     /// Insert one entry at sorted position `pos`, shifting later entries
     /// right; then len++. `tag_reg` holds the value's type id.
+    // P1 exception (clippy::too_many_arguments): rv64 emitter hot-path direct-call params (registers/spans/immediates); struct-ifying adds emit-time overhead and widens the change surface
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_map_insert_at(
         &mut self,
         obj: u8,
@@ -476,14 +488,7 @@ impl<'a> Lower<'a> {
 
     /// Overwrite the value of existing entry `pos` (ITEMSET / INSERT of an
     /// existing key): no shift, length unchanged.
-    pub(crate) fn emit_map_store_entry(
-        &mut self,
-        obj: u8,
-        pos: u8,
-        tag_reg: u8,
-        va: u8,
-        vb: u8,
-    ) {
+    pub(crate) fn emit_map_store_entry(&mut self, obj: u8, pos: u8, tag_reg: u8, va: u8, vb: u8) {
         let (a0, sc1) = (self.a0, self.asm.sc1);
         self.asm.slli_(a0, pos, 5);
         self.asm.slli_(sc1, pos, 3);
@@ -738,8 +743,7 @@ impl<'a> Lower<'a> {
             .as_any()
             .downcast_ref::<IRNodeSingle>()
             .ok_or("rv64 lower: map list node shape unexpected")?;
-        let op = Bytecode::try_from_u8(src.bytecode())
-            .map_err(|e| format!("rv64 lower: {e}"))?;
+        let op = Bytecode::try_from_u8(src.bytecode()).map_err(|e| format!("rv64 lower: {e}"))?;
         let s = map_receiver_slot(&*sn.subx, self.slot, op)?;
         let obj = self.push_vreg();
         self.ctr_map_load_obj(s, obj);
@@ -813,9 +817,10 @@ impl<'a> Lower<'a> {
     ///   * the shift loop of emit_map_insert_at: wpos == wlen == 0 —
     ///     nothing to shift;
     ///   * the len++ reload: the new length is the constant 1.
-    /// The deleted faces sat strictly between the key's 73 guards (emitted
-    /// above) and the entry store — no other fault face moves, and the
-    /// deleted find is face-free (a pure internal scan).
+    ///
+    ///   The deleted faces sat strictly between the key's 73 guards (emitted
+    ///   above) and the entry store — no other fault face moves, and the
+    ///   deleted find is face-free (a pure internal scan).
     pub(crate) fn emit_map_insert_stmt(&mut self, n: &IRNodeTriple) -> Ret<()> {
         let ms = map_receiver_slot(&*n.subx, self.slot, Bytecode::INSERT)?;
         let kind = self.map_kind_of_slot(ms);
@@ -1092,10 +1097,10 @@ impl<'a> Lower<'a> {
         self.pop_vreg(); // obj
         self.pop_vreg(); // klen
         self.pop_vreg(); // kptr
-        for i in 0..nres {
+        for &reg in regs.iter().take(nres) {
             let r = self.push_vreg();
-            if r != regs[i] {
-                self.asm.mv(r, regs[i]);
+            if r != reg {
+                self.asm.mv(r, reg);
             }
         }
         Ok(())

@@ -58,10 +58,10 @@ pub fn decode_patch_set(bytes: &[u8]) -> VmrtRes<Vec<(u16, u16, Vec<u8>)>> {
         }
         let insert = bytes[i..insert_end].to_vec();
         i = insert_end;
-        if let Some(prev) = prev_offset {
-            if (offset as u32) <= prev as u32 || (offset as u32) < prev_end {
-                return itr_err_code!(StoragePatchInvalid);
-            }
+        if let Some(prev) = prev_offset
+            && ((offset as u32) <= prev as u32 || (offset as u32) < prev_end)
+        {
+            return itr_err_code!(StoragePatchInvalid);
         }
         prev_offset = Some(offset);
         prev_end = (offset as u32) + (delete_len as u32);
@@ -155,8 +155,8 @@ mod tests {
     fn apply_patch_checked_requires_matching_bytes_expected() {
         let cap = cap();
         let patch = encode_patch_set(&[(0, 1, b"A".as_slice())]).unwrap();
-        let err = apply_patch_checked(b"hello", &bytes(b"HELLO"), &bytes(&patch), &cap)
-            .unwrap_err();
+        let err =
+            apply_patch_checked(b"hello", &bytes(b"HELLO"), &bytes(&patch), &cap).unwrap_err();
         assert_eq!(err.0, ItrErrCode::StoragePatchExpected);
         // a non-bytes expected cannot match byte content: shape error, not mismatch
         let err = apply_patch_checked(b"hello", &Value::U64(1), &bytes(&patch), &cap).unwrap_err();
@@ -167,7 +167,8 @@ mod tests {
     fn apply_patch_checked_rejects_non_bytes_or_malformed_patch_set() {
         let cap = cap();
         let good = encode_patch_set(&[(0, 1, b"A".as_slice())]).unwrap();
-        let err = apply_patch_checked(b"hello", &bytes(b"hello"), &Value::U64(1), &cap).unwrap_err();
+        let err =
+            apply_patch_checked(b"hello", &bytes(b"hello"), &Value::U64(1), &cap).unwrap_err();
         assert_eq!(err.0, ItrErrCode::StoragePatchInvalid);
         // count 0 is not a canonical patch_set
         let err = apply_patch_checked(b"hello", &bytes(b"hello"), &bytes(&[0]), &cap).unwrap_err();

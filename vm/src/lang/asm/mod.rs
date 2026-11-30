@@ -1,8 +1,8 @@
 use sys::*;
 
 pub use crate::rt::{
-    assemble_bytecode, assemble_bytecode_as, decode_bytecode, disassemble_bytecode_asm,
-    disassemble_bytecode_raw, format_bytecode, AsmFormat, DecodedInst,
+    AsmFormat, DecodedInst, assemble_bytecode, assemble_bytecode_as, decode_bytecode,
+    disassemble_bytecode_asm, disassemble_bytecode_raw, format_bytecode,
 };
 
 pub fn disassemble_ircode_raw(codes: &[u8]) -> Ret<String> {

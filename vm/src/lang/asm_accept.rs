@@ -1,9 +1,9 @@
 //! Acceptance suite for bytecode/ircode bidirectional assembly.
 
 use super::asm::{
-    assemble_bytecode, assemble_bytecode_as, assemble_ircode, decode_bytecode,
+    AsmFormat, assemble_bytecode, assemble_bytecode_as, assemble_ircode, decode_bytecode,
     disassemble_bytecode_asm, disassemble_bytecode_raw, disassemble_ircode_asm,
-    disassemble_ircode_raw, format_bytecode, format_ircode, AsmFormat,
+    disassemble_ircode_raw, format_bytecode, format_ircode,
 };
 use crate::rt::Bytecode::*;
 use crate::rt::*;
@@ -14,8 +14,10 @@ fn push_end(mut v: Vec<u8>) -> Vec<u8> {
 }
 
 fn roundtrip_bytecode(bytes: &[u8]) {
-    let raw = disassemble_bytecode_raw(bytes).unwrap_or_else(|e| panic!("raw disasm: {e}\n{bytes:?}"));
-    let asm = disassemble_bytecode_asm(bytes).unwrap_or_else(|e| panic!("asm disasm: {e}\n{bytes:?}"));
+    let raw =
+        disassemble_bytecode_raw(bytes).unwrap_or_else(|e| panic!("raw disasm: {e}\n{bytes:?}"));
+    let asm =
+        disassemble_bytecode_asm(bytes).unwrap_or_else(|e| panic!("asm disasm: {e}\n{bytes:?}"));
     assert_eq!(
         assemble_bytecode(&raw).expect("assemble raw"),
         bytes,
@@ -441,7 +443,11 @@ fn req_roundtrips_in_raw_and_asm_forms() {
     let bytes = [P0 as u8, PTRUE as u8, REQ as u8, END as u8];
     roundtrip_bytecode(&bytes);
     assert!(disassemble_bytecode_raw(&bytes).unwrap().contains("REQ"));
-    assert!(disassemble_bytecode_asm(&bytes).unwrap().contains("require"));
+    assert!(
+        disassemble_bytecode_asm(&bytes)
+            .unwrap()
+            .contains("require")
+    );
 }
 
 #[test]

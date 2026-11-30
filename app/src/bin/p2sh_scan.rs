@@ -52,13 +52,12 @@ fn json_scriptmh_addrs(json: &str, out: &mut Vec<Address>) {
         let run: String = chars[start..i].iter().collect();
         let rl = run.chars().count();
         let mut hit = false;
-        if rl >= 20 {
-            if let Ok(a) = Address::from_readable(&run) {
-                if a.is_scriptmh() {
-                    out.push(a);
-                    hit = true;
-                }
-            }
+        if rl >= 20
+            && let Ok(a) = Address::from_readable(&run)
+            && a.is_scriptmh()
+        {
+            out.push(a);
+            hit = true;
         }
         // a 21-byte base58check payload renders as ~34 chars; sliding windows also
         // catch a token glued to neighbouring base58 characters in one JSON string
@@ -69,10 +68,10 @@ fn json_scriptmh_addrs(json: &str, out: &mut Vec<Address>) {
                 }
                 for off in 0..=(rl - len) {
                     let win: String = run.chars().skip(off).take(len).collect();
-                    if let Ok(a) = Address::from_readable(&win) {
-                        if a.is_scriptmh() {
-                            out.push(a);
-                        }
+                    if let Ok(a) = Address::from_readable(&win)
+                        && a.is_scriptmh()
+                    {
+                        out.push(a);
                     }
                 }
             }

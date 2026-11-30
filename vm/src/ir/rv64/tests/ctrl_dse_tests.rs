@@ -13,8 +13,9 @@
 //! SAME code length as the body without it, and a non-admitted one
 //! (HASKEY's 72 face) must stay strictly longer.
 
-use super::helpers::{compile_with_input, run_e2e, run_input_mode};
 use super::super::*;
+#[allow(unused_imports)]
+use super::helpers::{compile_with_input, run_e2e, run_input_mode};
 use crate::calc::{CalcFnObj, CalcRunLimits};
 
 const MODES: [Rv64Mode; 3] = [Rv64Mode::Im, Rv64Mode::Imc, Rv64Mode::ImcRemap];
@@ -23,8 +24,8 @@ const MODES: [Rv64Mode; 3] = [Rv64Mode::Im, Rv64Mode::Imc, Rv64Mode::ImcRemap];
 /// faces assert on the guest exit code, the subset_tests pattern).
 fn exec_input(body: &str, input: &[u8], mode: Rv64Mode) -> crate::calc::CalcExec {
     let (ir, _) = compile_with_input(body);
-    let lo = lower_body_mode(&ir, true, mode)
-        .unwrap_or_else(|e| panic!("lower failed ({mode:?}): {e}"));
+    let lo =
+        lower_body_mode(&ir, true, mode).unwrap_or_else(|e| panic!("lower failed ({mode:?}): {e}"));
     let cap = SpaceCap::new(0);
     let container = match mode {
         Rv64Mode::Im => lo.pack_segments(&cap, 64, 5120, 1280),
@@ -38,7 +39,14 @@ fn exec_input(body: &str, input: &[u8], mode: Rv64Mode) -> crate::calc::CalcExec
     }
     .unwrap_or_else(|e| panic!("pack failed: {e}"));
     let fno = CalcFnObj::build_v1(container).unwrap();
-    fno.run(input, CalcRunLimits { cycles: 50_000_000, resource: -1, deadline: None })
+    fno.run(
+        input,
+        CalcRunLimits {
+            cycles: 50_000_000,
+            resource: -1,
+            deadline: None,
+        },
+    )
 }
 
 fn assert_ok(body: &str, input: &[u8], want: u64, tag: &str) {
@@ -60,8 +68,8 @@ fn assert_exit(body: &str, input: &[u8], code: u64, tag: &str) {
 /// differently, so equality assertions are per mode, never across modes).
 fn code_len_mode(body: &str, mode: Rv64Mode) -> usize {
     let (ir, _) = compile_with_input(body);
-    let lo = lower_body_mode(&ir, true, mode)
-        .unwrap_or_else(|e| panic!("lower failed ({mode:?}): {e}"));
+    let lo =
+        lower_body_mode(&ir, true, mode).unwrap_or_else(|e| panic!("lower failed ({mode:?}): {e}"));
     lo.code.len()
 }
 

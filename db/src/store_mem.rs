@@ -58,6 +58,12 @@ pub struct StoreInst {
     log_backend: Arc<KvLogBackend>,
 }
 
+impl Default for StoreInst {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl StoreInst {
     /// Three independent in-memory DBs (tests / no data_dir).
     pub fn new() -> Self {

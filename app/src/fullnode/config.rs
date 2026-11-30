@@ -350,17 +350,23 @@ fn load_or_create_node_key(data_dir: &str, node_name: &str) -> sys::Ret<[u8; 16]
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(&nid_path)
         .map_err(|e| sys::Error::fault(format!("open node.id failed: {e}")))?;
     let mut snid = String::new();
     file.read_to_string(&mut snid)
         .map_err(|e| sys::Error::fault(format!("read node.id failed: {e}")))?;
-    if let Ok(nid) = hex::decode(snid.trim()) {
-        if nid.len() == 16 {
-            node_key.copy_from_slice(&nid);
-        }
+    if let Ok(nid) = hex::decode(snid.trim())
+        && nid.len() == 16
+    {
+        node_key.copy_from_slice(&nid);
     }
-    if node_key[0] != 0 || node_key[15] != 0 {
+    // An id is usable when it decoded to 16 bytes that are not all zero.
+    // Scanning every byte (instead of only the two end bytes, as before)
+    // keeps ids that merely start and end with 0x00 — legal hand-placed
+    // ids, and a 1/65536 case for generated ones — from being silently
+    // regenerated on every start (P2P identity drift).
+    if node_key.iter().any(|&b| b != 0) {
         return Ok(node_key);
     }
     let name = if node_name.is_empty() {
@@ -439,5 +445,75 @@ mod tests {
         let ini = parse("[hascan]\nsome_key = 1\n[engine]\nfast_sync = false\nbogus =\n");
         // bare empty unknown keys stay tolerated (old section iterator skipped them)
         assert!(decode_engine(sys::ini_section(&ini, "engine")).is_ok());
+    }
+
+    // ---- node.id loading / regeneration (load_or_create_node_key) ----
+
+    fn node_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hacash_node_id_test_{}_{}",
+            std::process::id(),
+            tag
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp node dir");
+        dir
+    }
+
+    /// A fully valid stored id is loaded as-is and left untouched on disk.
+    #[test]
+    fn node_id_valid_is_kept() {
+        let dir = node_dir("valid");
+        let id = "0102030405060708090a0b0c0d0e0f10";
+        std::fs::write(dir.join("node.id"), id).unwrap();
+        let key = load_or_create_node_key(dir.to_str().unwrap(), "").unwrap();
+        assert_eq!(hex::encode(key), id);
+        assert_eq!(std::fs::read_to_string(dir.join("node.id")).unwrap(), id);
+    }
+
+    /// Regression: an id that merely starts and ends with 0x00 used to be
+    /// judged invalid (only the two end bytes were checked) and silently
+    /// regenerated on every start, drifting the node's P2P identity.
+    /// Validity now scans every byte: any non-all-zero 16-byte id is kept.
+    #[test]
+    fn node_id_with_zero_endpoints_is_kept() {
+        let dir = node_dir("zero-ends");
+        let id = "00112233445566778899aabbccddee00";
+        std::fs::write(dir.join("node.id"), id).unwrap();
+        let key = load_or_create_node_key(dir.to_str().unwrap(), "").unwrap();
+        assert_eq!(hex::encode(key), id);
+        assert_eq!(std::fs::read_to_string(dir.join("node.id")).unwrap(), id);
+    }
+
+    /// A degenerate (all-zero) id still triggers regeneration, and the new
+    /// id is written back to node.id.
+    #[test]
+    fn node_id_all_zero_is_regenerated() {
+        let dir = node_dir("all-zero");
+        std::fs::write(dir.join("node.id"), "0".repeat(32)).unwrap();
+        let key = load_or_create_node_key(dir.to_str().unwrap(), "").unwrap();
+        assert!(
+            key.iter().any(|&b| b != 0),
+            "regenerated id is not all zero"
+        );
+        let stored = std::fs::read_to_string(dir.join("node.id")).unwrap();
+        assert_eq!(stored.trim(), hex::encode(key));
+    }
+
+    /// Undecodable, wrong-length or empty node.id content also regenerates.
+    #[test]
+    fn node_id_garbage_is_regenerated() {
+        for (tag, content) in [
+            ("garbage", "not-hex-at-all"),
+            ("short", "abcd"),
+            ("empty", ""),
+        ] {
+            let dir = node_dir(tag);
+            std::fs::write(dir.join("node.id"), content).unwrap();
+            let key = load_or_create_node_key(dir.to_str().unwrap(), "").unwrap();
+            assert!(key.iter().any(|&b| b != 0), "{tag}: id regenerated");
+            let stored = std::fs::read_to_string(dir.join("node.id")).unwrap();
+            assert_eq!(stored.trim(), hex::encode(key), "{tag}: id written back");
+        }
     }
 }

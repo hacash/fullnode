@@ -45,7 +45,11 @@ fn bench(name: &str, prologue: &[u8], op_bytes: &[u8], n: usize) {
 use crate::calc::CalcRunLimits;
 
 fn no_limits() -> CalcRunLimits {
-    CalcRunLimits { cycles: u64::MAX, resource: i64::MAX, deadline: None }
+    CalcRunLimits {
+        cycles: u64::MAX,
+        resource: i64::MAX,
+        deadline: None,
+    }
 }
 
 #[test]
@@ -60,22 +64,48 @@ fn bench_calc_opcodes() {
         &[PU8 as u8, 7, MUL as u8, PU8 as u8, 7, DIV as u8],
         n,
     );
-    bench("DIV(u64)", &[PU8 as u8, 7, CU64 as u8], &[PU8 as u8, 7, DIV as u8], n);
+    bench(
+        "DIV(u64)",
+        &[PU8 as u8, 7, CU64 as u8],
+        &[PU8 as u8, 7, DIV as u8],
+        n,
+    );
     bench("BSHR(u64)", &c64, &[P1 as u8, BSHR as u8], n);
-    bench("LT(u64)", &c64, &[DUP as u8, P2 as u8, LT as u8, POP as u8], n);
+    bench(
+        "LT(u64)",
+        &c64,
+        &[DUP as u8, P2 as u8, LT as u8, POP as u8],
+        n,
+    );
     bench("POP(after P2)", &c64, &[P2 as u8, POP as u8], n);
     // CAT: each op block is stack-neutral (push,push,cat(-1),pop)
     bench(
         "CAT(1+3B)",
         &[],
-        &[PBUF as u8, 1, b'c', PBUF as u8, 2, b'a', b'b', CAT as u8, POP as u8],
+        &[
+            PBUF as u8, 1, b'c', PBUF as u8, 2, b'a', b'b', CAT as u8, POP as u8,
+        ],
         50_000,
     );
     // NTFUNC sha2: push 8B buf, NTFUNC idx=1 (sha2), POP the digest
     bench(
         "NTFUNC sha2(8B)",
         &[P0 as u8],
-        &[PBUF as u8, 8, 1, 2, 3, 4, 5, 6, 7, 8, NTFUNC as u8, 1, POP as u8],
+        &[
+            PBUF as u8,
+            8,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            NTFUNC as u8,
+            1,
+            POP as u8,
+        ],
         5_000,
     );
 }
@@ -101,7 +131,9 @@ fn bench_calc_sha256_kernel() {
         1024,
         64,
     );
-    let input: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(7).wrapping_add(3)).collect();
+    let input: Vec<u8> = (0..64u8)
+        .map(|i| i.wrapping_mul(7).wrapping_add(3))
+        .collect();
     let f = crate::calc::CalcFnObj::build_v1(container).expect("build");
     let t = Instant::now();
     let exec = f.run(&input, no_limits());
@@ -117,7 +149,10 @@ fn bench_calc_sha256_kernel() {
         dur,
         dur.as_nanos() as f64 / exec.cycles_used as f64
     );
-    let input2: Vec<u8> = (0..255u8).chain([255u8]).map(|i: u8| i.wrapping_mul(13)).collect();
+    let input2: Vec<u8> = (0..255u8)
+        .chain([255u8])
+        .map(|i: u8| i.wrapping_mul(13))
+        .collect();
     let t = Instant::now();
     let exec2 = f.run(&input2, no_limits());
     let dur2 = t.elapsed();
@@ -157,8 +192,8 @@ return r
     let codes = crate::lang::lang_to_bytecode(body).expect("lang compile");
     let mut ctx = TestCtx::new();
     ctx.install_native_vm();
-    let (gas, _v) = crate::main_call(&mut ctx, crate::rt::CodeType::Bytecode, codes.into())
-        .expect("run");
+    let (gas, _v) =
+        crate::main_call(&mut ctx, crate::rt::CodeType::Bytecode, codes.into()).expect("run");
     println!(
         "HVM wrapping-add (half-word expansion) x64: compute {} resource {} | per-add compute {:.1}",
         gas.compute,

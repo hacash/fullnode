@@ -3,7 +3,10 @@ use field::{Address, Encode};
 use sys::Ret;
 
 use crate::contract::{ContractEdition, ContractSto};
-use crate::rt::{FrameBindings, GasExtra, ItrErr, ItrErrCode, SpaceCap, VmrtErr, VmrtRes};
+use crate::rt::{
+    EffectMode, FnSign, FrameBindings, GasExtra, ItrErr, ItrErrCode, SpaceCap, VmrtErr, VmrtRes,
+    map_native_action_code,
+};
 use crate::state::{VMState, VmLog};
 use crate::value::{ContractAddress, Value};
 
@@ -123,6 +126,33 @@ pub trait VmHost {
         key: Value,
         period: Value,
     ) -> VmrtRes<i64>;
+
+    /// TESTRT §3.3: external-lib redirection seam. The interpreter consults
+    /// these before resolving a lib call through the lib_table (see
+    /// `frame/call.rs`); the blanket impl below forwards to the Context-level
+    /// defaults. Production hosts keep the defaults — no external bindings,
+    /// so the redirect gate cached per `start_call` stays `false` and none of
+    /// these is ever consulted on chain.
+    fn has_external_bindings(&self) -> bool {
+        false
+    }
+    fn is_external_lib(&self, lib: u8) -> bool {
+        let _ = lib;
+        false
+    }
+    /// Host-side dispatch of one redirected lib call (argv arrives packed
+    /// as one Value; multi-value results are a `Value::Tuple` receipt).
+    /// `Err` here is a host-internal fault; domain failures return a
+    /// receipt Value (`r.0 == false`, error text in `r.1`).
+    fn external_call(
+        &mut self,
+        lib: u8,
+        _selector: FnSign,
+        _effect: EffectMode,
+        _param: Value,
+    ) -> VmrtRes<Value> {
+        itr_err_fmt!(ItrErrCode::CallNotExist, "no external lib {}", lib)
+    }
 }
 
 impl<T: Context + ?Sized> VmHost for T {
@@ -183,6 +213,17 @@ impl<T: Context + ?Sized> VmHost for T {
     }
 
     fn log_push(&mut self, addr: &Address, items: Vec<Value>) -> VmrtErr {
+        // T7: one branch — simulation debug runs (default-off Context flag)
+        // may carry a complex value in the data slot; the `vm` log wire is
+        // scalar-only, so the complex value rides a `vm-debug` text entry
+        // instead. Production hosts keep the scalar check: a complex value
+        // still traps, on chain and in release runs alike.
+        if Context::vm_log_relaxed(self)
+            && let Some(entry) = VmLog::debug_text_entry(addr, &items)
+        {
+            self.emit_log(entry);
+            return Ok(());
+        }
         let log = VmLog::new(*addr, items)?;
         self.emit_log(LogEntry {
             topic: "vm".to_owned(),
@@ -299,5 +340,64 @@ impl<T: Context + ?Sized> VmHost for T {
     ) -> VmrtRes<i64> {
         let height = self.env().block.height;
         VMState::wrap(self.layer()).srecv(gas, cap, height, addr, key, period)
+    }
+
+    // TESTRT §3.3.3: same-name forwarding into the Context seam. Overriding
+    // this blanket impl per type is forbidden by coherence, so harness hosts
+    // override the Context methods instead.
+    fn has_external_bindings(&self) -> bool {
+        Context::has_external_bindings(self)
+    }
+
+    fn is_external_lib(&self, lib: u8) -> bool {
+        Context::is_external_lib(self, lib)
+    }
+
+    fn external_call(
+        &mut self,
+        lib: u8,
+        selector: FnSign,
+        effect: EffectMode,
+        param: Value,
+    ) -> VmrtRes<Value> {
+        let ret = Context::external_call(
+            self,
+            lib,
+            &selector,
+            external_effect_code(effect),
+            Box::new(param),
+        )
+        .map_err(|e| {
+            // Same dichotomy as the ACTION dispatch tail
+            // (interpreter/execute.rs): a revert-class host error stays
+            // revert, everything else is a fault.
+            ItrErr::new(
+                if e.is_revert() {
+                    ItrErrCode::ActCallRevert
+                } else {
+                    map_native_action_code(&e)
+                },
+                e.as_str(),
+            )
+        })?;
+        match ret.downcast::<Value>() {
+            Ok(v) => Ok(*v),
+            Err(_) => itr_err_fmt!(
+                ItrErrCode::ContractError,
+                "external call {} return value type mismatch",
+                lib
+            ),
+        }
+    }
+}
+
+/// EffectMode discriminant crossing the base Context seam (0 = Edit,
+/// 1 = View, 2 = Pure; kept explicit so the wire stays pinned even if the
+/// enum gains variants).
+fn external_effect_code(effect: EffectMode) -> u8 {
+    match effect {
+        EffectMode::Edit => 0,
+        EffectMode::View => 1,
+        EffectMode::Pure => 2,
     }
 }

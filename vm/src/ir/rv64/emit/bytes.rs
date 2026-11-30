@@ -1,7 +1,6 @@
 use super::super::*;
 
 impl<'a> Lower<'a> {
-
     /* ---- arena / bytes helpers ---- */
 
     /// `for i in 0..len: *S1++ = src[i]` — clobbers the scratch pair, bumps S1.
@@ -228,7 +227,7 @@ impl<'a> Lower<'a> {
             occ: HashMap::new(),
             tag_bytes: false,
         };
-        let order: Vec<usize> = (0..self.slot.len()).collect();
+        let _order: Vec<usize> = (0..self.slot.len()).collect();
         let mut probe = Lower::new_mode_arena_nil(
             self.slot,
             self.needs_zero,
@@ -333,16 +332,16 @@ impl<'a> Lower<'a> {
     /// precedent: "arena exhaustion → the CAT precedent (fault_cast)" —
     /// budget faces fire at the fused allocation instead of per
     /// intermediate); the reachable 91 guards keep their exact order.
-/// Alias safety: the fused result is a FRESH arena allocation (S1 at
-/// the walk's base) written once from sources that all live strictly
-/// below the pre-copy S1 (arena values, input registers, pool
-/// literals, bank homes) — the intermediate `a++b` view the unfused
-/// path materialized is a consumed temporary with no possible
-/// observer, and nothing is written in place. B9 exception: when the
-/// head leaf carries the arena-top fact, its memcpy is skipped and the
-/// result EXTENDS that leaf's region in place — emit_cat's alias
-/// argument (append above every allocated region, old holders read by
-/// their own len) applies unchanged; see the head_top note in the body.
+    /// Alias safety: the fused result is a FRESH arena allocation (S1 at
+    /// the walk's base) written once from sources that all live strictly
+    /// below the pre-copy S1 (arena values, input registers, pool
+    /// literals, bank homes) — the intermediate `a++b` view the unfused
+    /// path materialized is a consumed temporary with no possible
+    /// observer, and nothing is written in place. B9 exception: when the
+    /// head leaf carries the arena-top fact, its memcpy is skipped and the
+    /// result EXTENDS that leaf's region in place — emit_cat's alias
+    /// argument (append above every allocated region, old holders read by
+    /// their own len) applies unchanged; see the head_top note in the body.
     pub(crate) fn emit_cat_fused(&mut self, node: &dyn IRNode) -> Ret<()> {
         let base = self.vstack.len();
         self.emit_cat_chain_walk(node)?;
@@ -539,7 +538,10 @@ impl<'a> Lower<'a> {
         let od = if off_dyn {
             let vent = match oty {
                 Ty::Bytes | Ty::Address => 2,
-                Ty::Int => self.int_width(val).map(|w| if w == 128 { 2 } else { 1 }).unwrap_or(1),
+                Ty::Int => self
+                    .int_width(val)
+                    .map(|w| if w == 128 { 2 } else { 1 })
+                    .unwrap_or(1),
                 _ => 1,
             };
             Some(self.vstack.len() - 1 - vent)
@@ -575,7 +577,11 @@ impl<'a> Lower<'a> {
                 // is the 16-byte big-endian form (hi first, then lo)
                 let is_u128 = w == 128;
                 let val_r = loc_reg(self.vstack[vd]);
-                let val_lo = if is_u128 { loc_reg(self.vstack[vd - 1]) } else { ZERO };
+                let val_lo = if is_u128 {
+                    loc_reg(self.vstack[vd - 1])
+                } else {
+                    ZERO
+                };
                 let len = if w == 1 {
                     1usize
                 } else if is_u128 {

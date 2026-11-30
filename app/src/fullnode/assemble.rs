@@ -11,7 +11,7 @@ pub(super) fn open(path: &Path, scaner: Option<Arc<dyn Scaner>>) -> sys::Ret<Ful
     let registry = Arc::new(crate::standard_registry()?);
     let consensus = Arc::new(mint::HacashConsensus::with_config(
         registry.as_ref(),
-        config.mint.clone(),
+        config.mint,
         config.miner.clone(),
     )?);
     open_with(path, scaner, registry, consensus)

@@ -15,10 +15,10 @@ use sys::{Rerr, Ret};
 use crate::engine::{ApplyAccepted, ApplyResult, ChainEngine, Phase, PostCommitPolicy};
 use crate::ring::Ring;
 
-const SYNC_CANCELLED: &'static str = "sync_cancelled";
+const SYNC_CANCELLED: &str = "sync_cancelled";
 /// Admission deferred the block; the stream stopped intentionally and the
 /// held-block report is the result, never an error or a penalty.
-const SYNC_DEFERRED: &'static str = "sync_deferred";
+const SYNC_DEFERRED: &str = "sync_deferred";
 
 fn cancelled_error() -> sys::Error {
     sys::Error::fault("block sync cancelled").with_code(SYNC_CANCELLED)
@@ -409,10 +409,7 @@ fn peek_frames(registry: &dyn base::BinaryCodecs, blob: &[u8]) -> Ret<Vec<(usize
     let mut frames = Vec::new();
     let mut off = 0usize;
     while off < blob.len() {
-        let used = match registry.peek_block_size(&blob[off..]) {
-            Ok(used) => used,
-            Err(e) => return Err(e),
-        };
+        let used = registry.peek_block_size(&blob[off..])?;
         if used == 0 || off + used > blob.len() {
             return sys::errf!("incomplete block frame at offset {}", off);
         }
@@ -580,10 +577,7 @@ fn finalize_run(
 ) -> Ret<PipelineReport> {
     // A persistence failure is engine-fatal: the caller marks the engine dead
     // and boot replay rebuilds caches from the real disk state (§2.3).
-    let (rolled, events) = match persist_result {
-        Ok(summary) => summary,
-        Err(e) => return Err(e),
-    };
+    let (rolled, events) = persist_result?;
     report.rolled += rolled;
     report.events += events;
 

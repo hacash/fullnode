@@ -143,6 +143,8 @@ macro_rules! ostbranch {
 // Hot path trusts verified bytecode: only execute rt/verify-accepted code
 // with SpaceCap-valid stacks (gas is finalized per instruction).
 
+// P1 exception (clippy::too_many_arguments): interpreter execution path (consensus-facing); keeps call sites unchanged
+#[allow(clippy::too_many_arguments)]
 pub fn execute_code_in_frame<M: VmMachine + ?Sized, H: VmHost + base::Context + ?Sized>(
     // frame local
     pc: &mut usize,
@@ -537,11 +539,10 @@ pub fn execute_code_in_frame<M: VmMachine + ?Sized, H: VmHost + base::Context + 
                     argv.check_vm_boundary_argv()?;
                     let (r, g) = match NativeFunc::argv_pack(nt_idx)? {
                         NativeArgvPack::Concat => {
-                            if let Compo(c) = &argv {
-                                if c.is_list() {
+                            if let Compo(c) = &argv
+                                && c.is_list() {
                                     gas_resource!(compo_items_read, c.len());
                                 }
-                            }
                             let raw = argv.extract_call_data(cap)?;
                             gas_resource!(nt_bytes, raw.len());
                             call_ntfunc(NativeFnEnv::new(cap), nt_idx, &raw)?

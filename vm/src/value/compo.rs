@@ -36,9 +36,10 @@ macro_rules! checked_compo_op_len {
     };
 }
 
-impl Compo {
-    fn to_string(&self) -> String {
-        match self {
+impl Display for Compo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // rendered text identical to the former inherent `to_string`
+        let s = match self {
             Self::List(a) => {
                 let sss: Vec<_> = a.iter().map(|a| a.to_string()).collect();
                 format!("[{}]", sss.join(","))
@@ -46,13 +47,16 @@ impl Compo {
             Self::Map(b) => {
                 let mmm: Vec<_> = b
                     .iter()
-                    .map(|(k, v)| format!("0x{}:{}", k.to_hex(), v.to_string()))
+                    .map(|(k, v)| format!("0x{}:{}", k.to_hex(), v))
                     .collect();
                 format!("{{{}}}", mmm.join(","))
             }
-        }
+        };
+        f.write_str(&s)
     }
+}
 
+impl Compo {
     fn to_json(&self) -> String {
         match self {
             Self::List(a) => {
@@ -336,7 +340,7 @@ impl CompoItem {
     pub fn pack_map(cap: &SpaceCap, ops: &mut Stack) -> VmrtRes<(Value, usize)> {
         let mut items: Vec<_> = take_items_from_ops!(true, cap, ops)
             .into_iter()
-            .map(|a| Some(a))
+            .map(Some)
             .collect();
         let m = items.len();
         if m % 2 != 0 {
@@ -357,17 +361,11 @@ impl CompoItem {
     }
 
     pub fn is_list(&self) -> bool {
-        match &*self.compo.borrow() {
-            Compo::List(..) => true,
-            _ => false,
-        }
+        matches!(&*self.compo.borrow(), Compo::List(..))
     }
 
     pub fn is_map(&self) -> bool {
-        match &*self.compo.borrow() {
-            Compo::Map(..) => true,
-            _ => false,
-        }
+        matches!(&*self.compo.borrow(), Compo::Map(..))
     }
 
     pub fn list_ref(&self) -> VmrtRes<Ref<'_, VecDeque<Value>>> {
@@ -526,6 +524,10 @@ impl CompoItem {
         self.compo.borrow().len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn val_size(&self) -> usize {
         self.compo.borrow().val_size()
     }
@@ -617,7 +619,7 @@ impl CompoItem {
 
     pub fn values(&self) -> VmrtRes<Value> {
         let map = self.map_ref()?;
-        let values = map.values().map(|v| v.clone()).collect();
+        let values = map.values().cloned().collect();
         Ok(Value::Compo(Self::list(values)?))
     }
 

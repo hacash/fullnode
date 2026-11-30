@@ -12,6 +12,7 @@
 // are free because the live network never validated them as opcodes.
 
 #[repr(u8)]
+// P1 audit keep: variant names are verbatim opcode mnemonic-table text (consensus wire naming); not renamed.
 #[allow(non_camel_case_types)]
 #[derive(Default, PartialEq, Debug, Clone, Copy)]
 pub enum Bytecode {
@@ -274,7 +275,7 @@ pub enum Bytecode {
     ____________de = 0xde,
     ____________df = 0xdf,
 
-    // row E: branch 0xE0-0xE6 / control+return 0xEA-0xEF
+    // row E: branch 0xE0-0xE6 / control+return 0xE7-0xEF
     JMPL = 0xe0,  // **    jump long
     JMPS = 0xe1,  // *     jump offset
     JMPSL = 0xe2, // **    jump offset long

@@ -2,8 +2,8 @@ use super::validate_ircode_body;
 use crate::ir::*;
 use crate::rt::Bytecode::*;
 use crate::rt::{
-    assemble_bytecode_asm_nested, check_asm_indent, disassemble_bytecode_asm, lex_asm,
-    parse_ir_operands, print_ir_operands, AsmTok, Bytecode, TokCursor,
+    AsmTok, Bytecode, TokCursor, assemble_bytecode_asm_nested, check_asm_indent,
+    disassemble_bytecode_asm, lex_asm, parse_ir_operands, print_ir_operands,
 };
 use sys::*;
 

@@ -40,9 +40,8 @@ pub(crate) fn block_datas_handler(ctx: &ApiExecCtx, req: ApiRequest) -> ApiRespo
     }
 
     let mut alldatas = Vec::with_capacity(max_size);
-    let mut count = 0u64;
-    for height in start_height..u64::MAX {
-        if height > last_height || count >= limit || alldatas.len() >= max_size {
+    for (count, height) in (start_height..u64::MAX).enumerate() {
+        if height > last_height || count as u64 >= limit || alldatas.len() >= max_size {
             break;
         }
         let found = match store.block_data_by_height(height) {
@@ -55,7 +54,6 @@ pub(crate) fn block_datas_handler(ctx: &ApiExecCtx, req: ApiRequest) -> ApiRespo
             break;
         };
         alldatas.extend_from_slice(block_data.as_ref());
-        count += 1;
     }
 
     let content_type = if hexbody || base64body {

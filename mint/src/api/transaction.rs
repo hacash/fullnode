@@ -49,13 +49,13 @@ fn action_from_json_obj(reg: &dyn base::ExecutionServices, json: &str) -> sys::R
 
 pub(crate) fn reject_non_canonical_dia_insc_push(tx: &dyn Transaction) -> Option<ApiResponse> {
     for act in tx.actions() {
-        if let Some(a) = act.as_any().downcast_ref::<HacdInscPush>() {
-            if let Err(e) = a.protocol_cost.require_canonical_wire() {
-                return Some(api_error(&format!(
-                    "HacdInscPush protocol_cost must use canonical amount encoding: {}",
-                    e
-                )));
-            }
+        if let Some(a) = act.as_any().downcast_ref::<HacdInscPush>()
+            && let Err(e) = a.protocol_cost.require_canonical_wire()
+        {
+            return Some(api_error(&format!(
+                "HacdInscPush protocol_cost must use canonical amount encoding: {}",
+                e
+            )));
         }
     }
     None

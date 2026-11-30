@@ -422,9 +422,7 @@ impl DiamondBiddingInner {
             }
         }
         heights.sort_unstable();
-        let Some(height) = heights.into_iter().next() else {
-            return None;
-        };
+        let height = heights.into_iter().next()?;
         self.low_bid_groups.remove(&height)
     }
 
@@ -557,9 +555,7 @@ impl DiamondBidding {
         head_max: u64,
     ) -> Option<(DeferredId, Vec<Vec<BlkPkg>>)> {
         let mut inner = self.inner.lock().unwrap();
-        let Some(group) = inner.take_next_deferred_group(root_min, head_max) else {
-            return None;
-        };
+        let group = inner.take_next_deferred_group(root_min, head_max)?;
         let id = DeferredId::new(group.height);
         let branches = group.replay_branches();
         // Even an empty batch is reported (node answers `Exhausted`), so the group
@@ -620,7 +616,7 @@ impl DiamondBidding {
         use crate::action::util::pickout_diamond_mint_action_from_block;
 
         let curhei = pkg.height();
-        if curhei % 5 != 0 {
+        if !curhei.is_multiple_of(5) {
             return Ok(());
         }
         let block = pkg.block();
@@ -649,31 +645,29 @@ impl DiamondBidding {
         let mut bidrecord = self.inner.lock().unwrap();
         let t4blkt = bidrecord.prev_block_arrive_time(&block.prev_hash());
         let rhbf = bidrecord.highest(curhei, dianum, prev_state, t4blkt)?;
-        if bidfee < rhbf {
-            if dianum > ckn {
-                if bidrecord.is_replay_allowed(&pkg.hash()) {
-                    println!(
-                        "[MintLowBid] replay low bid accepted height={} hash={} diamond={} fee={} fence={}",
-                        curhei,
-                        hash_half(&pkg.hash()),
-                        dianum,
-                        bidfee,
-                        rhbf,
-                    );
-                } else {
-                    if !bidrecord.add_low_bid_root(dianum, pkg.clone(), bidfee.clone()) {
-                        return errf!("{}", LOW_BID_CACHE_FULL_ERR);
-                    }
-                    println!(
-                        "[MintLowBid] low root detected height={} hash={} diamond={} fee={} fence={}",
-                        curhei,
-                        hash_half(&pkg.hash()),
-                        dianum,
-                        bidfee,
-                        rhbf,
-                    );
-                    return errf!("{}", LOW_BID_PENDING_ERR);
+        if bidfee < rhbf && dianum > ckn {
+            if bidrecord.is_replay_allowed(&pkg.hash()) {
+                println!(
+                    "[MintLowBid] replay low bid accepted height={} hash={} diamond={} fee={} fence={}",
+                    curhei,
+                    hash_half(&pkg.hash()),
+                    dianum,
+                    bidfee,
+                    rhbf,
+                );
+            } else {
+                if !bidrecord.add_low_bid_root(dianum, pkg.clone(), bidfee.clone()) {
+                    return errf!("{}", LOW_BID_CACHE_FULL_ERR);
                 }
+                println!(
+                    "[MintLowBid] low root detected height={} hash={} diamond={} fee={} fence={}",
+                    curhei,
+                    hash_half(&pkg.hash()),
+                    dianum,
+                    bidfee,
+                    rhbf,
+                );
+                return errf!("{}", LOW_BID_PENDING_ERR);
             }
         }
         bidrecord.remove_tx(dianum, txp.hash());

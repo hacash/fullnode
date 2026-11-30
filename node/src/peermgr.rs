@@ -152,7 +152,7 @@ impl P2PNode {
         }
         let peers = self.peertable.values_snapshot();
         for peer in peers {
-            if except_peer.map_or(false, |ex| peer.id == ex) {
+            if except_peer.is_some_and(|ex| peer.id == ex) {
                 continue;
             }
             if peer.knows.check(&key) {

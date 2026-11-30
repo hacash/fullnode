@@ -5,13 +5,13 @@ use std::time::{Duration, Instant};
 
 use base::{BlockBuild, TransactionBuild, TransactionSign};
 use field::Hash;
-use x16rs::opencl::HASH_WIDTH;
 use mint::difficulty::{hash_to_rates, rates_to_show};
 use mint::minter::block_reward_number;
 use mint::tx_coinbase::CoinbaseTx;
 use protocol::block_std::{StdBlock, calculate_mrkl_prelude_update};
 use reqwest::blocking::Client as HttpClient;
 use sys::{Ret, ToHex};
+use x16rs::opencl::HASH_WIDTH;
 
 use super::json::JsonObj;
 
@@ -416,7 +416,7 @@ fn mine_height(
                 .map_err(|_| sys::Error::fault("poworker mining thread panicked"))?;
             if result.hash.as_ref() < best_hash.as_ref() {
                 print_result(&result, &work.target_hash, &best_hash);
-                best_hash = result.hash.clone();
+                best_hash = result.hash;
             }
             // Match server check: success when hash <= target.
             if conf.debug || result.hash.as_ref() <= work.target_hash.as_ref() {

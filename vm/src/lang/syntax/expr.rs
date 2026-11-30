@@ -39,9 +39,7 @@ impl Syntax {
             let yes = self.with_ternary_true_branch(true, |s| s.parse_expr_bp(0))?;
             yes.checkretval()?;
             if !self.cursor.eat_keyword(KwTy::Colon) {
-                return Err(
-                    self.err_here("ternary expression missing ':' after '?'")
-                );
+                return Err(self.err_here("ternary expression missing ':' after '?'"));
             }
             let no = self.parse_expr_bp(0)?;
             no.checkretval()?;
@@ -247,11 +245,7 @@ impl Syntax {
             .as_any()
             .downcast_ref::<IRNodeParams>()
             .is_some_and(|params| params.inst == PBUF);
-        if natural_wide {
-            None
-        } else {
-            Some(ty)
-        }
+        if natural_wide { None } else { Some(ty) }
     }
 
     fn literal_produced_width(node: &dyn IRNode) -> ValueTy {
@@ -260,20 +254,20 @@ impl Syntax {
         if let Some(floor) = Self::literal_suffix_floor(node) {
             return floor;
         }
-        if let Some(leaf) = node.as_any().downcast_ref::<IRNodeLeaf>() {
-            if matches!(leaf.inst, P0 | P1 | P2 | P3) {
-                return ValueTy::U8;
-            }
+        if let Some(leaf) = node.as_any().downcast_ref::<IRNodeLeaf>()
+            && matches!(leaf.inst, P0 | P1 | P2 | P3)
+        {
+            return ValueTy::U8;
         }
-        if let Some(p) = node.as_any().downcast_ref::<IRNodeParam1>() {
-            if p.inst == PU8 {
-                return ValueTy::U8;
-            }
+        if let Some(p) = node.as_any().downcast_ref::<IRNodeParam1>()
+            && p.inst == PU8
+        {
+            return ValueTy::U8;
         }
-        if let Some(p) = node.as_any().downcast_ref::<IRNodeParam2>() {
-            if p.inst == PU16 {
-                return ValueTy::U16;
-            }
+        if let Some(p) = node.as_any().downcast_ref::<IRNodeParam2>()
+            && p.inst == PU16
+        {
+            return ValueTy::U16;
         }
         if let Some(single) = node.as_any().downcast_ref::<IRNodeSingle>() {
             return match single.inst {
@@ -296,7 +290,7 @@ impl Syntax {
         }
     }
 
-    fn literal_inner<'a>(mut node: &'a dyn IRNode) -> &'a dyn IRNode {
+    fn literal_inner(mut node: &dyn IRNode) -> &dyn IRNode {
         while let Some(wrap) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
             node = wrap.node.as_ref();
         }
@@ -520,16 +514,23 @@ impl Syntax {
         let cond = self.parse_required_item()?;
         cond.checkretval()?;
         let keep_retval = self.mode.expect_retval;
-        let then_block = Box::new(self.parse_group_block(keep_retval)?);
+        // A spliced helper used in expression position (`signed(a) == 1`)
+        // still contains statement `if cond { return 1 }` without else,
+        // followed by a later `return`. Parse that as a statement if so
+        // `return` inside is an early splice exit (WP-R6). `if … else …`
+        // as the whole helper body stays an if-expression (golden tests).
+        let has_else = self.cursor.group_followed_by_else();
+        let then_keep = keep_retval && has_else;
+        let then_block = Box::new(self.parse_group_block(then_keep)?);
         let mut node = IRNodeTriple {
-            hrtv: keep_retval,
-            inst: maybe!(keep_retval, Bytecode::IRIFR, Bytecode::IRIF),
+            hrtv: then_keep,
+            inst: maybe!(then_keep, Bytecode::IRIFR, Bytecode::IRIF),
             subx: cond,
             suby: then_block,
             subz: IRNodeLeaf::nop_box(),
         };
         if !self.cursor.eat_keyword(KwTy::Else) {
-            if keep_retval {
+            if keep_retval && !self.mode.in_splice {
                 return Err(self.err_here(
                     "if expression must have else branch; hint: add `else { .. }`                      or use the statement form",
                 ));
@@ -684,17 +685,12 @@ impl Syntax {
     /// at runtime with CompoOpNotMatch, not at parse time). Returns the
     /// receiver and index — the whole `l[i]` tree is replaced, so each is
     /// evaluated exactly once.
-    fn assign_item_target(
-        node: &dyn IRNode,
-    ) -> Option<(Box<dyn IRNode>, Box<dyn IRNode>)> {
+    fn assign_item_target(node: &dyn IRNode) -> Option<(Box<dyn IRNode>, Box<dyn IRNode>)> {
         let get = node.as_any().downcast_ref::<IRNodeDouble>()?;
         if get.inst != Bytecode::ITEMGET {
             return None;
         }
-        Some((
-            clone_box(get.subx.as_ref()),
-            clone_box(get.suby.as_ref()),
-        ))
+        Some((clone_box(get.subx.as_ref()), clone_box(get.suby.as_ref())))
     }
 
     /// ITEMSET(receiver, index, value): container on the stack bottom, index
@@ -764,9 +760,8 @@ impl Syntax {
         // fragment and the decompiler matcher share `lang::compound`.
         let raw_codes = crate::lang::compound::item_compound_raw(inst)
             .ok_or_else(|| sys::Error::normal("assign statement format invalid"))?;
-        let raw: Box<dyn IRNode> = Box::new(
-            IRNodeBytecodes::new(raw_codes.to_vec()).map_err(|e| e.to_string())?,
-        );
+        let raw: Box<dyn IRNode> =
+            Box::new(IRNodeBytecodes::new(raw_codes.to_vec()).map_err(|e| e.to_string())?);
         // The fragment's `ITEMSET` leaves the receiver container on the stack.
         // An explicit `POP` discards it, making the compound form a statement
         // with no return value (like the local `XOP` path). This replaces the

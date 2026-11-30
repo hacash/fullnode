@@ -13,6 +13,21 @@ use base::{
 use field::{Address, Amount, Encode, Hash};
 use sys::{Rerr, Ret, errf};
 
+use crate::value::Value;
+
+/// TESTRT §3.3: scripted external-lib registry overriding the Context seam
+/// for the isolation-matrix / redirection tests. `libs` = the idxs this host
+/// claims; every redirect is recorded in `calls` as `(lib, selector, effect
+/// code, param)`; `ret` is the value answered; `err` makes `external_call`
+/// fail like a host-internal fault.
+#[derive(Default)]
+pub struct ExtLibBook {
+    pub libs: std::collections::HashSet<u8>,
+    pub calls: Vec<(u8, [u8; 4], u8, Value)>,
+    pub ret: Value,
+    pub err: Option<String>,
+}
+
 /// In-memory KV layer backing `TestCtx::layer`.
 #[derive(Default)]
 pub struct MemLayer(pub HashMap<Vec<u8>, Vec<u8>>);
@@ -174,6 +189,10 @@ pub struct TestCtx {
     pub tex: TexLedger,
     pub gas: i64,
     pub vm_params: VmExecutionParams,
+    /// TESTRT §3.3: `Some` claims external bindings through the Context
+    /// seam (orchestration-harness shape); `None` keeps the production
+    /// defaults (chain-context shape).
+    pub ext: Option<ExtLibBook>,
     vm: Option<Box<dyn Vm>>,
     vm_active: bool,
 }
@@ -201,6 +220,7 @@ impl TestCtx {
             tex: TexLedger::default(),
             gas: 1 << 30,
             vm_params: STUB_VM_PARAMS,
+            ext: None,
             vm: None,
             vm_active: false,
         }
@@ -286,5 +306,36 @@ impl Context for TestCtx {
     }
     fn p2sh_set(&mut self, _addr: Address, _p2sh: Box<dyn P2sh>) -> Rerr {
         Ok(())
+    }
+
+    // TESTRT §3.3.3: Context-seam override — orchestration-harness shape.
+    // `ext == None` mirrors the production defaults exactly (no bindings,
+    // no claimed libs, "no external lib"), so a TestCtx without a book is
+    // indistinguishable from a chain context that never overrides the seam.
+    fn has_external_bindings(&self) -> bool {
+        self.ext.is_some()
+    }
+    fn is_external_lib(&self, lib: u8) -> bool {
+        self.ext.as_ref().is_some_and(|b| b.libs.contains(&lib))
+    }
+    fn external_call(
+        &mut self,
+        lib: u8,
+        selector: &[u8],
+        effect: u8,
+        param: Box<dyn std::any::Any>,
+    ) -> Ret<Box<dyn std::any::Any>> {
+        let Some(book) = self.ext.as_mut() else {
+            return errf!("no external lib");
+        };
+        let selector: [u8; 4] = selector
+            .try_into()
+            .expect("external selector width must be FN_SIGN_WIDTH");
+        let param = *param.downcast::<Value>().expect("param must be a vm Value");
+        book.calls.push((lib, selector, effect, param));
+        if let Some(msg) = &book.err {
+            return errf!("{}", msg);
+        }
+        Ok(Box::new(book.ret.clone()))
     }
 }

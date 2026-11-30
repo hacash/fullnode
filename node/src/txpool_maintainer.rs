@@ -11,7 +11,7 @@ fn should_print_txpool_status(height: u64, origin: base::PkgOrigin) -> bool {
     !matches!(
         origin,
         base::PkgOrigin::Rebuild | base::PkgOrigin::Replay | base::PkgOrigin::Sync
-    ) && height % TXPOOL_STATUS_PRINT_BLOCK_INTERVAL == 0
+    ) && height.is_multiple_of(TXPOOL_STATUS_PRINT_BLOCK_INTERVAL)
 }
 
 pub struct TxPoolMaintainer {
@@ -58,7 +58,7 @@ impl ChainListener for TxPoolMaintainer {
         for spec in self.engine.tx_policy().tx_pool_groups() {
             if spec
                 .revalidate_interval
-                .is_some_and(|interval| interval > 0 && height % interval == 0)
+                .is_some_and(|interval| interval > 0 && height.is_multiple_of(interval))
             {
                 match self.clean_invalid_group(spec.id, height) {
                     Ok(()) => {}

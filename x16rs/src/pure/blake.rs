@@ -70,14 +70,94 @@ macro_rules! gb {
 macro_rules! round_b {
     ($m:ident, $v:ident, $r:literal) => {{
         let s = SIGMA[$r];
-        gb!($m[s[0] as usize], $m[s[1] as usize], CB[s[0] as usize], CB[s[1] as usize], $v, 0, 4, 8, 12);
-        gb!($m[s[2] as usize], $m[s[3] as usize], CB[s[2] as usize], CB[s[3] as usize], $v, 1, 5, 9, 13);
-        gb!($m[s[4] as usize], $m[s[5] as usize], CB[s[4] as usize], CB[s[5] as usize], $v, 2, 6, 10, 14);
-        gb!($m[s[6] as usize], $m[s[7] as usize], CB[s[6] as usize], CB[s[7] as usize], $v, 3, 7, 11, 15);
-        gb!($m[s[8] as usize], $m[s[9] as usize], CB[s[8] as usize], CB[s[9] as usize], $v, 0, 5, 10, 15);
-        gb!($m[s[10] as usize], $m[s[11] as usize], CB[s[10] as usize], CB[s[11] as usize], $v, 1, 6, 11, 12);
-        gb!($m[s[12] as usize], $m[s[13] as usize], CB[s[12] as usize], CB[s[13] as usize], $v, 2, 7, 8, 13);
-        gb!($m[s[14] as usize], $m[s[15] as usize], CB[s[14] as usize], CB[s[15] as usize], $v, 3, 4, 9, 14);
+        gb!(
+            $m[s[0] as usize],
+            $m[s[1] as usize],
+            CB[s[0] as usize],
+            CB[s[1] as usize],
+            $v,
+            0,
+            4,
+            8,
+            12
+        );
+        gb!(
+            $m[s[2] as usize],
+            $m[s[3] as usize],
+            CB[s[2] as usize],
+            CB[s[3] as usize],
+            $v,
+            1,
+            5,
+            9,
+            13
+        );
+        gb!(
+            $m[s[4] as usize],
+            $m[s[5] as usize],
+            CB[s[4] as usize],
+            CB[s[5] as usize],
+            $v,
+            2,
+            6,
+            10,
+            14
+        );
+        gb!(
+            $m[s[6] as usize],
+            $m[s[7] as usize],
+            CB[s[6] as usize],
+            CB[s[7] as usize],
+            $v,
+            3,
+            7,
+            11,
+            15
+        );
+        gb!(
+            $m[s[8] as usize],
+            $m[s[9] as usize],
+            CB[s[8] as usize],
+            CB[s[9] as usize],
+            $v,
+            0,
+            5,
+            10,
+            15
+        );
+        gb!(
+            $m[s[10] as usize],
+            $m[s[11] as usize],
+            CB[s[10] as usize],
+            CB[s[11] as usize],
+            $v,
+            1,
+            6,
+            11,
+            12
+        );
+        gb!(
+            $m[s[12] as usize],
+            $m[s[13] as usize],
+            CB[s[12] as usize],
+            CB[s[13] as usize],
+            $v,
+            2,
+            7,
+            8,
+            13
+        );
+        gb!(
+            $m[s[14] as usize],
+            $m[s[15] as usize],
+            CB[s[14] as usize],
+            CB[s[15] as usize],
+            $v,
+            3,
+            4,
+            9,
+            14
+        );
     }};
 }
 

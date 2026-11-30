@@ -55,8 +55,8 @@ pub trait IRNode: DynClone {
     }
 
     #[cfg(feature = "syntax")]
-    fn serialize(&self) -> Vec<u8> {
-        vec![]
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
+        Ok(vec![])
     }
 
     #[cfg(feature = "syntax")]
@@ -275,7 +275,7 @@ pub fn push_addr(a: Address) -> Box<dyn IRNode> {
     push_single_p1_hr(true, CTO, ValueTy::Address as u8, mk_ps(true, PBUF, para))
 }
 
-pub fn push_bytes(b: &Vec<u8>) -> Ret<Box<dyn IRNode>> {
+pub fn push_bytes(b: &[u8]) -> Ret<Box<dyn IRNode>> {
     use Bytecode::*;
     let bl = b.len();
     if bl == 0 {
@@ -289,7 +289,7 @@ pub fn push_bytes(b: &Vec<u8>) -> Ret<Box<dyn IRNode>> {
     let size = maybe!(isl, (bl as u16).to_be_bytes().to_vec(), vec![bl as u8]);
     let para = std::iter::empty()
         .chain(size)
-        .chain(b.clone())
+        .chain(b.iter().copied())
         .collect::<Vec<_>>();
     Ok(mk_ps(true, inst, para))
 }

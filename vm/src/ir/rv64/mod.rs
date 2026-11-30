@@ -197,20 +197,19 @@
 pub(crate) use std::collections::{HashMap, HashSet};
 
 pub(crate) use super::{
-    IRNode, IRNodeArray, IRNodeBytecodes, IRNodeDouble, IRNodeEmpty, IRNodeLeaf,
-    IRNodeParam1, IRNodeParam1Double, IRNodeParam1Quad, IRNodeParam1Single,
-    IRNodeParam1Triple, IRNodeParam2, IRNodeParam2Single, IRNodeParams,
-    IRNodeParamsSingle, IRNodeSingle, IRNodeText, IRNodeTriple, IRNodeWrapOne,
+    IRNode, IRNodeArray, IRNodeBytecodes, IRNodeDouble, IRNodeEmpty, IRNodeLeaf, IRNodeParam1,
+    IRNodeParam1Double, IRNodeParam1Quad, IRNodeParam1Single, IRNodeParam1Triple, IRNodeParam2,
+    IRNodeParam2Single, IRNodeParams, IRNodeParamsSingle, IRNodeSingle, IRNodeText, IRNodeTriple,
+    IRNodeWrapOne,
 };
-pub(crate) use crate::calc::container::{self, CalcSegment, CODE_BASE};
-pub(crate) use crate::calc::decode::{decode_at, inst_cycles, Inst};
+pub(crate) use crate::calc::container::{self, CODE_BASE, CalcSegment};
+pub(crate) use crate::calc::decode::{Inst, decode_at, inst_cycles};
 pub(crate) use crate::rt::{
+    Bytecode, FinKernel, FinRoundPolicy, GasTable, LxLg, LxOp, SpaceCap, VmrtRes,
     decode_local_logic_mark, decode_local_operand_mark, fin_spec_lookup,
-    Bytecode, FinKernel, FinRoundPolicy, GasTable, LxOp, LxLg, SpaceCap,
-    VmrtRes,
 };
 pub(crate) use crate::value::Value;
-pub(crate) use sys::{errf, Ret};
+pub(crate) use sys::{Ret, errf};
 
 mod asm;
 mod classify;
@@ -227,14 +226,12 @@ mod web;
 mod widths;
 
 pub use dbg::{
-    dbg_int_literal, BANK_KIND_BYTES, BANK_KIND_INT, BANK_KIND_NONE, LowerDbg,
-    StmtRangeDbg, SLOT_TY_ADDRESS, SLOT_TY_BYTES, SLOT_TY_INPUT, SLOT_TY_INT,
-    SLOT_TY_LIST, SLOT_TY_MAP, SLOT_TY_NONE, WebEvDbg, WebTimelineDbg,
-    WEB_EV_READ, WEB_EV_WRITE_C, WEB_EV_WRITE_U,
+    BANK_KIND_BYTES, BANK_KIND_INT, BANK_KIND_NONE, LowerDbg, SLOT_TY_ADDRESS, SLOT_TY_BYTES,
+    SLOT_TY_INPUT, SLOT_TY_INT, SLOT_TY_LIST, SLOT_TY_MAP, SLOT_TY_NONE, StmtRangeDbg, WEB_EV_READ,
+    WEB_EV_WRITE_C, WEB_EV_WRITE_U, WebEvDbg, WebTimelineDbg, dbg_int_literal,
 };
 pub use finish::{
-    hvm_bytecode_stats, GuardCopyRecord, MulMergeIvKind, MulMergeRecord,
-    Rv64Lowered, Rv64Stats,
+    GuardCopyRecord, MulMergeIvKind, MulMergeRecord, Rv64Lowered, Rv64Stats, hvm_bytecode_stats,
 };
 pub use types::{ARENA_BASE, ARENA_SIZE, ARENA_SIZE_MAX, Rv64Mode};
 
@@ -265,11 +262,7 @@ pub fn lower_body_with_input(ir: &IRNodeArray, has_input: bool) -> Ret<Rv64Lower
 }
 
 /// Lower in the given mode; `Imc*` emit RVC encodings (consensus profile 2).
-pub fn lower_body_mode(
-    ir: &IRNodeArray,
-    has_input: bool,
-    mode: Rv64Mode,
-) -> Ret<Rv64Lowered> {
+pub fn lower_body_mode(ir: &IRNodeArray, has_input: bool, mode: Rv64Mode) -> Ret<Rv64Lowered> {
     lower_body_mode_arena(ir, has_input, mode, ARENA_SIZE)
 }
 
@@ -440,17 +433,38 @@ pub(crate) fn lower_body_mode_arena_impl(
     // keep their own. Soundness lives in the split rule (region-contained
     // reads) and the interval overlap check.
     let mut pool_size = 8usize;
-    let mut plan = WebPlan { banked: Vec::new(), homes: Vec::new(), init_zero: Vec::new(), segs_debug: Vec::new(), no_split_debug: Vec::new() };
+    let mut plan = WebPlan {
+        banked: Vec::new(),
+        homes: Vec::new(),
+        init_zero: Vec::new(),
+        segs_debug: Vec::new(),
+        no_split_debug: Vec::new(),
+    };
     let mut pool_base_reg: Option<u8> = None;
     let mut frame_order: Vec<usize> = Vec::new();
     // T15: a body that reassigns `data` (or buf_sets into it) models slot 0
     // as a bytes local initialized at entry from a copy of the input
-    let input_local = has_input && matches!(fp.slot.get(0), Some(SlotTy::Bytes));
+    let input_local = has_input && matches!(fp.slot.first(), Some(SlotTy::Bytes));
     // dbg mirrors of the promotion plan (pure-addition bookkeeping)
     let mut lit_sites = 0usize;
     let mut bank_regs: Vec<u8> = Vec::new();
     if mode == Rv64Mode::ImcRemap {
-        let mut probe = Lower::new_mode_arena_nil(&fp.slot, &fp.needs_zero, mode, arena_size, &nilp, &fp.list, &fp.slot_w, &fp.dyn_w, needs_divmod, needs_u256, fin_levels, fp.heap, input_local, routine_gates);
+        let mut probe = Lower::new_mode_arena_nil(
+            &fp.slot,
+            &fp.needs_zero,
+            mode,
+            arena_size,
+            &nilp,
+            &fp.list,
+            &fp.slot_w,
+            &fp.dyn_w,
+            needs_divmod,
+            needs_u256,
+            fin_levels,
+            fp.heap,
+            input_local,
+            routine_gates,
+        );
         probe.record_spans = true;
         probe.fuse = fuse.clone();
         probe.pair_root = fp.pair.root.clone();
@@ -462,8 +476,11 @@ pub(crate) fn lower_body_mode_arena_impl(
         // so every operand is a Pool push — the spans over-approximate the
         // real lowering's pool writes; the INV_CHECK assertion in push_vreg
         // mirrors the resulting busy test at emission time).
-        let probe_spans: Vec<Vec<(usize, usize)>> =
-            probe.pos_spans.iter().map(|v| merge_spans(v.clone())).collect();
+        let probe_spans: Vec<Vec<(usize, usize)>> = probe
+            .pos_spans
+            .iter()
+            .map(|v| merge_spans(v.clone()))
+            .collect();
         if diag_env_enabled("RV64_EV_DEBUG") {
             println!("  probe: max_depth={} spans:", probe.max_depth);
             for (k, v) in probe_spans.iter().enumerate() {
@@ -525,7 +542,11 @@ pub(crate) fn lower_body_mode_arena_impl(
         // (rv64.rs:3810-3813, 3598-3600), so they can never double as
         // bank homes.
         let busy = |k: usize| -> Vec<(usize, usize)> {
-            if k < d { probe_spans[k].clone() } else { Vec::new() }
+            if k < d {
+                probe_spans[k].clone()
+            } else {
+                Vec::new()
+            }
         };
         let mut regs: Vec<(u8, Vec<(usize, usize)>)> = vec![
             (3, Vec::new()),
@@ -559,16 +580,18 @@ pub(crate) fn lower_body_mode_arena_impl(
         // claimed it above (it was the LAST entry, so the bank loses
         // its least-preferred register — near-zero cost)
         if pool_base_reg.is_some() {
-            let base_pos = regs.iter().position(|&(r, _)| r == 2).expect("x2 base candidate");
+            let base_pos = regs
+                .iter()
+                .position(|&(r, _)| r == 2)
+                .expect("x2 base candidate");
             regs.remove(base_pos);
         }
         bank_regs = regs.iter().map(|&(r, _)| r).collect();
-        plan = web_plan(&ir, &fp, &regs);
+        plan = web_plan(ir, &fp, &regs);
         // un-banked slots laid out hottest-first for the c.ld/sd window
         let (reads, writes) = slot_use_counts(&ir.subs);
-        let score = |i: usize| {
-            reads.get(i).copied().unwrap_or(0) + writes.get(i).copied().unwrap_or(0)
-        };
+        let score =
+            |i: usize| reads.get(i).copied().unwrap_or(0) + writes.get(i).copied().unwrap_or(0);
         frame_order = (0..fp.slot.len())
             .filter(|&i| {
                 matches!(fp.slot[i], SlotTy::Int | SlotTy::Bytes)
@@ -597,15 +620,24 @@ pub(crate) fn lower_body_mode_arena_impl(
     let last_read: Vec<usize> = timeline
         .ev
         .iter()
-        .map(|evs| evs.iter().filter(|e| matches!(e.kind, EvKind::Read)).map(|e| e.idx).max().unwrap_or(0))
+        .map(|evs| {
+            evs.iter()
+                .filter(|e| matches!(e.kind, EvKind::Read))
+                .map(|e| e.idx)
+                .max()
+                .unwrap_or(0)
+        })
         .collect();
     // per-slot sorted read indices (backedge liveness queries)
     let read_idx: Vec<Vec<usize>> = timeline
         .ev
         .iter()
         .map(|evs| {
-            let mut v: Vec<usize> =
-                evs.iter().filter(|e| matches!(e.kind, EvKind::Read)).map(|e| e.idx).collect();
+            let mut v: Vec<usize> = evs
+                .iter()
+                .filter(|e| matches!(e.kind, EvKind::Read))
+                .map(|e| e.idx)
+                .collect();
             v.sort_unstable();
             v
         })
@@ -619,14 +651,23 @@ pub(crate) fn lower_body_mode_arena_impl(
     // zero is the register init, and a first-event write marks the segment
     // non-init, so the store must stay.
     let mut zero_init_skip: Vec<Option<usize>> = vec![None; fp.slot.len()];
+    // Slot index addresses timeline.ev, needs_zero and zero_init_skip in
+    // lockstep; enumerate-on-one would leave three raw indexes anyway.
+    #[allow(clippy::needless_range_loop)]
     for s in 0..fp.slot.len() {
-        let Some(evs) = timeline.ev.get(s) else { continue };
+        let Some(evs) = timeline.ev.get(s) else {
+            continue;
+        };
         let Some(first) = evs.first() else { continue };
         if !matches!(first.kind, EvKind::WriteU) {
             continue;
         }
-        let has_later_write = evs.iter().any(|e| first.idx < e.idx && !matches!(e.kind, EvKind::Read));
-        let in_loop = while_spans.iter().any(|&(a, b)| a <= first.idx && first.idx <= b);
+        let has_later_write = evs
+            .iter()
+            .any(|e| first.idx < e.idx && !matches!(e.kind, EvKind::Read));
+        let in_loop = while_spans
+            .iter()
+            .any(|&(a, b)| a <= first.idx && first.idx <= b);
         if has_later_write && in_loop {
             continue; // the backedge would resurrect a stale non-zero
         }
@@ -762,8 +803,7 @@ pub(crate) fn lower_body_mode_arena_impl(
         lw.asm.place(lw.fault_cast);
         lw.asm.li(A0, EXIT_CAST);
         lw.asm.jal_(ZERO, lw.trap_label);
-        let thunk_arith_pos =
-            lw.asm.labels[lw.fault_arith].expect("fault_arith placed above");
+        let thunk_arith_pos = lw.asm.labels[lw.fault_arith].expect("fault_arith placed above");
         let thunk_cast_pos = lw.asm.labels[lw.fault_cast].expect("fault_cast placed above");
         // P3-GUARDTAIL GT-a: insert copy thunks so clustered zero-form guard
         // branches reach a 2-byte c.bz. Re-derived identically on every
@@ -818,7 +858,9 @@ pub(crate) fn lower_body_mode_arena_impl(
                 "rv64 lower: pool entry offset {} overlaps the previous entry ({pool_at})",
                 ent.off
             );
-            lw.asm.buf.extend(std::iter::repeat(0u8).take(ent.off - pool_at));
+            lw.asm
+                .buf
+                .extend(std::iter::repeat_n(0u8, ent.off - pool_at));
             lw.asm.place(ent.lbl);
             lw.asm.buf.extend_from_slice(&ent.bytes);
             pool_at = ent.off + ent.bytes.len();
@@ -829,7 +871,10 @@ pub(crate) fn lower_body_mode_arena_impl(
             // address with the ±2KiB check (E12) operating on the real
             // offset.
             for (ilbl, delta) in &ent.interior {
-                lw.asm.place_at(*ilbl, lw.asm.labels[ent.lbl].expect("entry label placed") + delta);
+                lw.asm.place_at(
+                    *ilbl,
+                    lw.asm.labels[ent.lbl].expect("entry label placed") + delta,
+                );
             }
         }
         let all = match lw.asm.finish() {
@@ -852,13 +897,18 @@ pub(crate) fn lower_body_mode_arena_impl(
                 continue;
             }
         };
-        if all.len() < code_len || code_len % 2 != 0 {
+        if all.len() < code_len || !code_len.is_multiple_of(2) {
             return errf!("rv64 lower: internal code/pool layout error");
         }
         let code = all[..code_len].to_vec();
         let pool = all[code_len..].to_vec();
         let stats = rv_code_stats(&code, profile, lw.slot.len())?;
-        let out = Rv64Lowered { code, pool, arena_size, stats };
+        let out = Rv64Lowered {
+            code,
+            pool,
+            arena_size,
+            stats,
+        };
         if !want_dbg {
             return Ok((out, None));
         }

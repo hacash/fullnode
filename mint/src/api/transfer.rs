@@ -312,10 +312,8 @@ pub(crate) fn create_coin_transfer_handler(_ctx: &ApiExecCtx, req: ApiRequest) -
     if let Err(e) = tx.fill_sign_account(&main_acc) {
         return api_error(&format!("fill main sign failed: {}", e));
     }
-    if is_from {
-        if let Err(e) = tx.fill_sign_account(&from_acc) {
-            return api_error(&format!("fill from sign failed: {}", e));
-        }
+    if is_from && let Err(e) = tx.fill_sign_account(&from_acc) {
+        return api_error(&format!("fill from sign failed: {}", e));
     }
 
     ApiResponse::json(format!(

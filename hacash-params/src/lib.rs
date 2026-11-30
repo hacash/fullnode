@@ -290,7 +290,10 @@ mod tests {
         assert_eq!(MAINNET_PARAMS.protocol.diamond_form_flag, 1);
         // Fee purity floor is priced in the chain pricing unit (u232):
         // 5×10¹⁰ ≡ the legacy 50,000 u238/byte.
-        assert_eq!(MAINNET_PARAMS.protocol.vm.initial_fee_purity_floor, 50_000_000_000);
+        assert_eq!(
+            MAINNET_PARAMS.protocol.vm.initial_fee_purity_floor,
+            50_000_000_000
+        );
         assert_eq!(base::FEE_PRICING_UNIT, field::UNIT_SHUO);
         assert_eq!(MAINNET_PARAMS.protocol.vm.tx_gas_budget_cap_byte, 99);
         assert_eq!(MAINNET_PARAMS.protocol.vm.compute_limit_byte, 72);
@@ -334,7 +337,8 @@ mod tests {
             csf.max_block_discount_bytes as usize,
             MAINNET_PARAMS.mint.max_tx_size
         );
-        csf.validate(p_max).expect("mainnet storage fee params must validate");
+        csf.validate(p_max)
+            .expect("mainnet storage fee params must validate");
     }
 
     /// §3.3/§3.4 fixed price vectors over the linear integer ceil curve.
@@ -380,15 +384,27 @@ mod tests {
             .validate(base_pmax)
             .expect("governance expansion must validate");
         // rate decrease (would raise future prices) rejected
-        assert!(mk(&[(0, 1_000), (1_000_000, 500)]).validate(base_pmax).is_err());
+        assert!(
+            mk(&[(0, 1_000), (1_000_000, 500)])
+                .validate(base_pmax)
+                .is_err()
+        );
         // height not a multiple of T rejected
-        assert!(mk(&[(0, 1_000), (1_000_500, 2_000)]).validate(base_pmax).is_err());
+        assert!(
+            mk(&[(0, 1_000), (1_000_500, 2_000)])
+                .validate(base_pmax)
+                .is_err()
+        );
         // non-increasing heights rejected
         assert!(mk(&[(0, 1_000), (0, 2_000)]).validate(base_pmax).is_err());
         // schedule must start at H0
         assert!(mk(&[(781_000, 1_000)]).validate(base_pmax).is_err());
         // fine-grained delta (governance must review separately) rejected
-        assert!(mk(&[(0, 1_000), (1_000_000, 1_500)]).validate(base_pmax).is_err());
+        assert!(
+            mk(&[(0, 1_000), (1_000_000, 1_500)])
+                .validate(base_pmax)
+                .is_err()
+        );
         // K_max must stay strictly above every rate
         assert!(
             ContractStorageFeeParams {
@@ -408,5 +424,4 @@ mod tests {
             .is_err()
         );
     }
-
 }

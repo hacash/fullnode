@@ -15,7 +15,7 @@
 //! the whitelist decode; they are simply never executed and never charged.
 
 use crate::calc::container::{
-    CalcContainer, CALC_PROFILE_RV64IM, HALT_STUB, HALT_STUB_BYTES, SEG_X,
+    CALC_PROFILE_RV64IM, CalcContainer, HALT_STUB, HALT_STUB_BYTES, SEG_X,
 };
 use crate::calc::decode::{self, Inst};
 use crate::rt::{ItrErr, ItrErrCode, SpaceCap, VmrtRes};
@@ -103,7 +103,10 @@ impl CalcModule {
         if addr > u32::MAX as u64 {
             return None;
         }
-        self.addrs.binary_search(&(addr as u32)).ok().map(|i| i as u32)
+        self.addrs
+            .binary_search(&(addr as u32))
+            .ok()
+            .map(|i| i as u32)
     }
 }
 
@@ -182,8 +185,11 @@ fn verify_decoded(
             c.profile,
         )?;
     }
-    let addr_idx: Vec<(u32, u32)> =
-        addrs.iter().enumerate().map(|(i, a)| (*a, i as u32)).collect();
+    let addr_idx: Vec<(u32, u32)> = addrs
+        .iter()
+        .enumerate()
+        .map(|(i, a)| (*a, i as u32))
+        .collect();
     let resolve = |abs: i64| -> VmrtRes<u32> {
         if abs < 0 || abs > u32::MAX as i64 {
             return Err(err("calc verify: jump target not on instruction boundary"));
@@ -217,11 +223,7 @@ fn verify_decoded(
     for (i, inst) in insts.iter().enumerate() {
         let is_term = matches!(
             inst,
-            Inst::Jal { .. }
-            | Inst::Jalr { .. }
-            | Inst::Branch { .. }
-            | Inst::Ecall
-            | Inst::Trap
+            Inst::Jal { .. } | Inst::Jalr { .. } | Inst::Branch { .. } | Inst::Ecall | Inst::Trap
         );
         match inst {
             Inst::Jal { target, .. } | Inst::Branch { target, .. } => {
@@ -248,15 +250,16 @@ fn verify_decoded(
         let brk = i == insts.len() || (i > 0 && leader[i]);
         if brk {
             if i > start {
-                let cycles: u64 = insts[start..i]
-                    .iter()
-                    .map(|inst| decode::inst_cycles(inst))
-                    .sum();
+                let cycles: u64 = insts[start..i].iter().map(decode::inst_cycles).sum();
                 let bidx = blocks.len() as u32;
                 for b in block_of_inst.iter_mut().take(i).skip(start) {
                     *b = bidx;
                 }
-                blocks.push(Block { start: start as u32, end: i as u32, cycles });
+                blocks.push(Block {
+                    start: start as u32,
+                    end: i as u32,
+                    cycles,
+                });
             }
             start = i;
         }

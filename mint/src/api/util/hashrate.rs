@@ -30,13 +30,13 @@ pub(crate) fn hashrate_fields_json(
     let target_show = rates_to_show(target_rate);
     let mut realtime_rate = target_rate;
     let mut realtime_show = target_show.clone();
-    if height > 100 {
-        if let Some(prev_time) = prev100_timestamp {
-            let cttt = timestamp.saturating_sub(prev_time) / 100;
-            if cttt > 0 {
-                realtime_rate = realtime_rate * btt / cttt as f64;
-                realtime_show = rates_to_show(realtime_rate);
-            }
+    if height > 100
+        && let Some(prev_time) = prev100_timestamp
+    {
+        let cttt = timestamp.saturating_sub(prev_time) / 100;
+        if cttt > 0 {
+            realtime_rate = realtime_rate * btt / cttt as f64;
+            realtime_show = rates_to_show(realtime_rate);
         }
     }
     right_00_to_ff(&mut target_hash);

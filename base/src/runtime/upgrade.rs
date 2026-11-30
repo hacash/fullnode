@@ -51,9 +51,13 @@ mod tests {
 
     #[test]
     fn fitsh_opcodes_are_disabled_only_inside_the_window() {
-        assert!(fitsh_opcodes_enabled_at(FITSH_OPCODES_DISABLE_FROM_HEIGHT - 1));
+        assert!(fitsh_opcodes_enabled_at(
+            FITSH_OPCODES_DISABLE_FROM_HEIGHT - 1
+        ));
         assert!(!fitsh_opcodes_enabled_at(FITSH_OPCODES_DISABLE_FROM_HEIGHT));
-        assert!(!fitsh_opcodes_enabled_at(FITSH_OPCODES_DISABLE_UNTIL_HEIGHT - 1));
+        assert!(!fitsh_opcodes_enabled_at(
+            FITSH_OPCODES_DISABLE_UNTIL_HEIGHT - 1
+        ));
         assert!(fitsh_opcodes_enabled_at(FITSH_OPCODES_DISABLE_UNTIL_HEIGHT));
     }
 
@@ -62,8 +66,14 @@ mod tests {
     #[test]
     fn fitsh_opcode_window_matches_tex_repeat_window() {
         assert_eq!(
-            (FITSH_OPCODES_DISABLE_FROM_HEIGHT, FITSH_OPCODES_DISABLE_UNTIL_HEIGHT),
-            (TEX_REPEAT_DISABLE_FROM_HEIGHT, TEX_REPEAT_DISABLE_UNTIL_HEIGHT)
+            (
+                FITSH_OPCODES_DISABLE_FROM_HEIGHT,
+                FITSH_OPCODES_DISABLE_UNTIL_HEIGHT
+            ),
+            (
+                TEX_REPEAT_DISABLE_FROM_HEIGHT,
+                TEX_REPEAT_DISABLE_UNTIL_HEIGHT
+            )
         );
         for height in [0u64, 799_999, 800_000, 801_111, 801_999, 802_000, u64::MAX] {
             assert_eq!(
@@ -74,4 +84,3 @@ mod tests {
         }
     }
 }
-

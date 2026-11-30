@@ -1,0 +1,23 @@
+[package]
+name = "simcore"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "simcore — in-memory simulation core (SimChain/MemChain/test contexts); no app/db/network dependencies"
+
+[dependencies]
+sys = { workspace = true }
+field = { workspace = true }
+base = { workspace = true }
+hacash-params = { workspace = true }
+protocol = { workspace = true }
+vm = { workspace = true }
+mint = { workspace = true }
+mint-core = { workspace = true }
+hex = "0.4"
+
+[features]
+# Passes the mountable AOT (x86-64) backend through to the `vm` crate for the
+# three-path comparison test. Run with:
+#   cargo test -p simcore --features calc-aot
+calc-aot = ["vm/calc-aot"]

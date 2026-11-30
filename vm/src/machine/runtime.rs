@@ -28,23 +28,12 @@ pub struct WarmState {
     pub heap_pool: Vec<Heap>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct VolatileState {
     pub global_map: GKVMap,
     pub memory_map: CtcKVMap,
     pub intents: IntentRuntime,
     pub deferred_registry: DeferredRegistry,
-}
-
-impl Default for VolatileState {
-    fn default() -> Self {
-        Self {
-            global_map: GKVMap::default(),
-            memory_map: CtcKVMap::default(),
-            intents: IntentRuntime::default(),
-            deferred_registry: DeferredRegistry::default(),
-        }
-    }
 }
 
 #[derive(Default)]

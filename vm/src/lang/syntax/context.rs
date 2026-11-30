@@ -17,6 +17,9 @@ enum ResolvedSymbol {
     Expr(Box<dyn IRNode>),
 }
 
+/// A pair of sibling IR subtrees (e.g. both arms of a ternary).
+type IRNodePair = (Box<dyn IRNode>, Box<dyn IRNode>);
+
 impl Syntax {
     pub(super) fn with_expect_retval<R>(
         &mut self,
@@ -107,6 +110,11 @@ impl Syntax {
             }
             self.local_alloc = idx + 1;
         }
+        // WP-R7: the frame size (ALLOC para) tracks the high-water mark of
+        // the cursor, never rolls back — see `finalize_alloc`.
+        if self.local_alloc > self.local_max {
+            self.local_max = self.local_alloc;
+        }
         self.register_slot_symbol(name.clone(), idx)?;
         self.slots.insert(
             idx,
@@ -114,7 +122,14 @@ impl Syntax {
                 mutable: !matches!(kind, SlotKind::Let),
             },
         );
-        self.emit.source_map.register_slot(idx, name)?;
+        self.emit.source_map.register_slot(idx, name.clone())?;
+        // WP-R7: record the binding in the innermost open block scope so the
+        // block exit rolls it back (index freed, name out of scope). Only
+        // successful registrations are recorded; binds at body top level
+        // (no open scope) never roll back.
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.bound.push((name, idx));
+        }
         Ok(push_empty())
     }
 
@@ -146,7 +161,7 @@ impl Syntax {
         Ok(())
     }
 
-    fn register_bind_symbol(&mut self, name: String, entry: SymbolEntryV2) -> Rerr {
+    pub(super) fn register_bind_symbol(&mut self, name: String, entry: SymbolEntryV2) -> Rerr {
         if self.symbols.contains_key(&name) {
             return Err(self.err_here(format!(
                 "symbol '{}' already bound; hint: rename the variable or drop the earlier binding",
@@ -188,10 +203,14 @@ impl Syntax {
             Some(SymbolEntryV2::Bind(node)) | Some(SymbolEntryV2::Const(node)) => {
                 Ok(ResolvedSymbol::Expr(clone_box(node.as_ref())))
             }
-            None => Err(self.err_here(format!(
-                "cannot find symbol '{}'; hint: check the spelling or declare it with `var` first",
-                name
+            // WP-C (§3.2.3): a unit function in a value position is a
+            // type-position error — functions have no value; call the name
+            // (which splices) instead. Never falls through to anything else.
+            Some(SymbolEntryV2::UnitFn(_)) => Err(self.err_here(format!(
+                "not a value: '{name}' is a function of this unit; call it as {name}(..) \
+                 (a bare-name call splices its body here)",
             ))),
+            None => Err(self.err_here(format!("not find: {name}"))),
         }
     }
 
@@ -259,9 +278,8 @@ impl Syntax {
         // (last raw item, hasretval=false), matching `XOP`.
         let raw_codes = crate::lang::compound::local_compound_raw(inst, idx)
             .ok_or_else(|| sys::Error::normal("assign statement format invalid"))?;
-        let raw: Box<dyn IRNode> = Box::new(
-            IRNodeBytecodes::new(raw_codes.to_vec()).map_err(|e| e.to_string())?,
-        );
+        let raw: Box<dyn IRNode> =
+            Box::new(IRNodeBytecodes::new(raw_codes.to_vec()).map_err(|e| e.to_string())?);
         Ok(Box::new(Self::build_irlist(vec![value, raw])?))
     }
 
@@ -272,15 +290,15 @@ impl Syntax {
         if self.libs.values().any(|(bound, _)| *bound == idx) {
             return errf!("lib index {} binding already exists", idx);
         }
-        if let Some(addr) = addr {
-            if !addr.is_contract() {
-                return errf!(
-                    "lib address {} is not a contract address",
-                    addr.to_readable()
-                );
-            }
+        if let Some(addr) = addr
+            && !addr.is_contract()
+        {
+            return errf!(
+                "lib address {} is not a contract address",
+                addr.to_readable()
+            );
         }
-        self.libs.insert(name.clone(), (idx, addr.clone()));
+        self.libs.insert(name.clone(), (idx, addr));
         self.emit.source_map.register_lib(idx, name, addr)?;
         Ok(())
     }
@@ -324,7 +342,7 @@ impl Syntax {
                                 s.cursor.next()?;
                                 break;
                             }
-                            Some(Token::Partition(got)) if matches!(got, '}' | ')' | ']') => {
+                            Some(Token::Partition('}' | ')' | ']')) => {
                                 return errf!("{}", err_msg);
                             }
                             Some(_) => {}
@@ -344,14 +362,16 @@ impl Syntax {
                                 continue;
                             }
                             if terminated {
-                                return Err(s.err_here(
-                                    "unreachable code after terminal statement",
-                                ));
+                                return Err(s.err_here("unreachable code after terminal statement"));
                             }
                             let Some(item) = s.parse_item()? else {
                                 return errf!("{}", err_msg);
                             };
-                            terminated = Self::is_strong_terminator(&*item);
+                            // WP-C: inside a spliced body a fully-returning
+                            // if-else expression terminates the sequence like
+                            // RET does in an ordinary body.
+                            terminated = Self::is_strong_terminator(&*item)
+                                || (s.mode.in_splice && super::splice::splice_terminates(&*item));
                             if item.as_any().downcast_ref::<IRNodeEmpty>().is_none() {
                                 items.push(item);
                             }
@@ -361,9 +381,7 @@ impl Syntax {
                 if let SequenceMode::Statements { keep_retval: true } = mode {
                     match items.last() {
                         Some(last) if last.hasretval() => {}
-                        Some(_) => {
-                            return Err(s.err_here("block expression must return a value"))
-                        }
+                        Some(_) => return Err(s.err_here("block expression must return a value")),
                         None => return Err(s.err_here("block expression cannot be empty")),
                     }
                 }
@@ -411,7 +429,7 @@ impl Syntax {
         open: char,
         close: char,
         err_msg: &'static str,
-    ) -> Ret<Vec<(Box<dyn IRNode>, Box<dyn IRNode>)>> {
+    ) -> Ret<Vec<IRNodePair>> {
         self.cursor.expect_partition(open, err_msg)?;
         self.with_ternary_true_branch(false, |s| {
             s.with_expect_retval(true, |s| {
@@ -423,7 +441,7 @@ impl Syntax {
                             s.cursor.next()?;
                             break;
                         }
-                        Some(Token::Partition(got)) if matches!(got, '}' | ')' | ']') => {
+                        Some(Token::Partition('}' | ')' | ']')) => {
                             return errf!("{}", err_msg);
                         }
                         Some(_) => {}
@@ -452,15 +470,21 @@ impl Syntax {
             Token::Partition('[') => ']',
             _ => return errf!("block format invalid"),
         };
-        let subs = self.parse_sequence(
-            SequenceClose::Partition(close),
-            SequenceMode::Statements { keep_retval },
-            "block format invalid",
-        )?;
-        IRNodeArray::from_vec(
-            subs,
-            maybe!(keep_retval, Bytecode::IRBLOCKR, Bytecode::IRBLOCK),
-        )
+        // WP-R7 (REFACTOR-LIST §7): a group block is a slot-allocation scope
+        // — `{}` statement/value blocks, if branches and while bodies all
+        // come through here; locals bound inside die at block exit and the
+        // slot segment returns to the allocator for sibling reuse.
+        self.with_block_scope(|s| {
+            let subs = s.parse_sequence(
+                SequenceClose::Partition(close),
+                SequenceMode::Statements { keep_retval },
+                "block format invalid",
+            )?;
+            IRNodeArray::from_vec(
+                subs,
+                maybe!(keep_retval, Bytecode::IRBLOCKR, Bytecode::IRBLOCK),
+            )
+        })
     }
 
     pub(super) fn parse_required_item(&mut self) -> Ret<Box<dyn IRNode>> {

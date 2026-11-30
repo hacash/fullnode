@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 
 fn db_env_enable(name: &str) -> bool {
-    std::env::var(name).map_or(false, |v| {
+    std::env::var(name).is_ok_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"

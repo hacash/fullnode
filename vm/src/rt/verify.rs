@@ -100,7 +100,6 @@ fn verify_bytecodes_with_limits(
 
 /// Terminal-instruction check lives in `rt::ensure_terminal_instruction`
 /// (codec-safe, shared with the IR decompile/build path).
-
 fn ensure_act_id(registry: Option<&dyn ExecutionServices>, act_kind: Bytecode, id: u8) -> VmrtErr {
     let Some(reg) = registry else {
         // No registry attached: defer ACTION id checks to deploy-time verify.

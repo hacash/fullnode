@@ -14,6 +14,9 @@ pub struct IntentRuntimeLimits {
     pub key_max_bytes: usize,
 }
 
+/// Intent read result: optional blob payload plus per-call data pages.
+type IntentReadOut = (Option<Vec<u8>>, Vec<Vec<u8>>);
+
 impl IntentRuntimeLimits {
     pub fn from_space_cap(cap: &SpaceCap) -> Self {
         Self {
@@ -519,6 +522,8 @@ impl IntentRuntime {
     /// Shared `inc` / `add` core: promote the stored value and `delta` to their
     /// common uint width, add with overflow checking, then store the result.
     /// `missing_base` decides what an absent key means; see [`MissingBase`].
+    // P1 exception (clippy::too_many_arguments): VM machine-layer interface (consensus-facing); keeps call sites unchanged
+    #[allow(clippy::too_many_arguments)]
     fn add_core(
         &mut self,
         owner: &ContractAddress,
@@ -815,7 +820,7 @@ impl IntentRuntime {
         id: usize,
         start: Option<&Value>,
         limit: usize,
-    ) -> VmrtRes<(Option<Vec<u8>>, Vec<Vec<u8>>)> {
+    ) -> VmrtRes<IntentReadOut> {
         if limit == 0 {
             return itr_err_fmt!(
                 ItrErrCode::IntentError,

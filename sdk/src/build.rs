@@ -88,16 +88,16 @@ pub struct BuiltTransaction {
 }
 
 pub fn build_transaction(spec: &TransactionSpec) -> Result<BuiltTransaction, SdkError> {
-    if let Some(schema) = &spec.schema {
-        if schema != SCHEMA_TRANSACTION_SPEC {
-            return Err(SdkError::new(
-                SdkErrorCode::UnsupportedSchema,
-                format!("unsupported spec schema {schema:?}"),
-            ));
-        }
+    if let Some(schema) = &spec.schema
+        && schema != SCHEMA_TRANSACTION_SPEC
+    {
+        return Err(SdkError::new(
+            SdkErrorCode::UnsupportedSchema,
+            format!("unsupported spec schema {schema:?}"),
+        ));
     }
-    let main = Address::from_readable(&spec.main).map_err(|error| SdkError::from(error))?;
-    let fee = Amount::from(&spec.fee).map_err(|error| SdkError::from(error))?;
+    let main = Address::from_readable(&spec.main).map_err(SdkError::from)?;
+    let fee = Amount::from(&spec.fee).map_err(SdkError::from)?;
     let fee_fin = fee.to_fin_string();
     let timestamp = spec.timestamp.unwrap_or_else(crate::now_secs);
 
@@ -226,13 +226,16 @@ mod tests {
         assert_eq!(named.actions[0].kind, numeric.actions[0].kind);
         let a = build_transaction(&named).unwrap();
         let b = build_transaction(&numeric).unwrap();
-        assert_eq!(a.body, b.body, "name and numeric kind must build identical bodies");
+        assert_eq!(
+            a.body, b.body,
+            "name and numeric kind must build identical bodies"
+        );
     }
 
     #[test]
     fn unknown_action_kind_name_is_rejected() {
-        let error = ActionSpec::new(r#"{"kind":"no_such_action","to":"x"}"#.to_owned())
-            .unwrap_err();
+        let error =
+            ActionSpec::new(r#"{"kind":"no_such_action","to":"x"}"#.to_owned()).unwrap_err();
         assert_eq!(error.code, "parse_failed");
         assert!(
             error.message.contains("unknown action kind name"),

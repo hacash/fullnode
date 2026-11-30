@@ -213,7 +213,13 @@ impl Runtime {
             );
         }
         if hit.fnobj.is_rv64im()
-            && !matches!(*call, CallSpec::Invoke { effect: EffectMode::Pure, .. })
+            && !matches!(
+                *call,
+                CallSpec::Invoke {
+                    effect: EffectMode::Pure,
+                    ..
+                }
+            )
         {
             return itr_err_fmt!(
                 CallInvalid,

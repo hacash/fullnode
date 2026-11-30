@@ -96,7 +96,7 @@ impl DiamondOwnedForm {
     pub fn drop(&mut self, dian: &DiamondNameListMax200) -> Ret<usize> {
         let mut form = std::mem::take(&mut self.names).to_vec();
         let form_len = form.len();
-        if form_len % DiamondName::SIZE != 0 {
+        if !form_len.is_multiple_of(DiamondName::SIZE) {
             self.names = BytesW4::from(form)?;
             return errf!("DiamondOwnedForm names length invalid");
         }

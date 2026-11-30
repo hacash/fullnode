@@ -24,6 +24,7 @@ fn custom_message_present(number: DiamondNumber) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, field::FieldCodec)]
 #[field_codec(json_only, optional custom_message when has_custom_message)]
+#[derive(Default)]
 pub struct HacdMintData {
     pub diamond: DiamondName,
     pub number: DiamondNumber,
@@ -31,19 +32,6 @@ pub struct HacdMintData {
     pub nonce: Fixed8,
     pub address: Address,
     pub custom_message: Hash,
-}
-
-impl Default for HacdMintData {
-    fn default() -> Self {
-        Self {
-            diamond: DiamondName::default(),
-            number: DiamondNumber::default(),
-            prev_hash: Hash::default(),
-            nonce: Fixed8::default(),
-            address: Address::default(),
-            custom_message: Hash::default(),
-        }
-    }
 }
 
 impl HacdMintData {

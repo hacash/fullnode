@@ -181,7 +181,10 @@ mod heap_tests {
         assert!(e.1.contains("cannot exceed 16"), "msg: {}", e.1);
         // 16 segments grow fine
         h.grow(16, cap.heap_grow_segment, &gst()).unwrap();
-        assert_eq!(h.do_read(0, 16 * Heap::SEGLEN).unwrap().val_size(), 16 * Heap::SEGLEN);
+        assert_eq!(
+            h.do_read(0, 16 * Heap::SEGLEN).unwrap().val_size(),
+            16 * Heap::SEGLEN
+        );
     }
 
     /// The field raised to its u8 parameter ceiling (255): the per-grow
@@ -213,6 +216,9 @@ mod heap_tests {
         assert_eq!(e.0, ItrErrCode::HeapError);
         assert!(e.1.contains("cannot exceed 4"), "msg: {}", e.1);
         h.grow(4, cap.heap_grow_segment, &gst()).unwrap();
-        assert_eq!(h.do_read(0, 4 * Heap::SEGLEN).unwrap().val_size(), 4 * Heap::SEGLEN);
+        assert_eq!(
+            h.do_read(0, 4 * Heap::SEGLEN).unwrap().val_size(),
+            4 * Heap::SEGLEN
+        );
     }
 }

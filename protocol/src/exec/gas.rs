@@ -370,9 +370,7 @@ mod tests {
     /// burns exactly 1 u238 (never zero, never a sub-238 dust amount).
     #[test]
     fn degenerate_sub_scale_fee_burns_one_u238() {
-        let raw = Amount::unit232(10)
-            .to_unit_u128(FEE_PRICING_UNIT)
-            .unwrap();
+        let raw = Amount::unit232(10).to_unit_u128(FEE_PRICING_UNIT).unwrap();
         assert_eq!(raw, 10);
         assert!(1u128.checked_mul(raw).unwrap() < SETTLEMENT_SCALE * 300);
         let out = burn(1, raw, 300, 0).unwrap();
@@ -413,7 +411,10 @@ mod tests {
         let fee = Amount::from("7:236").unwrap();
         let raw = fee.to_unit_u128(FEE_PRICING_UNIT).unwrap();
         let out = burn(1, raw, 70_000, 0).unwrap(); // ceil(70_000 / (70_000 × 10⁶)) = 1 u238
-        assert_eq!(out.to_unit_u128(FEE_PRICING_UNIT).unwrap(), SETTLEMENT_SCALE);
+        assert_eq!(
+            out.to_unit_u128(FEE_PRICING_UNIT).unwrap(),
+            SETTLEMENT_SCALE
+        );
         assert_eq!(out.to_238_u128().unwrap(), 1);
         assert_eq!(out.to_238_u64().unwrap(), 1u64);
         assert_eq!(out.to_unit_u128(UNIT_238).unwrap(), 1);
@@ -426,13 +427,13 @@ mod tests {
     // → `gas_charge` → `gas_refund` (refund credit + `ast_vm_gas_burn_238` write),
     // with a wire-real type-3 `StdTransaction`.
 
-    use base::{
-        ActOut, BinaryCodecs, BlockHasherFn, Context, Env, ExecFrom, ExecutionServices,
-        JsonCodecs, LogEntry, P2sh, StateLayer, StateRead, TexLedger, Transaction, TxRef, Vm,
-        VmExecutionParams, VmHostActionDef, VmHostCallKind,
-    };
     use crate::codec::action::TransferHacTo;
     use crate::codec::tx::StdTransaction;
+    use base::{
+        ActOut, BinaryCodecs, BlockHasherFn, Context, Env, ExecFrom, ExecutionServices, JsonCodecs,
+        LogEntry, P2sh, StateLayer, StateRead, TexLedger, Transaction, TxRef, Vm,
+        VmExecutionParams, VmHostActionDef, VmHostCallKind,
+    };
     use field::{Address, Uint1};
     use std::collections::HashMap;
 
@@ -495,11 +496,7 @@ mod tests {
         fn assign_vm(&self, _height: u64) -> Option<Box<dyn Vm>> {
             None
         }
-        fn vm_host_def(
-            &self,
-            _kind: VmHostCallKind,
-            _id: u8,
-        ) -> Option<&VmHostActionDef> {
+        fn vm_host_def(&self, _kind: VmHostCallKind, _id: u8) -> Option<&VmHostActionDef> {
             None
         }
         fn vm_params(&self) -> Ret<&VmExecutionParams> {
@@ -639,7 +636,10 @@ mod tests {
         let addr = Address::from(*acc.address());
         let mut tx =
             StdTransaction::new_by(hacash_params::TX_TYPE_3, addr, fee.clone(), 1_700_000_000);
-        tx.push_action_in(std::sync::Arc::new(TransferHacTo::new(addr, Amount::mei(1))));
+        tx.push_action_in(std::sync::Arc::new(TransferHacTo::new(
+            addr,
+            Amount::mei(1),
+        )));
         tx.gas_max = Uint1::from(hacash_params::TX_GAS_BUDGET_CAP_BYTE);
         tx.fill_sign_account(&acc).unwrap();
         let size = tx.billing_size().unwrap();
@@ -660,7 +660,10 @@ mod tests {
         let initial = Amount::from("20000:248").unwrap();
         base::hac_add(&mut ctx, &addr, &initial).unwrap();
 
-        assert!(tx_gas_initialize(&mut ctx).unwrap(), "max budget initializes gas");
+        assert!(
+            tx_gas_initialize(&mut ctx).unwrap(),
+            "max budget initializes gas"
+        );
         let fee232 = fee.to_unit_u128(FEE_PRICING_UNIT).unwrap();
         let budget = hacash_params::MAINNET_PARAMS
             .protocol
@@ -731,9 +734,7 @@ mod tests {
         let after = balance(&mut ctx, &addr);
         assert_eq!(
             after,
-            initial
-                .sub_mode_u128(&Amount::unit238(1))
-                .unwrap(),
+            initial.sub_mode_u128(&Amount::unit238(1)).unwrap(),
             "refund applied; exactly 1 u238 stays debited"
         );
         assert!(

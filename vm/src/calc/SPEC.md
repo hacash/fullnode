@@ -473,15 +473,9 @@ IO regions`.
 
 ## 11. RISC-V architecture tests
 
-Two external conformance layers back the engine:
-
-- `vm/tests/archtest/README.md` — the riscv-arch-test harness
-  (`vm/tests/calc_archtest.rs`, `#[ignore]` until `CALC_ARCHTEST_DIR` is
-  set; every image maps as a profile-0 container). Do not vendor the suite.
-- `vm/tests/calc_riscvtests.rs` — the committed riscv-tests corpus
-  (`rv64ui` + `rv64um`, 65 ELF images under
-  `vm/tests/fixtures/riscvtests/elf/`, sources not vendored), each run
-  through the production pack path and the engine lockstep.
+The two external conformance layers (the riscv-arch-test harness
+`calc_archtest.rs` and the committed riscv-tests corpus `calc_riscvtests.rs`)
+live in the test corpus repo (fullnodetest package `vm-tests`), not here.
 
 The ISA generator suites (`calc_isa_suite.rs` + `calc_isa_gen.rs`) pin
 host-reference semantics for the base, bitmanip (profile B) and

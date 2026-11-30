@@ -19,6 +19,8 @@ pub fn call_ntfunc_packed(env: NativeFnEnv<'_>, idx: u8, argv: Value) -> VmrtRes
     NativeFunc::call_packed(env, idx, argv)
 }
 
+// P1 exception (clippy::too_many_arguments): native call entry (consensus-facing); the parameters are the ABI shape
+#[allow(clippy::too_many_arguments)]
 pub fn call_ntctl(
     exec: ExecCtx,
     cap: &SpaceCap,

@@ -18,6 +18,22 @@ const KEY_CONTRACT_EDITION: u8 = numeric_state_prefix(0xca);
 const KEY_CONTRACT_KV: u8 = numeric_state_prefix(0xcd);
 const KEY_CONTRACT_STATUS: u8 = numeric_state_prefix(0xce);
 
+/// Whether a raw state key names the contract object or its edition — the
+/// two namespaces a contract CALL must read before executing anything.
+///
+/// Hosts that serve a VM without a chain state view (the fitsh test
+/// orchestration host) use this to turn the generic backend read failure of
+/// a direct contract call into a directed message: such a read can only mean
+/// the caller reached for a contract outside the chain side, which is
+/// reachable only through a `main.<fn>()` submit (GP-T456 T6). Every other
+/// key keeps the plain backend error text.
+pub fn is_contract_state_key(key: &[u8]) -> bool {
+    matches!(
+        key.first(),
+        Some(&KEY_CONTRACT) | Some(&KEY_CONTRACT_EDITION)
+    )
+}
+
 /// Disk tag for `addr||key` stored verbatim (`concat.len() <= 32`).
 const SKEY_TAG_PLAIN: u8 = 0x00;
 /// Disk tag for `sha3(addr||key)` (`concat.len() > 32`).
@@ -30,6 +46,45 @@ pub struct StorageDebug {
     pub recover_blocks: u64,
     pub active: bool,
     pub recoverable: bool,
+}
+
+/// Read-only classification of one persistent contract KV slot, decided
+/// exactly the way the contract-side read (`VMState::sload`) decides:
+/// settle the rent at the read height, then classify by the remaining
+/// credits. Produced by [`VMStateRead::contract_kv_verdict`]; pure read —
+/// no gas accounting, no state write-back (the rent decay stays lazy).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContractKvVerdict {
+    /// `sload`'s `Value::Nil` face: no slot on disk, or the rent settled to
+    /// zero (live and recover credits both burnt).
+    Nil,
+    /// `sload`'s value face: live credit remains.
+    Active(Value),
+    /// `sload`'s directed fault face: live credit burnt, recover credit
+    /// remains — a contract read faults `StorageNotActive` here.
+    Recoverable(Value),
+}
+
+impl ContractKvVerdict {
+    /// The exact [`VMState::sload`] outcome for this slot: `Nil` →
+    /// `Value::Nil`, `Active` → the value, `Recoverable` → the directed
+    /// `StorageNotActive` fault.
+    pub fn into_sload_result(self) -> VmrtRes<Value> {
+        match self {
+            Self::Nil => Ok(Value::Nil),
+            Self::Active(v) => Ok(v),
+            Self::Recoverable(_) => itr_err_code!(StorageNotActive),
+        }
+    }
+
+    /// The stored value when a slot carries one (`Active` / `Recoverable`);
+    /// `None` on the `Nil` face.
+    pub fn into_value(self) -> Option<Value> {
+        match self {
+            Self::Nil => None,
+            Self::Active(v) | Self::Recoverable(v) => Some(v),
+        }
+    }
 }
 
 pub struct VMStateRead<'a> {
@@ -86,6 +141,42 @@ impl<'a> VMStateRead<'a> {
             active: v.is_active(),
             recoverable: v.is_recoverable(),
         }))
+    }
+
+    /// Read-only contract KV verdict — the minimal public face over the
+    /// persistent storage layout: the same slot-key derivation and the same
+    /// settle-then-classify decision as [`VMState::sload`], without gas
+    /// accounting and without write-back (the rent decay stays lazy, the
+    /// raw slot bytes are never touched). `value_base_size` is the host's
+    /// `GasExtra::storege_value_base_size` — the second half of the rent
+    /// unit (the value's own byte size is the first half); pass the same
+    /// number the executing chain configures so classifications match the
+    /// contract-side reads exactly.
+    ///
+    /// Chain tooling (the fitshc test chain's `test.storage` hook and its
+    /// raw KV injection) reads through this instead of replicating the
+    /// `ValueSto` byte layout and the settle arithmetic.
+    pub fn contract_kv_verdict(
+        &self,
+        value_base_size: u64,
+        cap: &SpaceCap,
+        curhei: u64,
+        cadr: &Address,
+        k: &Value,
+    ) -> VmrtRes<ContractKvVerdict> {
+        let sk = VMState::skey(cadr, k, cap.kv_key_size)?;
+        let Some(mut v) = self.ctrtkvdb(&sk)? else {
+            return Ok(ContractKvVerdict::Nil);
+        };
+        let unit = (v.data.can_get_size()? as u64).saturating_add(value_base_size);
+        v.settle_with_unit(curhei, unit)?;
+        if v.is_absent() {
+            Ok(ContractKvVerdict::Nil)
+        } else if v.is_recoverable() {
+            Ok(ContractKvVerdict::Recoverable(v.data))
+        } else {
+            Ok(ContractKvVerdict::Active(v.data))
+        }
     }
 
     pub fn debug_status_get(&self, cap: &SpaceCap, cadr: &Address, k: &Value) -> VmrtRes<Value> {
@@ -350,6 +441,8 @@ impl<'a> VMState<'a> {
         Ok(v.data)
     }
 
+    // P1 exception (clippy::too_many_arguments): state settlement path (consensus-facing); keeps call sites unchanged
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn snew(
         &mut self,
         gst: &GasExtra,
@@ -437,6 +530,8 @@ impl<'a> VMState<'a> {
         self.commit_edit(gst, cap, curhei, &sk, old)
     }
 
+    // P1 exception (clippy::too_many_arguments): state settlement path (consensus-facing); keeps call sites unchanged
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spatch(
         &mut self,
         gst: &GasExtra,
@@ -693,6 +788,25 @@ mod tests {
         assert_eq!(err.0, crate::rt::ItrErrCode::StateReadFailed);
     }
 
+    /// GP-T456 T6: the contract object / edition namespaces are exactly what
+    /// a contract CALL must read first — the classifier that lets a
+    /// chain-view-less host give the directed "call through main.<fn>()"
+    /// message must accept those two keys and nothing else.
+    #[test]
+    fn contract_state_key_classifier_scopes_the_two_contract_namespaces() {
+        let contract_key = state_key(KEY_CONTRACT, &field::Address::default());
+        let edition_key = state_key(KEY_CONTRACT_EDITION, &field::Address::default());
+        assert!(is_contract_state_key(&contract_key), "contract object key");
+        assert!(is_contract_state_key(&edition_key), "contract edition key");
+        // User contract storage (0xcd), status (0xce), and an empty key are
+        // NOT contract-call reads: they keep the plain backend error text.
+        let storage_key = state_key(KEY_CONTRACT_KV, &ValueKey::from(vec![0x01]));
+        assert!(!is_contract_state_key(&storage_key), "user storage key");
+        assert!(!is_contract_state_key(&[]), "empty key");
+        assert!(!is_contract_state_key(&[0x00]), "zero prefix");
+        let _ = KEY_CONTRACT_STATUS; // 0xce is out of scope by the same law
+    }
+
     #[test]
     fn corrupt_storage_bytes_is_state_decode_failed() {
         let mut map = CorruptLayer(Default::default());
@@ -738,6 +852,93 @@ mod tests {
         assert_eq!(&hashed[1..], expect_hash.as_slice());
         assert_eq!(hashed.len(), 1 + Hash::SIZE);
         assert_ne!(plain[0], hashed[0]);
+    }
+
+    /// The public read-only verdict decides exactly like `sload`: missing
+    /// slot / fully burnt rent → Nil, live → the value, recoverable → the
+    /// directed `StorageNotActive` fault through `into_sload_result`. The
+    /// slot is laid down through the real `ValueSto` encoding, and the read
+    /// never rewrites the raw bytes (the decay stays lazy).
+    #[test]
+    fn contract_kv_verdict_matches_the_sload_decision() {
+        let addr = contract_addr();
+        let cap = SpaceCap::new(1000);
+        // GasExtra::new's `storege_value_base_size` — the host-configured
+        // second half of the rent unit (U64(7) is 8 bytes → unit 28).
+        let base = 20u64;
+        let unit = (Value::U64(7).can_get_size().unwrap() as u64) + base;
+        assert_eq!(unit, 28);
+        let key = Value::Bytes(vec![0x01]);
+
+        let mut layer = CorruptLayer(Default::default());
+        let raw_slot = |lay: &CorruptLayer| {
+            let sk = VMState::skey(&addr, &key, cap.kv_key_size).unwrap();
+            lay.0
+                .get(&state_key(KEY_CONTRACT_KV, &sk))
+                .cloned()
+                .expect("slot present")
+        };
+        let verdict = |lay: &CorruptLayer, hei: u64| {
+            VMStateRead::wrap(lay)
+                .contract_kv_verdict(base, &cap, hei, &addr, &key)
+                .unwrap()
+        };
+
+        // Missing slot → Nil, the sload Nil face.
+        assert_eq!(verdict(&layer, 1000), ContractKvVerdict::Nil);
+        assert_eq!(
+            verdict(&layer, 1000).into_sload_result().unwrap(),
+            Value::Nil
+        );
+
+        // Live slot (charged at 1000, 50 blocks of credit) → Active.
+        let mut sto = ValueSto::new(1000, Value::U64(7), unit * 50, 0).unwrap();
+        VMState::wrap(&mut layer)
+            .ctrtkvdb_set(&VMState::skey(&addr, &key, cap.kv_key_size).unwrap(), &sto);
+        let before = raw_slot(&layer);
+        assert_eq!(
+            verdict(&layer, 1049),
+            ContractKvVerdict::Active(Value::U64(7))
+        );
+        assert_eq!(
+            verdict(&layer, 1049).into_sload_result().unwrap(),
+            Value::U64(7)
+        );
+
+        // Rent burnt out exactly at the credit end → the Nil face; the raw
+        // bytes are untouched by either read (lazy decay, no write-back).
+        assert_eq!(verdict(&layer, 1050), ContractKvVerdict::Nil);
+        assert_eq!(
+            verdict(&layer, 1050).into_sload_result().unwrap(),
+            Value::Nil
+        );
+        assert_eq!(raw_slot(&layer), before);
+
+        // Recoverable slot (live burnt, recover credit left): the verdict
+        // names it and `into_sload_result` raises the directed fault a
+        // contract read would raise.
+        sto = ValueSto::new(1000, Value::U64(7), 0, unit * 50).unwrap();
+        VMState::wrap(&mut layer)
+            .ctrtkvdb_set(&VMState::skey(&addr, &key, cap.kv_key_size).unwrap(), &sto);
+        assert_eq!(
+            verdict(&layer, 1000),
+            ContractKvVerdict::Recoverable(Value::U64(7))
+        );
+        let err = verdict(&layer, 1000).into_sload_result().unwrap_err();
+        assert_eq!(err.0, crate::rt::ItrErrCode::StorageNotActive, "{err}");
+
+        // Fully burnt slot on disk (both credits zero) reads as the Nil face.
+        sto = ValueSto::new(1000, Value::U64(7), 0, 0).unwrap();
+        VMState::wrap(&mut layer)
+            .ctrtkvdb_set(&VMState::skey(&addr, &key, cap.kv_key_size).unwrap(), &sto);
+        assert_eq!(verdict(&layer, 1000), ContractKvVerdict::Nil);
+
+        // The key-length face is sload's own (same `skey` derivation).
+        let long_key = Value::Bytes(vec![0x01; cap.kv_key_size + 1]);
+        let err = VMStateRead::wrap(&layer)
+            .contract_kv_verdict(base, &cap, 1000, &addr, &long_key)
+            .unwrap_err();
+        assert_eq!(err.0, crate::rt::ItrErrCode::StorageKeyInvalid, "{err}");
     }
 
     #[test]

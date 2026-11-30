@@ -66,6 +66,7 @@ pub fn verify_block(eng: &ChainEngine, pkg: &BlkPkg, prev: &dyn Block) -> Rerr {
     // A test/side chain that packs many blocks into one second allows a block to
     // share its parent's timestamp (`chain/fast-same-second-blocks`); otherwise a
     // block must be strictly later than its parent.
+    // Test seam, never enabled in mainnet builds (decision C-5).
     #[cfg(feature = "fast-same-second-blocks")]
     if blk.timestamp() < prev.timestamp() {
         return errf!(

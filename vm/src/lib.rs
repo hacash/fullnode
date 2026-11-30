@@ -51,14 +51,16 @@ pub mod fitshc;
 // These wire/tooling types are intentionally re-exported instead of exposing
 // `rt` itself: external SDKs and test chains need to construct P2SH and
 // inspect bytecode, while the VM runtime remains an internal module.
+// `OpTy` joins the set for the fitshc CLI drivers (the testrt frontend's
+// const-expression parser matches the `++` concat operator token).
 pub use rt::{
-    Bytecode, CodeConf, CodePkg, CodeType, ItrErrCode, KwTy, Token, calc_func_sign,
+    Bytecode, CodeConf, CodePkg, CodeType, ItrErrCode, KwTy, OpTy, Token, calc_func_sign,
 };
 // Pure-compute subset extension (T9): the XLG mark codec — the fitsh
 // frontend never emits XLG, so the rv64 differential tests build the node
 // by hand and need the canonical (op, idx) -> mark encoding.
 #[cfg(feature = "execute")]
-pub use rt::{encode_local_logic_mark, LxLg};
+pub use rt::{LxLg, encode_local_logic_mark};
 // Execution engine: compiled only with `execute`. Codec stays on
 // `action` / `contract` / `rt` (wire types) / `value` (`ContractAddress`).
 #[cfg(feature = "execute")]
@@ -74,6 +76,11 @@ pub mod lang;
 // IR node model and serialized parse: codec-safe, consumed by the fitsh
 // decompiler (`lang`) in codec-only (SDK) builds; IR builders are
 // re-exported selectively through `fitshc`.
+/// Calc func channel: RV64IMC container, verifier and interpreter.
+/// Pure-compute kernels isolated from
+/// contract state; only the hash builtins behind `ecall` are reachable.
+#[cfg(feature = "execute")]
+pub mod calc;
 pub mod ir;
 #[cfg(feature = "execute")]
 #[allow(dead_code)] // The VM service owns lifecycle methods not all used by the fullnode path.
@@ -81,11 +88,6 @@ pub(crate) mod machine;
 #[cfg(feature = "execute")]
 #[allow(dead_code)] // Native opcode catalog includes compiler-visible operations.
 pub(crate) mod native;
-/// Calc func channel: RV64IMC container, verifier and interpreter.
-/// Pure-compute kernels isolated from
-/// contract state; only the hash builtins behind `ecall` are reachable.
-#[cfg(feature = "execute")]
-pub mod calc;
 #[cfg(feature = "execute")]
 mod setup;
 #[cfg(feature = "execute")]
@@ -99,11 +101,11 @@ pub(crate) mod value;
 mod wire;
 
 #[cfg(feature = "execute")]
+pub use machine::peek_vm_runtime_limits;
+#[cfg(feature = "execute")]
 pub use machine::{
     SandboxResult, SandboxSpec, build_call_codes, parse_sandbox_params, sandbox_call,
 };
-#[cfg(feature = "execute")]
-pub use machine::peek_vm_runtime_limits;
 /// Execute arbitrary main-entry code through the installed VM and preserve its
 /// return value.  This is intended for trusted in-process tooling and tests;
 /// public HTTP callers should use [`sandbox_call`] instead.
@@ -127,7 +129,9 @@ pub fn main_call(
 #[cfg(feature = "execute")]
 pub use setup::register_exec;
 #[cfg(feature = "execute")]
-pub use state::{StorageDebug, VMState, VMStateRead, VmLog};
+pub use state::{
+    ContractKvVerdict, StorageDebug, VMState, VMStateRead, VmLog, is_contract_state_key,
+};
 pub use value::{CompoItem, ContractAddress, TupleItem, Value, ValueTy};
 // ACTENV / ACTVIEW / EXTACTION host display tables (defined in `rt` via
 // `include!`), exported for cross-crate sync verification (app asserts them

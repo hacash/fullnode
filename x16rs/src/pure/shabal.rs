@@ -33,341 +33,437 @@ fn apply_p(a: &mut [u32; 12], b: &mut [u32; 16], c: &[u32; 16], m: &[u32; 16]) {
         *x = x.rotate_left(17);
     }
     // PERM_STEP_0
-    { // PERM_ELT k=0
-        let v = (a[0] ^ a[11].rotate_left(15).wrapping_mul(5) ^ c[8])
-            .wrapping_mul(3)
-            ^ b[13] ^ (b[9] & !b[6]) ^ m[0];
+    {
+        // PERM_ELT k=0
+        let v = (a[0] ^ a[11].rotate_left(15).wrapping_mul(5) ^ c[8]).wrapping_mul(3)
+            ^ b[13]
+            ^ (b[9] & !b[6])
+            ^ m[0];
         a[0] = v;
         b[0] = !(b[0].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=1
-        let v = (a[1] ^ a[0].rotate_left(15).wrapping_mul(5) ^ c[7])
-            .wrapping_mul(3)
-            ^ b[14] ^ (b[10] & !b[7]) ^ m[1];
+    {
+        // PERM_ELT k=1
+        let v = (a[1] ^ a[0].rotate_left(15).wrapping_mul(5) ^ c[7]).wrapping_mul(3)
+            ^ b[14]
+            ^ (b[10] & !b[7])
+            ^ m[1];
         a[1] = v;
         b[1] = !(b[1].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=2
-        let v = (a[2] ^ a[1].rotate_left(15).wrapping_mul(5) ^ c[6])
-            .wrapping_mul(3)
-            ^ b[15] ^ (b[11] & !b[8]) ^ m[2];
+    {
+        // PERM_ELT k=2
+        let v = (a[2] ^ a[1].rotate_left(15).wrapping_mul(5) ^ c[6]).wrapping_mul(3)
+            ^ b[15]
+            ^ (b[11] & !b[8])
+            ^ m[2];
         a[2] = v;
         b[2] = !(b[2].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=3
-        let v = (a[3] ^ a[2].rotate_left(15).wrapping_mul(5) ^ c[5])
-            .wrapping_mul(3)
-            ^ b[0] ^ (b[12] & !b[9]) ^ m[3];
+    {
+        // PERM_ELT k=3
+        let v = (a[3] ^ a[2].rotate_left(15).wrapping_mul(5) ^ c[5]).wrapping_mul(3)
+            ^ b[0]
+            ^ (b[12] & !b[9])
+            ^ m[3];
         a[3] = v;
         b[3] = !(b[3].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=4
-        let v = (a[4] ^ a[3].rotate_left(15).wrapping_mul(5) ^ c[4])
-            .wrapping_mul(3)
-            ^ b[1] ^ (b[13] & !b[10]) ^ m[4];
+    {
+        // PERM_ELT k=4
+        let v = (a[4] ^ a[3].rotate_left(15).wrapping_mul(5) ^ c[4]).wrapping_mul(3)
+            ^ b[1]
+            ^ (b[13] & !b[10])
+            ^ m[4];
         a[4] = v;
         b[4] = !(b[4].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=5
-        let v = (a[5] ^ a[4].rotate_left(15).wrapping_mul(5) ^ c[3])
-            .wrapping_mul(3)
-            ^ b[2] ^ (b[14] & !b[11]) ^ m[5];
+    {
+        // PERM_ELT k=5
+        let v = (a[5] ^ a[4].rotate_left(15).wrapping_mul(5) ^ c[3]).wrapping_mul(3)
+            ^ b[2]
+            ^ (b[14] & !b[11])
+            ^ m[5];
         a[5] = v;
         b[5] = !(b[5].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=6
-        let v = (a[6] ^ a[5].rotate_left(15).wrapping_mul(5) ^ c[2])
-            .wrapping_mul(3)
-            ^ b[3] ^ (b[15] & !b[12]) ^ m[6];
+    {
+        // PERM_ELT k=6
+        let v = (a[6] ^ a[5].rotate_left(15).wrapping_mul(5) ^ c[2]).wrapping_mul(3)
+            ^ b[3]
+            ^ (b[15] & !b[12])
+            ^ m[6];
         a[6] = v;
         b[6] = !(b[6].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=7
-        let v = (a[7] ^ a[6].rotate_left(15).wrapping_mul(5) ^ c[1])
-            .wrapping_mul(3)
-            ^ b[4] ^ (b[0] & !b[13]) ^ m[7];
+    {
+        // PERM_ELT k=7
+        let v = (a[7] ^ a[6].rotate_left(15).wrapping_mul(5) ^ c[1]).wrapping_mul(3)
+            ^ b[4]
+            ^ (b[0] & !b[13])
+            ^ m[7];
         a[7] = v;
         b[7] = !(b[7].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=8
-        let v = (a[8] ^ a[7].rotate_left(15).wrapping_mul(5) ^ c[0])
-            .wrapping_mul(3)
-            ^ b[5] ^ (b[1] & !b[14]) ^ m[8];
+    {
+        // PERM_ELT k=8
+        let v = (a[8] ^ a[7].rotate_left(15).wrapping_mul(5) ^ c[0]).wrapping_mul(3)
+            ^ b[5]
+            ^ (b[1] & !b[14])
+            ^ m[8];
         a[8] = v;
         b[8] = !(b[8].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=9
-        let v = (a[9] ^ a[8].rotate_left(15).wrapping_mul(5) ^ c[15])
-            .wrapping_mul(3)
-            ^ b[6] ^ (b[2] & !b[15]) ^ m[9];
+    {
+        // PERM_ELT k=9
+        let v = (a[9] ^ a[8].rotate_left(15).wrapping_mul(5) ^ c[15]).wrapping_mul(3)
+            ^ b[6]
+            ^ (b[2] & !b[15])
+            ^ m[9];
         a[9] = v;
         b[9] = !(b[9].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=10
-        let v = (a[10] ^ a[9].rotate_left(15).wrapping_mul(5) ^ c[14])
-            .wrapping_mul(3)
-            ^ b[7] ^ (b[3] & !b[0]) ^ m[10];
+    {
+        // PERM_ELT k=10
+        let v = (a[10] ^ a[9].rotate_left(15).wrapping_mul(5) ^ c[14]).wrapping_mul(3)
+            ^ b[7]
+            ^ (b[3] & !b[0])
+            ^ m[10];
         a[10] = v;
         b[10] = !(b[10].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=11
-        let v = (a[11] ^ a[10].rotate_left(15).wrapping_mul(5) ^ c[13])
-            .wrapping_mul(3)
-            ^ b[8] ^ (b[4] & !b[1]) ^ m[11];
+    {
+        // PERM_ELT k=11
+        let v = (a[11] ^ a[10].rotate_left(15).wrapping_mul(5) ^ c[13]).wrapping_mul(3)
+            ^ b[8]
+            ^ (b[4] & !b[1])
+            ^ m[11];
         a[11] = v;
         b[11] = !(b[11].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=12
-        let v = (a[0] ^ a[11].rotate_left(15).wrapping_mul(5) ^ c[12])
-            .wrapping_mul(3)
-            ^ b[9] ^ (b[5] & !b[2]) ^ m[12];
+    {
+        // PERM_ELT k=12
+        let v = (a[0] ^ a[11].rotate_left(15).wrapping_mul(5) ^ c[12]).wrapping_mul(3)
+            ^ b[9]
+            ^ (b[5] & !b[2])
+            ^ m[12];
         a[0] = v;
         b[12] = !(b[12].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=13
-        let v = (a[1] ^ a[0].rotate_left(15).wrapping_mul(5) ^ c[11])
-            .wrapping_mul(3)
-            ^ b[10] ^ (b[6] & !b[3]) ^ m[13];
+    {
+        // PERM_ELT k=13
+        let v = (a[1] ^ a[0].rotate_left(15).wrapping_mul(5) ^ c[11]).wrapping_mul(3)
+            ^ b[10]
+            ^ (b[6] & !b[3])
+            ^ m[13];
         a[1] = v;
         b[13] = !(b[13].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=14
-        let v = (a[2] ^ a[1].rotate_left(15).wrapping_mul(5) ^ c[10])
-            .wrapping_mul(3)
-            ^ b[11] ^ (b[7] & !b[4]) ^ m[14];
+    {
+        // PERM_ELT k=14
+        let v = (a[2] ^ a[1].rotate_left(15).wrapping_mul(5) ^ c[10]).wrapping_mul(3)
+            ^ b[11]
+            ^ (b[7] & !b[4])
+            ^ m[14];
         a[2] = v;
         b[14] = !(b[14].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=15
-        let v = (a[3] ^ a[2].rotate_left(15).wrapping_mul(5) ^ c[9])
-            .wrapping_mul(3)
-            ^ b[12] ^ (b[8] & !b[5]) ^ m[15];
+    {
+        // PERM_ELT k=15
+        let v = (a[3] ^ a[2].rotate_left(15).wrapping_mul(5) ^ c[9]).wrapping_mul(3)
+            ^ b[12]
+            ^ (b[8] & !b[5])
+            ^ m[15];
         a[3] = v;
         b[15] = !(b[15].rotate_left(1) ^ v);
     }
     // PERM_STEP_1
-    { // PERM_ELT k=0
-        let v = (a[4] ^ a[3].rotate_left(15).wrapping_mul(5) ^ c[8])
-            .wrapping_mul(3)
-            ^ b[13] ^ (b[9] & !b[6]) ^ m[0];
+    {
+        // PERM_ELT k=0
+        let v = (a[4] ^ a[3].rotate_left(15).wrapping_mul(5) ^ c[8]).wrapping_mul(3)
+            ^ b[13]
+            ^ (b[9] & !b[6])
+            ^ m[0];
         a[4] = v;
         b[0] = !(b[0].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=1
-        let v = (a[5] ^ a[4].rotate_left(15).wrapping_mul(5) ^ c[7])
-            .wrapping_mul(3)
-            ^ b[14] ^ (b[10] & !b[7]) ^ m[1];
+    {
+        // PERM_ELT k=1
+        let v = (a[5] ^ a[4].rotate_left(15).wrapping_mul(5) ^ c[7]).wrapping_mul(3)
+            ^ b[14]
+            ^ (b[10] & !b[7])
+            ^ m[1];
         a[5] = v;
         b[1] = !(b[1].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=2
-        let v = (a[6] ^ a[5].rotate_left(15).wrapping_mul(5) ^ c[6])
-            .wrapping_mul(3)
-            ^ b[15] ^ (b[11] & !b[8]) ^ m[2];
+    {
+        // PERM_ELT k=2
+        let v = (a[6] ^ a[5].rotate_left(15).wrapping_mul(5) ^ c[6]).wrapping_mul(3)
+            ^ b[15]
+            ^ (b[11] & !b[8])
+            ^ m[2];
         a[6] = v;
         b[2] = !(b[2].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=3
-        let v = (a[7] ^ a[6].rotate_left(15).wrapping_mul(5) ^ c[5])
-            .wrapping_mul(3)
-            ^ b[0] ^ (b[12] & !b[9]) ^ m[3];
+    {
+        // PERM_ELT k=3
+        let v = (a[7] ^ a[6].rotate_left(15).wrapping_mul(5) ^ c[5]).wrapping_mul(3)
+            ^ b[0]
+            ^ (b[12] & !b[9])
+            ^ m[3];
         a[7] = v;
         b[3] = !(b[3].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=4
-        let v = (a[8] ^ a[7].rotate_left(15).wrapping_mul(5) ^ c[4])
-            .wrapping_mul(3)
-            ^ b[1] ^ (b[13] & !b[10]) ^ m[4];
+    {
+        // PERM_ELT k=4
+        let v = (a[8] ^ a[7].rotate_left(15).wrapping_mul(5) ^ c[4]).wrapping_mul(3)
+            ^ b[1]
+            ^ (b[13] & !b[10])
+            ^ m[4];
         a[8] = v;
         b[4] = !(b[4].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=5
-        let v = (a[9] ^ a[8].rotate_left(15).wrapping_mul(5) ^ c[3])
-            .wrapping_mul(3)
-            ^ b[2] ^ (b[14] & !b[11]) ^ m[5];
+    {
+        // PERM_ELT k=5
+        let v = (a[9] ^ a[8].rotate_left(15).wrapping_mul(5) ^ c[3]).wrapping_mul(3)
+            ^ b[2]
+            ^ (b[14] & !b[11])
+            ^ m[5];
         a[9] = v;
         b[5] = !(b[5].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=6
-        let v = (a[10] ^ a[9].rotate_left(15).wrapping_mul(5) ^ c[2])
-            .wrapping_mul(3)
-            ^ b[3] ^ (b[15] & !b[12]) ^ m[6];
+    {
+        // PERM_ELT k=6
+        let v = (a[10] ^ a[9].rotate_left(15).wrapping_mul(5) ^ c[2]).wrapping_mul(3)
+            ^ b[3]
+            ^ (b[15] & !b[12])
+            ^ m[6];
         a[10] = v;
         b[6] = !(b[6].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=7
-        let v = (a[11] ^ a[10].rotate_left(15).wrapping_mul(5) ^ c[1])
-            .wrapping_mul(3)
-            ^ b[4] ^ (b[0] & !b[13]) ^ m[7];
+    {
+        // PERM_ELT k=7
+        let v = (a[11] ^ a[10].rotate_left(15).wrapping_mul(5) ^ c[1]).wrapping_mul(3)
+            ^ b[4]
+            ^ (b[0] & !b[13])
+            ^ m[7];
         a[11] = v;
         b[7] = !(b[7].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=8
-        let v = (a[0] ^ a[11].rotate_left(15).wrapping_mul(5) ^ c[0])
-            .wrapping_mul(3)
-            ^ b[5] ^ (b[1] & !b[14]) ^ m[8];
+    {
+        // PERM_ELT k=8
+        let v = (a[0] ^ a[11].rotate_left(15).wrapping_mul(5) ^ c[0]).wrapping_mul(3)
+            ^ b[5]
+            ^ (b[1] & !b[14])
+            ^ m[8];
         a[0] = v;
         b[8] = !(b[8].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=9
-        let v = (a[1] ^ a[0].rotate_left(15).wrapping_mul(5) ^ c[15])
-            .wrapping_mul(3)
-            ^ b[6] ^ (b[2] & !b[15]) ^ m[9];
+    {
+        // PERM_ELT k=9
+        let v = (a[1] ^ a[0].rotate_left(15).wrapping_mul(5) ^ c[15]).wrapping_mul(3)
+            ^ b[6]
+            ^ (b[2] & !b[15])
+            ^ m[9];
         a[1] = v;
         b[9] = !(b[9].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=10
-        let v = (a[2] ^ a[1].rotate_left(15).wrapping_mul(5) ^ c[14])
-            .wrapping_mul(3)
-            ^ b[7] ^ (b[3] & !b[0]) ^ m[10];
+    {
+        // PERM_ELT k=10
+        let v = (a[2] ^ a[1].rotate_left(15).wrapping_mul(5) ^ c[14]).wrapping_mul(3)
+            ^ b[7]
+            ^ (b[3] & !b[0])
+            ^ m[10];
         a[2] = v;
         b[10] = !(b[10].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=11
-        let v = (a[3] ^ a[2].rotate_left(15).wrapping_mul(5) ^ c[13])
-            .wrapping_mul(3)
-            ^ b[8] ^ (b[4] & !b[1]) ^ m[11];
+    {
+        // PERM_ELT k=11
+        let v = (a[3] ^ a[2].rotate_left(15).wrapping_mul(5) ^ c[13]).wrapping_mul(3)
+            ^ b[8]
+            ^ (b[4] & !b[1])
+            ^ m[11];
         a[3] = v;
         b[11] = !(b[11].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=12
-        let v = (a[4] ^ a[3].rotate_left(15).wrapping_mul(5) ^ c[12])
-            .wrapping_mul(3)
-            ^ b[9] ^ (b[5] & !b[2]) ^ m[12];
+    {
+        // PERM_ELT k=12
+        let v = (a[4] ^ a[3].rotate_left(15).wrapping_mul(5) ^ c[12]).wrapping_mul(3)
+            ^ b[9]
+            ^ (b[5] & !b[2])
+            ^ m[12];
         a[4] = v;
         b[12] = !(b[12].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=13
-        let v = (a[5] ^ a[4].rotate_left(15).wrapping_mul(5) ^ c[11])
-            .wrapping_mul(3)
-            ^ b[10] ^ (b[6] & !b[3]) ^ m[13];
+    {
+        // PERM_ELT k=13
+        let v = (a[5] ^ a[4].rotate_left(15).wrapping_mul(5) ^ c[11]).wrapping_mul(3)
+            ^ b[10]
+            ^ (b[6] & !b[3])
+            ^ m[13];
         a[5] = v;
         b[13] = !(b[13].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=14
-        let v = (a[6] ^ a[5].rotate_left(15).wrapping_mul(5) ^ c[10])
-            .wrapping_mul(3)
-            ^ b[11] ^ (b[7] & !b[4]) ^ m[14];
+    {
+        // PERM_ELT k=14
+        let v = (a[6] ^ a[5].rotate_left(15).wrapping_mul(5) ^ c[10]).wrapping_mul(3)
+            ^ b[11]
+            ^ (b[7] & !b[4])
+            ^ m[14];
         a[6] = v;
         b[14] = !(b[14].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=15
-        let v = (a[7] ^ a[6].rotate_left(15).wrapping_mul(5) ^ c[9])
-            .wrapping_mul(3)
-            ^ b[12] ^ (b[8] & !b[5]) ^ m[15];
+    {
+        // PERM_ELT k=15
+        let v = (a[7] ^ a[6].rotate_left(15).wrapping_mul(5) ^ c[9]).wrapping_mul(3)
+            ^ b[12]
+            ^ (b[8] & !b[5])
+            ^ m[15];
         a[7] = v;
         b[15] = !(b[15].rotate_left(1) ^ v);
     }
     // PERM_STEP_2
-    { // PERM_ELT k=0
-        let v = (a[8] ^ a[7].rotate_left(15).wrapping_mul(5) ^ c[8])
-            .wrapping_mul(3)
-            ^ b[13] ^ (b[9] & !b[6]) ^ m[0];
+    {
+        // PERM_ELT k=0
+        let v = (a[8] ^ a[7].rotate_left(15).wrapping_mul(5) ^ c[8]).wrapping_mul(3)
+            ^ b[13]
+            ^ (b[9] & !b[6])
+            ^ m[0];
         a[8] = v;
         b[0] = !(b[0].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=1
-        let v = (a[9] ^ a[8].rotate_left(15).wrapping_mul(5) ^ c[7])
-            .wrapping_mul(3)
-            ^ b[14] ^ (b[10] & !b[7]) ^ m[1];
+    {
+        // PERM_ELT k=1
+        let v = (a[9] ^ a[8].rotate_left(15).wrapping_mul(5) ^ c[7]).wrapping_mul(3)
+            ^ b[14]
+            ^ (b[10] & !b[7])
+            ^ m[1];
         a[9] = v;
         b[1] = !(b[1].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=2
-        let v = (a[10] ^ a[9].rotate_left(15).wrapping_mul(5) ^ c[6])
-            .wrapping_mul(3)
-            ^ b[15] ^ (b[11] & !b[8]) ^ m[2];
+    {
+        // PERM_ELT k=2
+        let v = (a[10] ^ a[9].rotate_left(15).wrapping_mul(5) ^ c[6]).wrapping_mul(3)
+            ^ b[15]
+            ^ (b[11] & !b[8])
+            ^ m[2];
         a[10] = v;
         b[2] = !(b[2].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=3
-        let v = (a[11] ^ a[10].rotate_left(15).wrapping_mul(5) ^ c[5])
-            .wrapping_mul(3)
-            ^ b[0] ^ (b[12] & !b[9]) ^ m[3];
+    {
+        // PERM_ELT k=3
+        let v = (a[11] ^ a[10].rotate_left(15).wrapping_mul(5) ^ c[5]).wrapping_mul(3)
+            ^ b[0]
+            ^ (b[12] & !b[9])
+            ^ m[3];
         a[11] = v;
         b[3] = !(b[3].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=4
-        let v = (a[0] ^ a[11].rotate_left(15).wrapping_mul(5) ^ c[4])
-            .wrapping_mul(3)
-            ^ b[1] ^ (b[13] & !b[10]) ^ m[4];
+    {
+        // PERM_ELT k=4
+        let v = (a[0] ^ a[11].rotate_left(15).wrapping_mul(5) ^ c[4]).wrapping_mul(3)
+            ^ b[1]
+            ^ (b[13] & !b[10])
+            ^ m[4];
         a[0] = v;
         b[4] = !(b[4].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=5
-        let v = (a[1] ^ a[0].rotate_left(15).wrapping_mul(5) ^ c[3])
-            .wrapping_mul(3)
-            ^ b[2] ^ (b[14] & !b[11]) ^ m[5];
+    {
+        // PERM_ELT k=5
+        let v = (a[1] ^ a[0].rotate_left(15).wrapping_mul(5) ^ c[3]).wrapping_mul(3)
+            ^ b[2]
+            ^ (b[14] & !b[11])
+            ^ m[5];
         a[1] = v;
         b[5] = !(b[5].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=6
-        let v = (a[2] ^ a[1].rotate_left(15).wrapping_mul(5) ^ c[2])
-            .wrapping_mul(3)
-            ^ b[3] ^ (b[15] & !b[12]) ^ m[6];
+    {
+        // PERM_ELT k=6
+        let v = (a[2] ^ a[1].rotate_left(15).wrapping_mul(5) ^ c[2]).wrapping_mul(3)
+            ^ b[3]
+            ^ (b[15] & !b[12])
+            ^ m[6];
         a[2] = v;
         b[6] = !(b[6].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=7
-        let v = (a[3] ^ a[2].rotate_left(15).wrapping_mul(5) ^ c[1])
-            .wrapping_mul(3)
-            ^ b[4] ^ (b[0] & !b[13]) ^ m[7];
+    {
+        // PERM_ELT k=7
+        let v = (a[3] ^ a[2].rotate_left(15).wrapping_mul(5) ^ c[1]).wrapping_mul(3)
+            ^ b[4]
+            ^ (b[0] & !b[13])
+            ^ m[7];
         a[3] = v;
         b[7] = !(b[7].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=8
-        let v = (a[4] ^ a[3].rotate_left(15).wrapping_mul(5) ^ c[0])
-            .wrapping_mul(3)
-            ^ b[5] ^ (b[1] & !b[14]) ^ m[8];
+    {
+        // PERM_ELT k=8
+        let v = (a[4] ^ a[3].rotate_left(15).wrapping_mul(5) ^ c[0]).wrapping_mul(3)
+            ^ b[5]
+            ^ (b[1] & !b[14])
+            ^ m[8];
         a[4] = v;
         b[8] = !(b[8].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=9
-        let v = (a[5] ^ a[4].rotate_left(15).wrapping_mul(5) ^ c[15])
-            .wrapping_mul(3)
-            ^ b[6] ^ (b[2] & !b[15]) ^ m[9];
+    {
+        // PERM_ELT k=9
+        let v = (a[5] ^ a[4].rotate_left(15).wrapping_mul(5) ^ c[15]).wrapping_mul(3)
+            ^ b[6]
+            ^ (b[2] & !b[15])
+            ^ m[9];
         a[5] = v;
         b[9] = !(b[9].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=10
-        let v = (a[6] ^ a[5].rotate_left(15).wrapping_mul(5) ^ c[14])
-            .wrapping_mul(3)
-            ^ b[7] ^ (b[3] & !b[0]) ^ m[10];
+    {
+        // PERM_ELT k=10
+        let v = (a[6] ^ a[5].rotate_left(15).wrapping_mul(5) ^ c[14]).wrapping_mul(3)
+            ^ b[7]
+            ^ (b[3] & !b[0])
+            ^ m[10];
         a[6] = v;
         b[10] = !(b[10].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=11
-        let v = (a[7] ^ a[6].rotate_left(15).wrapping_mul(5) ^ c[13])
-            .wrapping_mul(3)
-            ^ b[8] ^ (b[4] & !b[1]) ^ m[11];
+    {
+        // PERM_ELT k=11
+        let v = (a[7] ^ a[6].rotate_left(15).wrapping_mul(5) ^ c[13]).wrapping_mul(3)
+            ^ b[8]
+            ^ (b[4] & !b[1])
+            ^ m[11];
         a[7] = v;
         b[11] = !(b[11].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=12
-        let v = (a[8] ^ a[7].rotate_left(15).wrapping_mul(5) ^ c[12])
-            .wrapping_mul(3)
-            ^ b[9] ^ (b[5] & !b[2]) ^ m[12];
+    {
+        // PERM_ELT k=12
+        let v = (a[8] ^ a[7].rotate_left(15).wrapping_mul(5) ^ c[12]).wrapping_mul(3)
+            ^ b[9]
+            ^ (b[5] & !b[2])
+            ^ m[12];
         a[8] = v;
         b[12] = !(b[12].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=13
-        let v = (a[9] ^ a[8].rotate_left(15).wrapping_mul(5) ^ c[11])
-            .wrapping_mul(3)
-            ^ b[10] ^ (b[6] & !b[3]) ^ m[13];
+    {
+        // PERM_ELT k=13
+        let v = (a[9] ^ a[8].rotate_left(15).wrapping_mul(5) ^ c[11]).wrapping_mul(3)
+            ^ b[10]
+            ^ (b[6] & !b[3])
+            ^ m[13];
         a[9] = v;
         b[13] = !(b[13].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=14
-        let v = (a[10] ^ a[9].rotate_left(15).wrapping_mul(5) ^ c[10])
-            .wrapping_mul(3)
-            ^ b[11] ^ (b[7] & !b[4]) ^ m[14];
+    {
+        // PERM_ELT k=14
+        let v = (a[10] ^ a[9].rotate_left(15).wrapping_mul(5) ^ c[10]).wrapping_mul(3)
+            ^ b[11]
+            ^ (b[7] & !b[4])
+            ^ m[14];
         a[10] = v;
         b[14] = !(b[14].rotate_left(1) ^ v);
     }
-    { // PERM_ELT k=15
-        let v = (a[11] ^ a[10].rotate_left(15).wrapping_mul(5) ^ c[9])
-            .wrapping_mul(3)
-            ^ b[12] ^ (b[8] & !b[5]) ^ m[15];
+    {
+        // PERM_ELT k=15
+        let v = (a[11] ^ a[10].rotate_left(15).wrapping_mul(5) ^ c[9]).wrapping_mul(3)
+            ^ b[12]
+            ^ (b[8] & !b[5])
+            ^ m[15];
         a[11] = v;
         b[15] = !(b[15].rotate_left(1) ^ v);
     }

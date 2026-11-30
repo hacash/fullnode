@@ -25,6 +25,96 @@ pub enum CallTarget {
     Use(u8),
 }
 
+/// How a contract function declared its parameters (T4). FitSH compilation
+/// pre-scans every plain function of the contract so call sites can compare
+/// their argument count against the declaration, regardless of definition
+/// order. `Untyped` parameters compile to the `()` signature plus a
+/// `param { .. }` prelude, so their declared count is not enforced at the
+/// signature level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FnShapeEntry {
+    pub name: String,
+    pub shape: FnParamShape,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FnParamShape {
+    /// `()` — no parameters; the call data is popped. Calling it with
+    /// arguments compiles (the data is discarded) but warns.
+    Zero,
+    /// Every parameter declared `name: type`; `n` is the parameter count.
+    Typed(usize),
+    /// Every parameter omitted its type; `n` is the parameter count. One
+    /// untyped parameter accepts any call data; several constrain the count
+    /// through the UNPACK prelude only.
+    Untyped(usize),
+}
+
+/// Signatures of one externally supplied header file (`<Name>.fitsh`, T3):
+/// only the contract name, the plain/rv64im function declarations and the
+/// referenced library names are read — bodies are never compiled. Built by
+/// `vm::fitshc::collect::scan_header_signatures` from text the CLI read;
+/// the vm itself touches no file system.
+#[derive(Debug, Clone, Default)]
+pub struct HeaderSigTable {
+    /// The `contract <Name>` the header declares (must equal the name the
+    /// entry references it by).
+    pub contract_name: String,
+    /// Declared functions by selector (same key as `HeaderCallTable::
+    /// own_funcs`, so call sites check name and arity from the selector
+    /// alone). Abstract hooks are not callable from source and are skipped.
+    pub funcs: std::collections::HashMap<FnSign, FnShapeEntry>,
+    /// Library names the header itself references (`library [A, B]`),
+    /// for cycle detection between headers.
+    pub lib_refs: Vec<String>,
+}
+
+/// Everything a call site needs to check a named selector against (T3):
+/// this contract's own functions (rv64im included), the directly inherited
+/// contracts and directly declared libraries whose headers were loaded.
+/// `enabled` is false on every non-contract path (library payloads,
+/// decompile-recompile, rv64im kernel bodies), so those callers see no
+/// behavior change.
+#[derive(Debug, Clone, Default)]
+pub struct HeaderCallTable {
+    /// Whether cross-contract call checking runs at all (fitshc contract
+    /// compilation through `parse_top_level` only).
+    pub enabled: bool,
+    /// This contract's own functions by selector, rv64im declarations
+    /// included (so `self::<kernel>` calls are not misreported).
+    pub own_funcs: std::collections::HashMap<FnSign, FnShapeEntry>,
+    /// Directly inherited contract names in declaration order, headers or
+    /// not (an `inherit` without a header just contributes no signatures).
+    pub parents: Vec<String>,
+    /// Header signature tables of those parents that have one.
+    pub parent_tables: std::collections::HashMap<String, HeaderSigTable>,
+    /// Whether every entry in `parents` had a loadable header. Name checks
+    /// against the parent set are skipped while this is false (a missing
+    /// header must not fabricate "not found" errors).
+    pub parents_complete: bool,
+    /// Header signature tables of the directly declared libraries that have
+    /// one, keyed by library name.
+    pub lib_tables: std::collections::HashMap<String, HeaderSigTable>,
+}
+
+impl HeaderCallTable {
+    /// The first parent (in `inherit` order) whose header declares `sign`.
+    pub fn parent_declaring(&self, sign: FnSign) -> Option<(&str, &FnShapeEntry)> {
+        self.parents.iter().find_map(|p| {
+            self.parent_tables
+                .get(p)
+                .and_then(|t| t.funcs.get(&sign).map(|e| (p.as_str(), e)))
+        })
+    }
+
+    /// Whether any parent's header declares `sign`.
+    pub fn any_parent_declares(&self, sign: FnSign) -> bool {
+        self.parent_tables
+            .values()
+            .any(|t| t.funcs.contains_key(&sign))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallSpec {
     Invoke {
@@ -148,11 +238,11 @@ impl CallSpec {
     ) -> Vec<ContractAddress> {
         let (_, set) = self.anchor_semantics();
         match set {
-            CandidateSet::AnchorOnly => vec![anchor.clone()],
+            CandidateSet::AnchorOnly => vec![*anchor],
             CandidateSet::ParentsOnly => parents.to_vec(),
             CandidateSet::AnchorAndParents => {
                 let mut out = Vec::with_capacity(1 + parents.len());
-                out.push(anchor.clone());
+                out.push(*anchor);
                 out.extend(parents.iter().cloned());
                 out
             }

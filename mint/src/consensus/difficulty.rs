@@ -343,7 +343,7 @@ pub fn u32_to_hash(num: u32) -> [u8; 32] {
     .concat();
     let keep = BITS.saturating_sub(lzero).min(bits2.len());
     let mut bits = Vec::with_capacity(BITS);
-    bits.extend(std::iter::repeat(0u8).take(lzero));
+    bits.extend(std::iter::repeat_n(0u8, lzero));
     bits.extend_from_slice(&bits2[..keep]);
     bits.resize(BITS, 0);
     bits_to_bytes(bits.as_slice().try_into().unwrap())
@@ -419,9 +419,9 @@ fn left_zero(buf: &[u8]) -> usize {
 
 fn bits_to_bytes(bits: &[u8; BITS]) -> [u8; HXS] {
     let mut res = [0u8; HXS];
-    for i in 0..HXS {
+    for (i, slot) in res.iter_mut().enumerate() {
         let x = i * 8;
-        res[i] = bits_to_byte(bits[x..x + 8].try_into().unwrap());
+        *slot = bits_to_byte(bits[x..x + 8].try_into().unwrap());
     }
     res
 }
@@ -455,7 +455,7 @@ fn byte_to_bits(b: u8) -> [u8; 8] {
         (b >> 3) & 0x1,
         (b >> 2) & 0x1,
         (b >> 1) & 0x1,
-        (b >> 0) & 0x1,
+        b & 0x1,
     ]
 }
 

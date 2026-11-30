@@ -1,4 +1,3 @@
-
 /* ------------------------------------------------------------------ */
 /* Registers and memory plan                                           */
 /* ------------------------------------------------------------------ */
@@ -54,6 +53,7 @@ pub(crate) const VSTACK_ORDER_RVC: [u8; 8] = [A0, A1, 12, 13, T3, T4, 14, 15];
 /// gp(x3)/tp(x4) — untouched by the self-contained kernel ABI — plus
 /// t2(x7), a6(x16), s6..s11 (x22..x27). The bank prefers the compressed
 /// window pair (x14/x15) first, then these.
+#[allow(dead_code)]
 pub(crate) const BANK_NONWINDOW: [u8; 10] = [3, 4, 7, 16, 22, 23, 24, 25, 26, 27];
 
 /* ---- P1 (§3 shared prework): u256 library frame-workspace offsets ----
@@ -150,11 +150,14 @@ pub(crate) fn diag_env_enabled(name: &str) -> bool {
 
 /// Runtime forwarding kill-switch for differential diagnostics (set from
 /// `RV64_NO_FWD` at first use; tests flip it in-process).
-pub(crate) static FWD_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static FWD_DISABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 /// When Some(slot), only this slot's forwarding stays enabled (per-slot
 /// isolation diagnostics).
-pub(crate) static FWD_ONLY_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
-pub(crate) static FWD_ENV_READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static FWD_ONLY_SLOT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
+pub(crate) static FWD_ENV_READ: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Lowering mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,7 +188,6 @@ pub const ARENA_SIZE_MAX: u64 = 0x9D30;
 
 pub(crate) const EXIT_ARITH: u64 = 90; // ItrErrCode::Arithmetic
 pub(crate) const EXIT_CAST: u64 = 71; // ItrErrCode::CastFail
-
 
 /* ------------------------------------------------------------------ */
 /* Types + pre-pass                                                    */
@@ -320,11 +322,15 @@ pub(crate) enum ListKind {
     /// table of N×(ew/8)B little-endian entries (ew = the slot's fixed
     /// element width) in the literal pool / R segment. The creation site
     /// emits nothing.
-    Rodata { n: u64 },
+    Rodata {
+        n: u64,
+    },
     /// Computed-element `[e0..eN-1]`, never appended/cleared: frame block
     /// of N×(ew/8)B filled by per-element stores at creation; static
     /// length N.
-    FrameStatic { n: u64 },
+    FrameStatic {
+        n: u64,
+    },
     /// APPEND/CLEAR reachable, or `[]`/`new_list()` with appends: frame
     /// block of LIST_BLOCK_MAX bytes (decision D2 — the interpreter cap is
     /// 128 u64 elements = 1024B and every append guards against the block
@@ -332,7 +338,9 @@ pub(crate) enum ListKind {
     /// element-step), plus the length shadow in the slot's own frame cell.
     /// `init_n` = creation length (0 for NEWLIST, N for a PACKLIST that
     /// later mutates).
-    Growable { init_n: u64 },
+    Growable {
+        init_n: u64,
+    },
     /// P2 (§3 shared prework, arena container descriptor model): the slot's
     /// 8-byte frame cell holds a DESCRIPTOR — the raw pointer of an arena
     /// container object (see the `P2 arena container object model` section
@@ -348,7 +356,9 @@ pub(crate) enum ListKind {
     /// model is the production channel now); the op set that forces it is
     /// alias/re-bind/CLONE binds, TAKEFIRST/TAKELAST, MERGE, the true
     /// INSERT/REMOVE, and the EQ/CHOOSE descriptor reads.
-    Arena { init_n: u64 },
+    Arena {
+        init_n: u64,
+    },
 }
 
 /// B2 task 4: the per-list memory budget — one growable block reserves

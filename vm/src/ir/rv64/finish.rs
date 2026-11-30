@@ -1,6 +1,5 @@
 use super::*;
 
-
 /* ------------------------------------------------------------------ */
 /* Public result types                                                 */
 /* ------------------------------------------------------------------ */
@@ -37,7 +36,13 @@ impl Rv64Lowered {
         input_max: u16,
         output_max: u16,
     ) -> VmrtRes<container::CalcContainer> {
-        self.pack_segments_profile(cap, mem_kib, input_max, output_max, container::CALC_PROFILE_RV64IM)
+        self.pack_segments_profile(
+            cap,
+            mem_kib,
+            input_max,
+            output_max,
+            container::CALC_PROFILE_RV64IM,
+        )
     }
 
     pub fn pack_segments_profile(
@@ -53,7 +58,11 @@ impl Rv64Lowered {
         if !self.pool.is_empty() {
             segs.push(CalcSegment::ro(pool_vaddr, self.pool.clone()));
         }
-        segs.push(CalcSegment::rw(ARENA_BASE as u32, Vec::new(), self.arena_size as u32));
+        segs.push(CalcSegment::rw(
+            ARENA_BASE as u32,
+            Vec::new(),
+            self.arena_size as u32,
+        ));
         crate::calc::pack_container(
             cap,
             profile,
@@ -101,7 +110,12 @@ pub(crate) fn rv_code_stats(code: &[u8], profile: u8, locals: usize) -> Ret<Rv64
     if off != code.len() {
         return errf!("rv64 lower: code stream does not end on an instruction boundary");
     }
-    Ok(Rv64Stats { insts, code_bytes: code.len(), cycles, locals })
+    Ok(Rv64Stats {
+        insts,
+        code_bytes: code.len(),
+        cycles,
+        locals,
+    })
 }
 
 /* ------------------------------------------------------------------ */
@@ -233,7 +247,12 @@ pub(crate) struct MulCheckSite {
 /// premise of the merge (found in main-agent acceptance review — the
 /// review's counter-example is pinned by `a19_mulchk_base_write_between_
 /// copy_and_check_vetoes`).
-pub(crate) fn mul_check_base_const(insts: &[Inst], from: usize, d: u8, t: Option<u8>) -> Option<(u8, u64)> {
+pub(crate) fn mul_check_base_const(
+    insts: &[Inst],
+    from: usize,
+    d: u8,
+    t: Option<u8>,
+) -> Option<(u8, u64)> {
     use crate::calc::decode::{ImmAluOp, RegAluOp};
     const WINDOW: usize = 12;
     let mut base: Option<u8> = None;
@@ -247,7 +266,12 @@ pub(crate) fn mul_check_base_const(insts: &[Inst], from: usize, d: u8, t: Option
         let cur = &insts[j];
         let Some(rd) = inst_rd(cur) else { continue };
         if rd == d {
-            let crate::calc::decode::Inst::RegAlu { op: RegAluOp::Add, rs1: 0, rs2: r, .. } = cur
+            let crate::calc::decode::Inst::RegAlu {
+                op: RegAluOp::Add,
+                rs1: 0,
+                rs2: r,
+                ..
+            } = cur
             else {
                 return None;
             };
@@ -259,30 +283,38 @@ pub(crate) fn mul_check_base_const(insts: &[Inst], from: usize, d: u8, t: Option
         } else if t.is_some() && rd == t.unwrap() {
             match cur {
                 crate::calc::decode::Inst::ImmAlu {
-                    op: ImmAluOp::Addi, rs1: 0, imm, ..
+                    op: ImmAluOp::Addi,
+                    rs1: 0,
+                    imm,
+                    ..
                 } if *imm >= 2 => k = Some(*imm as u64),
                 crate::calc::decode::Inst::Lui { val, .. } if *val >= 2 => k = Some(*val as u64),
                 _ => return None,
             }
         }
-        if base.is_some() && (t.is_none() || k.is_some()) {
+        if let Some(b) = base
+            && (t.is_none() || k.is_some())
+        {
             // copy→check forward rescan: a base write in (copy_ix, from)
             // redefines the value after the copy captured it — the check
             // tests the OLD value while any later same-base site reads the
             // NEW one, so the trap-set inclusion premise breaks. Veto.
             for m in &insts[copy_ix + 1..from] {
-                if inst_rd(m) == base {
+                if inst_rd(m) == Some(b) {
                     return None;
                 }
             }
-            return Some((base.unwrap(), k.unwrap_or(0)));
+            return Some((b, k.unwrap_or(0)));
         }
     }
     None
 }
 
 /// Decode a whole stream (positions, instructions, lengths).
-pub(crate) fn decode_stream(buf: &[u8], profile: u8) -> Option<(Vec<usize>, Vec<Inst>, Vec<usize>)> {
+pub(crate) fn decode_stream(
+    buf: &[u8],
+    profile: u8,
+) -> Option<(Vec<usize>, Vec<Inst>, Vec<usize>)> {
     let mut offs = Vec::with_capacity(buf.len() / 2);
     let mut insts = Vec::with_capacity(buf.len() / 2);
     let mut lens = Vec::with_capacity(buf.len() / 2);
@@ -317,7 +349,9 @@ pub(crate) fn brkind_f3(kind: crate::calc::decode::BrKind) -> u32 {
 /// backward for far targets; c.j/bentries only shrink toward zero).
 pub(crate) fn repatch_hopped_backward(asm: &mut Asm, profile: u8, s: usize, e: usize) {
     use crate::calc::decode::Inst;
-    let Some((offs, insts, lens)) = decode_stream(&asm.buf, profile) else { return };
+    let Some((offs, insts, lens)) = decode_stream(&asm.buf, profile) else {
+        return;
+    };
     let cut = e - s;
     for i in 0..insts.len() {
         let pos = offs[i];
@@ -341,7 +375,11 @@ pub(crate) fn repatch_hopped_backward(asm: &mut Asm, profile: u8, s: usize, e: u
         match &insts[i] {
             Inst::Branch { kind, rs1, rs2, .. } => {
                 if lens[i] == 2 {
-                    let cf3 = if matches!(kind, crate::calc::decode::BrKind::Eq) { 6 } else { 7 };
+                    let cf3 = if matches!(kind, crate::calc::decode::BrKind::Eq) {
+                        6
+                    } else {
+                        7
+                    };
                     let patched = Asm::c_bz(cf3, *rs1, new_rel as i32);
                     asm.buf[pos..pos + 2].copy_from_slice(&patched.to_le_bytes());
                 } else {
@@ -373,13 +411,19 @@ pub(crate) fn merge_dominated_mul_checks(
     fault_arith: usize,
 ) -> Vec<MulMergeRecord> {
     use crate::calc::decode::{BrKind, Inst, RegAluOp, ShiftKind, StoreOp};
-    let Some((offs, insts, lens)) = decode_stream(&asm.buf, profile) else { return Vec::new() };
+    let Some((offs, insts, lens)) = decode_stream(&asm.buf, profile) else {
+        return Vec::new();
+    };
     // Guard branches to the arith thunk are forward refs at this point
     // (thunks are placed after the body), so the direct form carries a
     // fixup. Far guards (> ±4 KiB, big kernels) use the trampoline form:
     // an inverted branch baked to skip the next `jal`, which itself holds
     // the fault_arith fixup. Both forms are recognized here.
-    let has_arith_fixup = |pos: usize| asm.fixups.iter().any(|f| f.at == pos && f.label == fault_arith);
+    let has_arith_fixup = |pos: usize| {
+        asm.fixups
+            .iter()
+            .any(|f| f.at == pos && f.label == fault_arith)
+    };
     let trampoline_jal_end = |i: usize| -> Option<usize> {
         match &insts[i] {
             Inst::Branch { target, .. }
@@ -398,22 +442,36 @@ pub(crate) fn merge_dominated_mul_checks(
     for i in 1..insts.len() {
         // the check guard is `bne sc, x0, →arith90`: direct (Ne + fixup)
         // or trampoline (inverted Eq skipping the jal)
-        let Inst::Branch { rs1: sc, rs2: 0, .. } = insts[i] else { continue };
+        let Inst::Branch {
+            rs1: sc, rs2: 0, ..
+        } = insts[i]
+        else {
+            continue;
+        };
         let span_end = match &insts[i] {
-            Inst::Branch { kind: BrKind::Ne, .. } if has_arith_fixup(offs[i]) => {
-                Some(offs[i] + lens[i])
-            }
-            Inst::Branch { kind: BrKind::Eq, .. } => trampoline_jal_end(i),
+            Inst::Branch {
+                kind: BrKind::Ne, ..
+            } if has_arith_fixup(offs[i]) => Some(offs[i] + lens[i]),
+            Inst::Branch {
+                kind: BrKind::Eq, ..
+            } => trampoline_jal_end(i),
             _ => None,
         };
         let Some(span_end) = span_end else { continue };
         let (first_ix, d, k, t_reg) = match insts[i - 1] {
-            Inst::RegAlu { op: RegAluOp::Mulhu, rd, rs1, rs2 } if rd == sc => {
-                (i - 1, rs1, None::<u64>, Some(rs2))
-            }
-            Inst::ShiftImm { kind: ShiftKind::Srl, rd, rs1, shamt, .. }
-                if rd == sc && shamt >= 1 && shamt <= 63 =>
-            {
+            Inst::RegAlu {
+                op: RegAluOp::Mulhu,
+                rd,
+                rs1,
+                rs2,
+            } if rd == sc => (i - 1, rs1, None::<u64>, Some(rs2)),
+            Inst::ShiftImm {
+                kind: ShiftKind::Srl,
+                rd,
+                rs1,
+                shamt,
+                ..
+            } if rd == sc && (1..=63).contains(&shamt) => {
                 (i - 1, rs1, Some(1u64 << (64 - shamt as u32)), None)
             }
             _ => continue,
@@ -487,12 +545,12 @@ pub(crate) fn merge_dominated_mul_checks(
                     | Inst::BitImm { .. }
                     | Inst::Slliuw { .. }
                     | Inst::Load { .. } => MulMergeIvKind::Pure,
-                    Inst::Store { op: StoreOp::Sd, rs1, .. } if *rs1 == S0 => {
-                        MulMergeIvKind::FrameSd
-                    }
-                    Inst::Branch { .. } if has_arith_fixup(offs[j]) => {
-                        MulMergeIvKind::GuardArith
-                    }
+                    Inst::Store {
+                        op: StoreOp::Sd,
+                        rs1,
+                        ..
+                    } if *rs1 == S0 => MulMergeIvKind::FrameSd,
+                    Inst::Branch { .. } if has_arith_fixup(offs[j]) => MulMergeIvKind::GuardArith,
                     Inst::Branch { .. } if trampoline_jal_end(j).is_some() => {
                         // arith guard in trampoline form: its jal is part of
                         // the guard — skip past it
@@ -535,7 +593,7 @@ pub(crate) fn merge_dominated_mul_checks(
         // still addressable in the current buffer
         // paranoia: no label may live strictly inside the cut, and the
         // only fixups inside must be the deleted branch's own
-        if asm.labels.iter().any(|l| l.map_or(false, |p| p > s && p < e)) {
+        if asm.labels.iter().any(|l| l.is_some_and(|p| p > s && p < e)) {
             continue;
         }
         if !asm.fixups.iter().all(|f| {
@@ -552,10 +610,10 @@ pub(crate) fn merge_dominated_mul_checks(
         asm.fixups.retain(|f| f.at < s || f.at >= e);
         asm.buf.drain(s..e);
         for l in asm.labels.iter_mut() {
-            if let Some(p) = l {
-                if *p >= e {
-                    *p -= cut;
-                }
+            if let Some(p) = l
+                && *p >= e
+            {
+                *p -= cut;
             }
         }
         for f in asm.fixups.iter_mut() {
@@ -595,7 +653,9 @@ pub struct GuardCopyRecord {
 /// a silently mis-encoded branch.
 pub(crate) fn repatch_widened_backward(asm: &mut Asm, profile: u8, s: usize, e: usize) {
     use crate::calc::decode::Inst;
-    let Some((offs, insts, lens)) = decode_stream(&asm.buf, profile) else { return };
+    let Some((offs, insts, lens)) = decode_stream(&asm.buf, profile) else {
+        return;
+    };
     let ins = e - s;
     for i in 0..insts.len() {
         let pos = offs[i];
@@ -645,7 +705,11 @@ pub(crate) fn repatch_widened_backward(asm: &mut Asm, profile: u8, s: usize, e: 
         match &insts[i] {
             Inst::Branch { kind, rs1, rs2, .. } => {
                 if lens[i] == 2 {
-                    let cf3 = if matches!(kind, crate::calc::decode::BrKind::Eq) { 6 } else { 7 };
+                    let cf3 = if matches!(kind, crate::calc::decode::BrKind::Eq) {
+                        6
+                    } else {
+                        7
+                    };
                     let patched = Asm::c_bz(cf3, *rs1, new_rel as i32);
                     asm.buf[pos..pos + 2].copy_from_slice(&patched.to_le_bytes());
                 } else {
@@ -751,6 +815,8 @@ pub(crate) struct GuardTailPlan {
 /// application — so overlapping clusters of different thunks cannot make a
 /// c.j displacement drift out of its window. Re-derived identically on
 /// every relaxation pass.
+// P1 exception (clippy::too_many_arguments): rv64 emitter hot-path direct-call params (registers/spans/immediates); struct-ifying adds emit-time overhead and widens the change surface
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_guard_thunk_copies(
     asm: &mut Asm,
     profile: u8,
@@ -788,7 +854,12 @@ pub(crate) fn insert_guard_thunk_copies(
     let mut sites: Vec<(usize, usize, usize, u32, u8)> = Vec::new(); // off,label,seq,f3,rs1
     for i in 0..insts.len() {
         let (kind, rs1) = match &insts[i] {
-            Inst::Branch { kind: k @ (BrKind::Eq | BrKind::Ne), rs1, rs2: 0, .. } => (k, *rs1),
+            Inst::Branch {
+                kind: k @ (BrKind::Eq | BrKind::Ne),
+                rs1,
+                rs2: 0,
+                ..
+            } => (k, *rs1),
             _ => continue,
         };
         if lens[i] != 4 || !rvc_win(rs1) {
@@ -840,9 +911,11 @@ pub(crate) fn insert_guard_thunk_copies(
     let safe_set: std::collections::HashSet<usize> = insts
         .iter()
         .zip(offs.iter().zip(lens.iter()))
-        .filter(|(inst, _)| match inst {
-            Inst::Jal { rd: 0, .. } | Inst::Jalr { .. } | Inst::Trap => true,
-            _ => false,
+        .filter(|(inst, _)| {
+            matches!(
+                inst,
+                Inst::Jal { rd: 0, .. } | Inst::Jalr { .. } | Inst::Trap
+            )
         })
         .map(|(_, (o, l))| o + l)
         .collect();
@@ -850,7 +923,11 @@ pub(crate) fn insert_guard_thunk_copies(
         let mut grp: Vec<&(usize, usize, usize, u32, u8)> =
             sites.iter().filter(|s| s.1 == label).collect();
         grp.sort_by_key(|s| s.0);
-        let code = if label == fault_arith { EXIT_ARITH } else { EXIT_CAST };
+        let code = if label == fault_arith {
+            EXIT_ARITH
+        } else {
+            EXIT_CAST
+        };
         let mut win_start = 0usize;
         while win_start < grp.len() {
             let mut end = win_start + 1;
@@ -986,7 +1063,9 @@ pub(crate) fn insert_guard_thunk_copies(
     // verify every converted site's displacement to its copy (exact)
     let sites_ok = |ops: &[(usize, i64, usize, bool)], live: &[usize]| -> bool {
         live.iter().all(|&ci| {
-            let Some(ins) = ops.iter().find(|o| o.3 && o.2 == ci) else { return true };
+            let Some(ins) = ops.iter().find(|o| o.3 && o.2 == ci) else {
+                return true;
+            };
             let (p, delta, _, _) = (ins.0, ins.1, ins.2, ins.3);
             let cf = final_at(ops, p) - delta;
             plans[ci].sites.iter().all(|s| {
@@ -1006,8 +1085,11 @@ pub(crate) fn insert_guard_thunk_copies(
             // The copy's own jump targets the code's shared fault thunk,
             // whose final address is its pre-insertion position plus every
             // applied delta (all insertions sit inside the body).
-            let thunk_pos =
-                if plans[ci].code == EXIT_ARITH { thunk_arith_pos } else { thunk_cast_pos };
+            let thunk_pos = if plans[ci].code == EXIT_ARITH {
+                thunk_arith_pos
+            } else {
+                thunk_cast_pos
+            };
             let mut chose = (8i64, false);
             for &(d, cj) in &[(6i64, true), (8i64, false)] {
                 if want - d <= 0 {
@@ -1025,7 +1107,7 @@ pub(crate) fn insert_guard_thunk_copies(
                 let thunk_final = thunk_pos as i64 + trial.iter().map(|o| o.1).sum::<i64>();
                 // the c.j sits at cf+4 (after the 4-byte li)
                 let dist = thunk_final - cf - 4;
-                if dist >= -2048 && dist <= 2046 && dist & 1 == 0 {
+                if (-2048..=2046).contains(&dist) && dist & 1 == 0 {
                     chose = (d, cj);
                     break;
                 }
@@ -1060,12 +1142,20 @@ pub(crate) fn insert_guard_thunk_copies(
     let mut ops: Vec<GuardTailOp> = Vec::new();
     for &ci in live.iter() {
         let pl = &plans[ci];
-        let p = all_ops.iter().find(|o| o.3 && o.2 == ci).map(|o| o.0).unwrap();
-        let delta = all_ops.iter().find(|o| o.3 && o.2 == ci).map(|o| o.1).unwrap();
+        let p = all_ops
+            .iter()
+            .find(|o| o.3 && o.2 == ci)
+            .map(|o| o.0)
+            .unwrap();
+        let delta = all_ops
+            .iter()
+            .find(|o| o.3 && o.2 == ci)
+            .map(|o| o.1)
+            .unwrap();
         let form_cj = forms[ci];
         if 2 * pl.sites.len() as i64 - delta <= 0 {
             continue; // unprofitable after form resolution (cannot happen:
-                      // phase 1 gated on the 8-byte worst case)
+            // phase 1 gated on the 8-byte worst case)
         }
         for s in &pl.sites {
             ops.push(GuardTailOp {
@@ -1103,10 +1193,8 @@ pub(crate) fn insert_guard_thunk_copies(
     for op in &ops {
         if let Some(site) = op.site {
             // rewrite [site, site+2) into the c.bz slot, drain [site+2, site+4)
-            let (_off, _label, _seq, f3, rs1) = *sites
-                .iter()
-                .find(|s| s.0 == site)
-                .expect("site recorded");
+            let (_off, _label, _seq, f3, rs1) =
+                *sites.iter().find(|s| s.0 == site).expect("site recorded");
             let off = site;
             let cf3 = if f3 == 0 { 6 } else { 7 }; // c.beqz / c.bnez
             // repatch FIRST, on the intact stream: after the placeholder
@@ -1119,10 +1207,10 @@ pub(crate) fn insert_guard_thunk_copies(
             asm.buf[off..off + 2].copy_from_slice(&patched.to_le_bytes());
             asm.buf.drain(off + 2..off + 4);
             for l in asm.labels.iter_mut() {
-                if let Some(pp) = l {
-                    if *pp >= off + 4 {
-                        *pp -= 2;
-                    }
+                if let Some(pp) = l
+                    && *pp >= off + 4
+                {
+                    *pp -= 2;
                 }
             }
             for f in asm.fixups.iter_mut() {
@@ -1131,7 +1219,11 @@ pub(crate) fn insert_guard_thunk_copies(
                 }
             }
             // retarget the site's own fixup onto its cluster's copy label
-            let f = asm.fixups.iter_mut().find(|f| f.at == off).expect("site fixup");
+            let f = asm
+                .fixups
+                .iter_mut()
+                .find(|f| f.at == off)
+                .expect("site fixup");
             f.kind = FixKind::CBranchZ;
             f.label = copy_labels[op.cluster];
         } else if let Some((p, code, form_cj)) = op.ins {
@@ -1156,10 +1248,10 @@ pub(crate) fn insert_guard_thunk_copies(
             };
             asm.buf.splice(p..p, fill);
             for l in asm.labels.iter_mut() {
-                if let Some(pp) = l {
-                    if *pp >= p {
-                        *pp += delta;
-                    }
+                if let Some(pp) = l
+                    && *pp >= p
+                {
+                    *pp += delta;
                 }
             }
             for f in asm.fixups.iter_mut() {
@@ -1183,7 +1275,10 @@ pub(crate) fn insert_guard_thunk_copies(
             // the copy label sits at the copy's first byte (p in the
             // current buffer); set directly — `place` would pin it to the
             // buffer end, which is the literal pool region here
-            assert!(asm.labels[copy_labels[op.cluster]].is_none(), "copy label placed twice");
+            assert!(
+                asm.labels[copy_labels[op.cluster]].is_none(),
+                "copy label placed twice"
+            );
             asm.labels[copy_labels[op.cluster]] = Some(p);
             repatch_widened_backward(asm, profile, p, p + delta);
         }
@@ -1192,7 +1287,9 @@ pub(crate) fn insert_guard_thunk_copies(
     // validate every baked branch window ----
     let total_shift: i64 = ops.iter().map(|o| o.delta).sum();
     for ci in live.iter() {
-        let Some(rec) = rec_by_cluster[*ci].as_mut() else { continue };
+        let Some(rec) = rec_by_cluster[*ci].as_mut() else {
+            continue;
+        };
         let (p, delta, _, _) = all_ops
             .iter()
             .find(|o| o.3 && o.2 == *ci)
@@ -1206,7 +1303,11 @@ pub(crate) fn insert_guard_thunk_copies(
             // at its pre-insertion position plus the total applied shift
             // (every insertion is inside the body). The c.j sits at cf+4
             // (after the 4-byte li), and the encoding adds its own address.
-            let thunk_pos = if rec.code == EXIT_ARITH { thunk_arith_pos } else { thunk_cast_pos };
+            let thunk_pos = if rec.code == EXIT_ARITH {
+                thunk_arith_pos
+            } else {
+                thunk_cast_pos
+            };
             let thunk_final = thunk_pos as i64 + total_shift;
             let dist = thunk_final - cf - 4;
             let at = cf as usize + 4;

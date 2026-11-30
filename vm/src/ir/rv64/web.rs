@@ -1,6 +1,5 @@
 use super::*;
 
-
 /* ---- Pass B: web/segment analysis + interval-shared bank allocation ---- */
 
 /// Per-slot banking kind: the register (pair) IS the slot's home for the
@@ -33,7 +32,10 @@ impl WebPlan {
     /// takes the new segment (inclusive), a READ at it evaluates before
     /// that write and takes the previous one (exclusive).
     pub(crate) fn home_at(&self, slot: usize, idx: usize, for_write: bool) -> Option<[u8; 2]> {
-        if !matches!(self.banked.get(slot), Some(BankKind::Int) | Some(BankKind::Bytes)) {
+        if !matches!(
+            self.banked.get(slot),
+            Some(BankKind::Int) | Some(BankKind::Bytes)
+        ) {
             return None;
         }
         let hs = self.homes.get(slot)?;
@@ -172,8 +174,15 @@ impl<'a> WebWalk<'a> {
             Bytecode::GET | Bytecode::GET0 | Bytecode::GET1 | Bytecode::GET2 | Bytecode::GET3 => {
                 if let Some(s) = slot_get_index(node) {
                     let s = s as usize;
-                    if matches!(self.slot.get(s), Some(SlotTy::Int) | Some(SlotTy::Bytes) | Some(SlotTy::Address)) {
-                        self.ev[s].push(Ev { idx: self.idx, kind: EvKind::Read, region: self.region });
+                    if matches!(
+                        self.slot.get(s),
+                        Some(SlotTy::Int) | Some(SlotTy::Bytes) | Some(SlotTy::Address)
+                    ) {
+                        self.ev[s].push(Ev {
+                            idx: self.idx,
+                            kind: EvKind::Read,
+                            region: self.region,
+                        });
                     }
                 }
             }
@@ -186,8 +195,15 @@ impl<'a> WebWalk<'a> {
                 }
                 if let Some(s) = slot_get_index(node) {
                     let s = s as usize;
-                    if matches!(self.slot.get(s), Some(SlotTy::Int) | Some(SlotTy::Bytes) | Some(SlotTy::Address)) {
-                        self.ev[s].push(Ev { idx: self.idx, kind: EvKind::Read, region: self.region });
+                    if matches!(
+                        self.slot.get(s),
+                        Some(SlotTy::Int) | Some(SlotTy::Bytes) | Some(SlotTy::Address)
+                    ) {
+                        self.ev[s].push(Ev {
+                            idx: self.idx,
+                            kind: EvKind::Read,
+                            region: self.region,
+                        });
                     }
                 }
             }
@@ -199,8 +215,15 @@ impl<'a> WebWalk<'a> {
                 }
                 if let Some(p) = node.as_any().downcast_ref::<IRNodeParam1Single>() {
                     let s = decode_local_logic_mark(p.para).1 as usize;
-                    if matches!(self.slot.get(s), Some(SlotTy::Int) | Some(SlotTy::Bytes) | Some(SlotTy::Address)) {
-                        self.ev[s].push(Ev { idx: self.idx, kind: EvKind::Read, region: self.region });
+                    if matches!(
+                        self.slot.get(s),
+                        Some(SlotTy::Int) | Some(SlotTy::Bytes) | Some(SlotTy::Address)
+                    ) {
+                        self.ev[s].push(Ev {
+                            idx: self.idx,
+                            kind: EvKind::Read,
+                            region: self.region,
+                        });
                     }
                 }
             }
@@ -219,10 +242,17 @@ impl<'a> WebWalk<'a> {
                         .downcast_ref::<IRNodeParam1Single>()
                         .map(|p| decode_local_operand_mark(p.para).1 as usize),
                 };
-                if let Some(s) = s {
-                    if matches!(self.slot.get(s), Some(SlotTy::Int) | Some(SlotTy::Bytes) | Some(SlotTy::Address)) {
-                        self.ev[s].push(Ev { idx: self.idx, kind: EvKind::WriteC, region: self.region });
-                    }
+                if let Some(s) = s
+                    && matches!(
+                        self.slot.get(s),
+                        Some(SlotTy::Int) | Some(SlotTy::Bytes) | Some(SlotTy::Address)
+                    )
+                {
+                    self.ev[s].push(Ev {
+                        idx: self.idx,
+                        kind: EvKind::WriteC,
+                        region: self.region,
+                    });
                 }
             }
             _ => {
@@ -258,20 +288,35 @@ impl<'a> WebWalk<'a> {
                 if node
                     .as_any()
                     .downcast_ref::<IRNodeArray>()
-                    .map(|a| local_compound_assign_parts(&*a).is_some())
+                    .map(|a| local_compound_assign_parts(a).is_some())
                     .unwrap_or(false) =>
             {
                 let (value, idx, _) = local_compound_assign_parts(node).unwrap();
                 self.record_expr(value);
                 let s = idx as usize;
-                if matches!(self.slot.get(s), Some(SlotTy::Int) | Some(SlotTy::Bytes) | Some(SlotTy::Address)) {
+                if matches!(
+                    self.slot.get(s),
+                    Some(SlotTy::Int) | Some(SlotTy::Bytes) | Some(SlotTy::Address)
+                ) {
                     if self.xop_reads {
                         // the old value is read before the write (same
                         // statement index: boundary reads evaluate first)
-                        self.ev[s].push(Ev { idx: self.idx, kind: EvKind::Read, region: self.region });
+                        self.ev[s].push(Ev {
+                            idx: self.idx,
+                            kind: EvKind::Read,
+                            region: self.region,
+                        });
                     }
-                    let kind = if self.if_depth == 0 { EvKind::WriteU } else { EvKind::WriteC };
-                    self.ev[s].push(Ev { idx: self.idx, kind, region: self.region });
+                    let kind = if self.if_depth == 0 {
+                        EvKind::WriteU
+                    } else {
+                        EvKind::WriteC
+                    };
+                    self.ev[s].push(Ev {
+                        idx: self.idx,
+                        kind,
+                        region: self.region,
+                    });
                 }
             }
             Bytecode::IRLIST | Bytecode::IRBLOCK | Bytecode::IRBLOCKR => {
@@ -329,9 +374,20 @@ impl<'a> WebWalk<'a> {
                 if let Some(p) = node.as_any().downcast_ref::<IRNodeParam1Single>() {
                     self.record_expr(&*p.subx);
                     let s = p.para as usize;
-                    if matches!(self.slot.get(s), Some(SlotTy::Int) | Some(SlotTy::Bytes) | Some(SlotTy::Address)) {
-                        let kind = if self.if_depth == 0 { EvKind::WriteU } else { EvKind::WriteC };
-                        self.ev[s].push(Ev { idx: self.idx, kind, region: self.region });
+                    if matches!(
+                        self.slot.get(s),
+                        Some(SlotTy::Int) | Some(SlotTy::Bytes) | Some(SlotTy::Address)
+                    ) {
+                        let kind = if self.if_depth == 0 {
+                            EvKind::WriteU
+                        } else {
+                            EvKind::WriteC
+                        };
+                        self.ev[s].push(Ev {
+                            idx: self.idx,
+                            kind,
+                            region: self.region,
+                        });
                     }
                 }
             }
@@ -339,14 +395,29 @@ impl<'a> WebWalk<'a> {
                 if let Some(p) = node.as_any().downcast_ref::<IRNodeParam1Single>() {
                     self.record_expr(&*p.subx);
                     let s = decode_local_operand_mark(p.para).1 as usize;
-                    if matches!(self.slot.get(s), Some(SlotTy::Int) | Some(SlotTy::Bytes) | Some(SlotTy::Address)) {
+                    if matches!(
+                        self.slot.get(s),
+                        Some(SlotTy::Int) | Some(SlotTy::Bytes) | Some(SlotTy::Address)
+                    ) {
                         if self.xop_reads {
                             // the old value is read before the write (same
                             // statement index: boundary reads evaluate first)
-                            self.ev[s].push(Ev { idx: self.idx, kind: EvKind::Read, region: self.region });
+                            self.ev[s].push(Ev {
+                                idx: self.idx,
+                                kind: EvKind::Read,
+                                region: self.region,
+                            });
                         }
-                        let kind = if self.if_depth == 0 { EvKind::WriteU } else { EvKind::WriteC };
-                        self.ev[s].push(Ev { idx: self.idx, kind, region: self.region });
+                        let kind = if self.if_depth == 0 {
+                            EvKind::WriteU
+                        } else {
+                            EvKind::WriteC
+                        };
+                        self.ev[s].push(Ev {
+                            idx: self.idx,
+                            kind,
+                            region: self.region,
+                        });
                     }
                 }
             }
@@ -356,9 +427,20 @@ impl<'a> WebWalk<'a> {
                     self.record_expr(&*p.suby);
                     if let Ok(s) = local_x_slot_index(&*p.subx, "PUTX") {
                         let s = s as usize;
-                        if matches!(self.slot.get(s), Some(SlotTy::Int) | Some(SlotTy::Bytes) | Some(SlotTy::Address)) {
-                            let kind = if self.if_depth == 0 { EvKind::WriteU } else { EvKind::WriteC };
-                            self.ev[s].push(Ev { idx: self.idx, kind, region: self.region });
+                        if matches!(
+                            self.slot.get(s),
+                            Some(SlotTy::Int) | Some(SlotTy::Bytes) | Some(SlotTy::Address)
+                        ) {
+                            let kind = if self.if_depth == 0 {
+                                EvKind::WriteU
+                            } else {
+                                EvKind::WriteC
+                            };
+                            self.ev[s].push(Ev {
+                                idx: self.idx,
+                                kind,
+                                region: self.region,
+                            });
                         }
                     }
                 }
@@ -382,10 +464,10 @@ impl<'a> WebWalk<'a> {
             _ => {
                 // break/continue leave the linear chain (jump to the loop's
                 // exit/header): record the edge target's span for the CFG
-                if matches!(op, Bytecode::IRBREAK | Bytecode::IRCONTINUE) {
-                    if let Some(&sp) = self.loop_stack.last() {
-                        self.brk_cont.push((self.idx, sp, op == Bytecode::IRBREAK));
-                    }
+                if matches!(op, Bytecode::IRBREAK | Bytecode::IRCONTINUE)
+                    && let Some(&sp) = self.loop_stack.last()
+                {
+                    self.brk_cont.push((self.idx, sp, op == Bytecode::IRBREAK));
                 }
                 // expression-fallback statement: eval + drop
                 self.record_expr(node);
@@ -418,17 +500,16 @@ pub(crate) fn stmt_walk_count(node: &dyn IRNode) -> usize {
             if node
                 .as_any()
                 .downcast_ref::<IRNodeArray>()
-                .map(|a| local_compound_assign_parts(&*a).is_some())
+                .map(|a| local_compound_assign_parts(a).is_some())
                 .unwrap_or(false) =>
         {
             0
         }
-        Bytecode::IRLIST | Bytecode::IRBLOCK | Bytecode::IRBLOCKR => {
-            node.as_any()
-                .downcast_ref::<IRNodeArray>()
-                .map(|arr| arr.subs.iter().map(|s| stmt_walk_count(&**s)).sum())
-                .unwrap_or(0)
-        }
+        Bytecode::IRLIST | Bytecode::IRBLOCK | Bytecode::IRBLOCKR => node
+            .as_any()
+            .downcast_ref::<IRNodeArray>()
+            .map(|arr| arr.subs.iter().map(|s| stmt_walk_count(&**s)).sum())
+            .unwrap_or(0),
         Bytecode::IRIF => match node.as_any().downcast_ref::<IRNodeTriple>() {
             Some(n) => stmt_walk_count(&*n.suby) + stmt_walk_count(&*n.subz),
             None => 0,
@@ -454,12 +535,12 @@ pub(crate) fn mark_cond_reads(node: &dyn IRNode, cond_read: &mut Vec<bool>) {
         return;
     }
     // T9: XLG's lhs slot read is not a child node
-    if let Ok(Bytecode::XLG) = Bytecode::try_from_u8(node.bytecode()) {
-        if let Some(p) = node.as_any().downcast_ref::<IRNodeParam1Single>() {
-            let s = decode_local_logic_mark(p.para).1 as usize;
-            if cond_read.len() > s {
-                cond_read[s] = true;
-            }
+    if let Ok(Bytecode::XLG) = Bytecode::try_from_u8(node.bytecode())
+        && let Some(p) = node.as_any().downcast_ref::<IRNodeParam1Single>()
+    {
+        let s = decode_local_logic_mark(p.para).1 as usize;
+        if cond_read.len() > s {
+            cond_read[s] = true;
         }
     }
     for c in children(node) {
@@ -484,7 +565,12 @@ pub(crate) struct StmtCfg {
 impl StmtCfg {
     /// `spans` = `WebWalk::while_spans` (header idx, last body idx);
     /// `ifrs` = (hdr, t_hi, e_hi); `brk_cont` = (stmt, span idx, is_break).
-    pub(crate) fn new(n: usize, spans: &[(usize, usize)], ifrs: &[(usize, usize, usize)], brk_cont: &[(usize, usize, bool)]) -> Self {
+    pub(crate) fn new(
+        n: usize,
+        spans: &[(usize, usize)],
+        ifrs: &[(usize, usize, usize)],
+        brk_cont: &[(usize, usize, bool)],
+    ) -> Self {
         // The landing resolver: the real statement-level landing of a
         // fallthrough that leaves a construct at virtual position q, where
         // the leaving construct's tail is `from`. Innermost-first over the
@@ -513,10 +599,10 @@ impl StmtCfg {
                         }
                     }
                 }
-                if let Some((a, b)) = innermost_loop {
-                    if q > b {
-                        return a; // enclosing body completes → backedge
-                    }
+                if let Some((a, b)) = innermost_loop
+                    && q > b
+                {
+                    return a; // enclosing body completes → backedge
                 }
                 let mut innermost_if: Option<(usize, usize, usize, usize)> = None;
                 for (k, &(hdr, t_hi, e_hi)) in ifrs.iter().enumerate() {
@@ -549,8 +635,8 @@ impl StmtCfg {
         // arm when it consumed statements, else jump straight to the join
         // (an arm that emitted nothing is skipped, not entered)
         for (k, &(hdr, t_hi, e_hi)) in ifrs.iter().enumerate() {
-            let then_arm = t_hi >= hdr + 1;
-            let else_arm = e_hi >= t_hi + 1;
+            let then_arm = t_hi > hdr;
+            let else_arm = e_hi > t_hi;
             let join = land(e_hi + 1, e_hi, spans, ifrs, &mut vec![(b'I', k)]);
             let te = if then_arm { hdr + 1 } else { join };
             let fe = if else_arm { t_hi + 1 } else { join };
@@ -655,7 +741,13 @@ pub(crate) fn cfg_live(cfg: &StmtCfg, evs: &[Ev], n: usize) -> Vec<bool> {
 /// register to the loop end. `init` (carries the entry zero from the
 /// prologue) is likewise exact: `live[1]` — only when some path reaches a
 /// read without passing any write does the entry zero matter.
-pub(crate) fn build_segments(evs: &[Ev], within: &WebWalk, cfg: &StmtCfg, n: usize, cond_read: bool) -> Vec<Seg> {
+pub(crate) fn build_segments(
+    evs: &[Ev],
+    within: &WebWalk,
+    cfg: &StmtCfg,
+    n: usize,
+    cond_read: bool,
+) -> Vec<Seg> {
     if evs.is_empty() {
         return Vec::new();
     }
@@ -667,15 +759,14 @@ pub(crate) fn build_segments(evs: &[Ev], within: &WebWalk, cfg: &StmtCfg, n: usi
     // (evaluation precedes the store), so a boundary read belongs to the
     // PREVIOUS segment: segment k spans writes w_k..w_{k+1} with reads in
     // (w_k, w_{k+1}]
-    let can_split = !cond_read
-        && wu.len() >= 2 && {
-            let r0 = evs[wu[0]].region;
-            wu.iter().all(|&p| evs[p].region == r0)
-                && evs.iter().all(|e| {
-                    !matches!(e.kind, EvKind::Read)
-                        || e.idx <= evs[wu[0]].idx
-                        || within.region_within(e.region, r0)
-                })
+    let can_split = !cond_read && wu.len() >= 2 && {
+        let r0 = evs[wu[0]].region;
+        wu.iter().all(|&p| evs[p].region == r0)
+            && evs.iter().all(|e| {
+                !matches!(e.kind, EvKind::Read)
+                    || e.idx <= evs[wu[0]].idx
+                    || within.region_within(e.region, r0)
+            })
     };
     let mut segs: Vec<Seg> = Vec::new();
     if can_split {
@@ -684,38 +775,45 @@ pub(crate) fn build_segments(evs: &[Ev], within: &WebWalk, cfg: &StmtCfg, n: usi
         // write, plus reads AT it (they evaluate first and see the older
         // value). Its end additionally covers every cfg-live statement up
         // to w1 — the entry/earlier value flowing to its readers.
-        let init_mapped =
-            |e: &Ev| e.idx < w1 || (e.idx == w1 && matches!(e.kind, EvKind::Read));
-        if evs.iter().any(|e| init_mapped(e)) {
+        let init_mapped = |e: &Ev| e.idx < w1 || (e.idx == w1 && matches!(e.kind, EvKind::Read));
+        if evs.iter().any(&init_mapped) {
             let mut end = 0usize;
             for e in evs.iter().filter(|e| init_mapped(e)) {
                 end = end.max(e.idx);
             }
-            for p in 1..=w1 {
-                if live[p] {
-                    end = end.max(p);
+            for (i, &l) in live[1..=w1].iter().enumerate() {
+                if l {
+                    end = end.max(i + 1);
                 }
             }
-            segs.push(Seg { start: evs[0].idx, end, init: live[1] });
+            segs.push(Seg {
+                start: evs[0].idx,
+                end,
+                init: live[1],
+            });
         }
         for (i, &p) in wu.iter().enumerate() {
             let start = evs[p].idx;
             let next_w = wu.get(i + 1).map(|&q| evs[q].idx);
             let mapped = |e: &Ev| match e.kind {
-                EvKind::Read => e.idx > start && next_w.map_or(true, |nw| e.idx <= nw),
-                _ => e.idx >= start && next_w.map_or(true, |nw| e.idx < nw),
+                EvKind::Read => e.idx > start && next_w.is_none_or(|nw| e.idx <= nw),
+                _ => e.idx >= start && next_w.is_none_or(|nw| e.idx < nw),
             };
             let mut end = start;
             for e in evs.iter().filter(|e| mapped(e)) {
                 end = end.max(e.idx);
             }
             let hi = next_w.unwrap_or(n);
-            for q in start + 1..=hi {
-                if live[q] {
-                    end = end.max(q);
+            for (i, &l) in live[start + 1..=hi].iter().enumerate() {
+                if l {
+                    end = end.max(start + 1 + i);
                 }
             }
-            segs.push(Seg { start, end, init: false });
+            segs.push(Seg {
+                start,
+                end,
+                init: false,
+            });
         }
         return segs;
     }
@@ -724,12 +822,16 @@ pub(crate) fn build_segments(evs: &[Ev], within: &WebWalk, cfg: &StmtCfg, n: usi
     for e in evs {
         end = end.max(e.idx);
     }
-    for p in 1..=n {
-        if live[p] {
-            end = end.max(p);
+    for (i, &l) in live[1..=n].iter().enumerate() {
+        if l {
+            end = end.max(i + 1);
         }
     }
-    segs.push(Seg { start: evs[0].idx, end, init: live[1] });
+    segs.push(Seg {
+        start: evs[0].idx,
+        end,
+        init: live[1],
+    });
     segs
 }
 
@@ -769,8 +871,12 @@ pub(crate) fn is_plain_int_literal(node: &dyn IRNode) -> bool {
     }
     matches!(
         Bytecode::try_from_u8(node.bytecode()),
-        Ok(Bytecode::P0) | Ok(Bytecode::P1) | Ok(Bytecode::P2) | Ok(Bytecode::P3)
-            | Ok(Bytecode::PU8) | Ok(Bytecode::PU16)
+        Ok(Bytecode::P0)
+            | Ok(Bytecode::P1)
+            | Ok(Bytecode::P2)
+            | Ok(Bytecode::P3)
+            | Ok(Bytecode::PU8)
+            | Ok(Bytecode::PU16)
     )
 }
 
@@ -789,10 +895,12 @@ pub(crate) fn is_zero_byte_stmt(node: &dyn IRNode) -> bool {
     if matches!(op, Bytecode::NOP | Bytecode::ALLOC) {
         return true;
     }
-    if matches!(op, Bytecode::IRLIST | Bytecode::IRBLOCK | Bytecode::IRBLOCKR) {
-        if let Some(arr) = node.as_any().downcast_ref::<IRNodeArray>() {
-            return arr.subs.iter().all(|n| is_zero_byte_stmt(&**n));
-        }
+    if matches!(
+        op,
+        Bytecode::IRLIST | Bytecode::IRBLOCK | Bytecode::IRBLOCKR
+    ) && let Some(arr) = node.as_any().downcast_ref::<IRNodeArray>()
+    {
+        return arr.subs.iter().all(|n| is_zero_byte_stmt(&**n));
     }
     false
 }
@@ -812,17 +920,23 @@ pub(crate) fn ends_in_unconditional_jump(node: &dyn IRNode) -> bool {
         };
         if matches!(
             op,
-            Bytecode::RET | Bytecode::END | Bytecode::ABT | Bytecode::ERR | Bytecode::IRBREAK | Bytecode::IRCONTINUE
+            Bytecode::RET
+                | Bytecode::END
+                | Bytecode::ABT
+                | Bytecode::ERR
+                | Bytecode::IRBREAK
+                | Bytecode::IRCONTINUE
         ) {
             return true;
         }
-        if matches!(op, Bytecode::IRLIST | Bytecode::IRBLOCK | Bytecode::IRBLOCKR) {
-            if let Some(arr) = n.as_any().downcast_ref::<IRNodeArray>() {
-                if let Some(last) = arr.subs.last() {
-                    n = &**last;
-                    continue;
-                }
-            }
+        if matches!(
+            op,
+            Bytecode::IRLIST | Bytecode::IRBLOCK | Bytecode::IRBLOCKR
+        ) && let Some(arr) = n.as_any().downcast_ref::<IRNodeArray>()
+            && let Some(last) = arr.subs.last()
+        {
+            n = &**last;
+            continue;
         }
         return false;
     }
@@ -852,7 +966,12 @@ pub(crate) fn merge_spans(mut v: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 /// register only when its live range avoids every busy interval.
 pub(crate) type BankCand = (u8, Vec<(usize, usize)>);
 
-pub(crate) fn allocate_bank(mut within: WebWalk, counts: &[usize], regs: Vec<BankCand>, skip: &[bool]) -> WebPlan {
+pub(crate) fn allocate_bank(
+    mut within: WebWalk,
+    counts: &[usize],
+    regs: Vec<BankCand>,
+    skip: &[bool],
+) -> WebPlan {
     let nslots = within.slot.len();
     if diag_env_enabled("RV64_EV_DEBUG") {
         for s in 0..nslots {
@@ -860,7 +979,17 @@ pub(crate) fn allocate_bank(mut within: WebWalk, counts: &[usize], regs: Vec<Ban
             if !evs.is_empty() {
                 let idxs: Vec<String> = evs
                     .iter()
-                    .map(|e| format!("{}{}", e.idx, match e.kind { EvKind::Read => "r", EvKind::WriteU => "W", EvKind::WriteC => "w" }))
+                    .map(|e| {
+                        format!(
+                            "{}{}",
+                            e.idx,
+                            match e.kind {
+                                EvKind::Read => "r",
+                                EvKind::WriteU => "W",
+                                EvKind::WriteC => "w",
+                            }
+                        )
+                    })
                     .collect();
                 println!("  ev slot {s}: {}", idxs.join(" "));
             }
@@ -955,8 +1084,7 @@ pub(crate) fn allocate_bank(mut within: WebWalk, counts: &[usize], regs: Vec<Ban
         let mut failed: Vec<usize> = Vec::new();
         let mut slot_placed = vec![false; nslots];
         let mut evicted: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        let mut fail_why: std::collections::HashMap<usize, String> =
-            std::collections::HashMap::new();
+        let fail_why: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
         for (uidx, u) in units.iter().enumerate() {
             if evicted.contains(&uidx) {
                 continue;
@@ -1055,7 +1183,11 @@ pub(crate) fn allocate_bank(mut within: WebWalk, counts: &[usize], regs: Vec<Ban
                             blockers.push(uu);
                         }
                     }
-                    if regs[r].1.iter().any(|&(b0, b1)| b0 <= u.end && u.start <= b1) {
+                    if regs[r]
+                        .1
+                        .iter()
+                        .any(|&(b0, b1)| b0 <= u.end && u.start <= b1)
+                    {
                         ok = false;
                     }
                     if !ok {
@@ -1163,11 +1295,15 @@ pub(crate) fn allocate_bank(mut within: WebWalk, counts: &[usize], regs: Vec<Ban
                     println!("  bank-FAIL {}", fail_why[&s]);
                 }
                 for (ri, (r, busy)) in regs.iter().enumerate() {
-                    let spans: Vec<String> =
-                        busy.iter().map(|&(b0, b1)| format!("[{b0},{b1}]")).collect();
+                    let spans: Vec<String> = busy
+                        .iter()
+                        .map(|&(b0, b1)| format!("[{b0},{b1}]"))
+                        .collect();
                     let occ: Vec<String> = assigned[ri]
                         .iter()
-                        .map(|&(_, uu)| format!("s{}[{},{}]", units[uu].slot, units[uu].start, units[uu].end))
+                        .map(|&(_, uu)| {
+                            format!("s{}[{},{}]", units[uu].slot, units[uu].start, units[uu].end)
+                        })
                         .collect();
                     println!(
                         "  bank-reg x{} busy={} occ={}",
@@ -1194,14 +1330,7 @@ pub(crate) fn allocate_bank(mut within: WebWalk, counts: &[usize], regs: Vec<Ban
         for s in 0..nslots {
             let sg: Vec<String> = segs[s]
                 .iter()
-                .map(|g| {
-                    format!(
-                        "[{},{}]{}",
-                        g.start,
-                        g.end,
-                        if g.init { "i" } else { "" }
-                    )
-                })
+                .map(|g| format!("[{},{}]{}", g.start, g.end, if g.init { "i" } else { "" }))
                 .collect();
             let hm: Vec<String> = homes[s]
                 .iter()
@@ -1223,14 +1352,24 @@ pub(crate) fn allocate_bank(mut within: WebWalk, counts: &[usize], regs: Vec<Ban
                 Some(BankKind::Bytes) => "BYTES",
                 _ => "frame",
             };
-            println!("  seg slot {s} {kind}: {} homes={}", sg.join(" "), hm.join(" "));
+            println!(
+                "  seg slot {s} {kind}: {} homes={}",
+                sg.join(" "),
+                hm.join(" ")
+            );
         }
     }
     let mut init_zero = vec![false; nslots];
     for (s, sg) in segs.iter().enumerate() {
         init_zero[s] = sg.first().map(|x| x.init).unwrap_or(false);
     }
-    WebPlan { banked, homes, init_zero, segs_debug: segs, no_split_debug: within.cond_read.clone() }
+    WebPlan {
+        banked,
+        homes,
+        init_zero,
+        segs_debug: segs,
+        no_split_debug: within.cond_read.clone(),
+    }
 }
 
 /// Compute the whole promotion plan for a body: event walk + segments +
@@ -1290,24 +1429,28 @@ pub(crate) fn count_literal_sites(nodes: &[Box<dyn IRNode>]) -> usize {
         match op {
             PBUF | PBUFL | PNBUF => *count += 1,
             PUT => {
-                if let Some(p) = n.as_any().downcast_ref::<IRNodeParam1Single>() {
-                    if bytes_literal(&*p.subx).is_some() {
-                        *count += 1;
-                    }
+                if let Some(p) = n.as_any().downcast_ref::<IRNodeParam1Single>()
+                    && bytes_literal(&*p.subx).is_some()
+                {
+                    *count += 1;
                 }
             }
             CBYTES => {
-                if let Some(single) = n.as_any().downcast_ref::<IRNodeSingle>() {
-                    if crate::lang::ir_literal_value(&*single.subx).ok().flatten().is_some() {
-                        *count += 1;
-                    }
+                if let Some(single) = n.as_any().downcast_ref::<IRNodeSingle>()
+                    && crate::lang::ir_literal_value(&*single.subx)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    *count += 1;
                 }
             }
             CAT => {
-                if let Some(d) = n.as_any().downcast_ref::<IRNodeDouble>() {
-                    if bytes_literal(&*d.subx).is_some() && bytes_literal(&*d.suby).is_some() {
-                        *count += 1;
-                    }
+                if let Some(d) = n.as_any().downcast_ref::<IRNodeDouble>()
+                    && bytes_literal(&*d.subx).is_some()
+                    && bytes_literal(&*d.suby).is_some()
+                {
+                    *count += 1;
                 }
             }
             CU8 | CU16 | CU32 | CU64 | CU128 => {
@@ -1323,26 +1466,26 @@ pub(crate) fn count_literal_sites(nodes: &[Box<dyn IRNode>]) -> usize {
                 // nested `x as u64 as u32` chains; a fold that misses (non-
                 // literal or errored cast operand) keeps the runtime path,
                 // where the children do evaluate and may pool.
-                if let Ok(Some(v)) = crate::lang::ir_literal_value(n) {
-                    if let Ok(x) = v.extract_u128() {
-                        if matches!(op, CU128) {
-                            if x & u64::MAX as u128 > 0xFFFF {
-                                *count += 1;
-                            }
-                            if x >> 64 > 0xFFFF {
-                                *count += 1;
-                            }
-                            return;
+                if let Ok(Some(v)) = crate::lang::ir_literal_value(n)
+                    && let Ok(x) = v.extract_u128()
+                {
+                    if matches!(op, CU128) {
+                        if x & u64::MAX as u128 > 0xFFFF {
+                            *count += 1;
                         }
-                        // CU8-CU64 fold only u64-range values (the eval.rs
-                        // gate); the overflow face is a compile error
-                        // downstream, so its count never matters
-                        if x <= u64::MAX as u128 {
-                            if x > 0xFFFF {
-                                *count += 1;
-                            }
-                            return;
+                        if x >> 64 > 0xFFFF {
+                            *count += 1;
                         }
+                        return;
+                    }
+                    // CU8-CU64 fold only u64-range values (the eval.rs
+                    // gate); the overflow face is a compile error
+                    // downstream, so its count never matters
+                    if x <= u64::MAX as u128 {
+                        if x > 0xFFFF {
+                            *count += 1;
+                        }
+                        return;
                     }
                 }
             }
@@ -1374,9 +1517,10 @@ pub(crate) fn slot_use_counts(nodes: &[Box<dyn IRNode>]) -> (Vec<usize>, Vec<usi
         match op {
             GET | GET0 | GET1 | GET2 | GET3 => {
                 let idx = match op {
-                    GET => {
-                        n.as_any().downcast_ref::<IRNodeParam1>().map(|p| p.para as usize)
-                    }
+                    GET => n
+                        .as_any()
+                        .downcast_ref::<IRNodeParam1>()
+                        .map(|p| p.para as usize),
                     GET0 => Some(0),
                     GET1 => Some(1),
                     GET2 => Some(2),
@@ -1416,10 +1560,9 @@ pub(crate) fn slot_use_counts(nodes: &[Box<dyn IRNode>]) -> (Vec<usize>, Vec<usi
             // way, like XOP (the children walk below still counts the
             // value subtree's own reads)
             IRLIST
-                if n
-                    .as_any()
+                if n.as_any()
                     .downcast_ref::<IRNodeArray>()
-                    .map(|a| local_compound_assign_parts(&*a).is_some())
+                    .map(|a| local_compound_assign_parts(a).is_some())
                     .unwrap_or(false) =>
             {
                 let (_, idx, _) = local_compound_assign_parts(n).unwrap();
@@ -1456,11 +1599,9 @@ pub(crate) fn slot_get_index(node: &dyn IRNode) -> Option<u8> {
         Bytecode::GET3 => Some(3),
         // T11: a constant-index local_x(i) IS a GET i for every slot-aware
         // walk (web reads, pair slot-touch, loop-carried marks)
-        Bytecode::GETX => local_x_slot_index(
-            &*node.as_any().downcast_ref::<IRNodeSingle>()?.subx,
-            "GETX",
-        )
-        .ok(),
+        Bytecode::GETX => {
+            local_x_slot_index(&*node.as_any().downcast_ref::<IRNodeSingle>()?.subx, "GETX").ok()
+        }
         _ => None,
     }
 }
@@ -1484,7 +1625,7 @@ pub(crate) fn local_x_slot_index(idx_node: &dyn IRNode, op: &str) -> Ret<u8> {
             return errf!(
                 "rv64 lower: opcode {op} is outside the translatable kernel subset \
                  (the local index must be a u16 literal)"
-            )
+            );
         }
     };
     if n > u16::MAX as u128 {
@@ -1567,7 +1708,11 @@ pub(crate) fn match_sel_arm(node: &dyn IRNode) -> Option<(u8, u8, SelArm)> {
 /// True when the statement before a chain (skipping zero-byte statements)
 /// is an unconditional `PUT slot D` — the default value D that table holes
 /// must reproduce (nothing else writes the slot between D and the chain).
-pub(crate) fn default_predecessor(subs: &[Box<dyn IRNode>], run_start: usize, slot: u8) -> Option<u64> {
+pub(crate) fn default_predecessor(
+    subs: &[Box<dyn IRNode>],
+    run_start: usize,
+    slot: u8,
+) -> Option<u64> {
     let mut i = run_start;
     while i > 0 {
         i -= 1;

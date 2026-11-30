@@ -6,6 +6,16 @@ use syn::{
     parse::Parser, parse_macro_input, spanned::Spanned,
 };
 
+/// Parsed `codec` attribute: (class, blob flag, validate flag), optional
+/// validate predicate tokens, optional audit class name.
+type CodecAttrParts = (
+    String,
+    bool,
+    bool,
+    Option<proc_macro2::TokenStream>,
+    Option<String>,
+);
+
 #[derive(Clone)]
 enum TransferPayloadSpec {
     Hac(syn::Expr),
@@ -498,10 +508,10 @@ fn parse_raw_value(input: syn::parse::ParseStream) -> syn::Result<proc_macro2::T
         let mut rest = *cursor;
         let mut out = proc_macro2::TokenStream::new();
         while let Some((tt, next)) = rest.token_tree() {
-            if let proc_macro2::TokenTree::Punct(p) = &tt {
-                if p.as_char() == ',' {
-                    break;
-                }
+            if let proc_macro2::TokenTree::Punct(p) = &tt
+                && p.as_char() == ','
+            {
+                break;
             }
             out.extend(std::iter::once(tt));
             rest = next;
@@ -972,15 +982,7 @@ fn expand_transfer(spec: &TransferSpec) -> syn::Result<proc_macro2::TokenStream>
 }
 
 /// Parse the `#[action_codec(...)]` helper attribute (audit class + blob/code flags).
-fn parse_action_codec_attr(
-    input: &DeriveInput,
-) -> syn::Result<(
-    String,
-    bool,
-    bool,
-    Option<proc_macro2::TokenStream>,
-    Option<String>,
-)> {
+fn parse_action_codec_attr(input: &DeriveInput) -> syn::Result<CodecAttrParts> {
     let mut audit_class: Option<String> = None;
     let mut blob = false;
     let mut has_code = false;

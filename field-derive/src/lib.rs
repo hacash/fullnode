@@ -159,13 +159,13 @@ fn expand_field_codec(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         });
     }
 
-    if let Some((optional_field, _)) = &args.optional {
-        if !named.iter().any(|f| f.ident == *optional_field) {
-            return Err(syn::Error::new(
-                optional_field.span(),
-                format!("optional field `{optional_field}` is not a member of {name}"),
-            ));
-        }
+    if let Some((optional_field, _)) = &args.optional
+        && !named.iter().any(|f| f.ident == *optional_field)
+    {
+        return Err(syn::Error::new(
+            optional_field.span(),
+            format!("optional field `{optional_field}` is not a member of {name}"),
+        ));
     }
 
     let json = expand_json(&name, &named, &args);

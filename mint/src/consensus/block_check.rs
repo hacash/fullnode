@@ -21,7 +21,7 @@ pub fn check_tx(bidding: &DiamondBidding, view: &dyn ChainView, txp: &TxPkg) -> 
     let Some(diamintact) = pickout_diamond_mint_action(txr) else {
         return Ok(());
     };
-    if next_hei % 5 == 0 {
+    if next_hei.is_multiple_of(5) {
         return errf!("diamond mint transaction cannot be submitted after height ending in 4 or 9");
     }
     check_diamond_mint_minimum_bidding_fee(next_hei, txr, &diamintact)?;

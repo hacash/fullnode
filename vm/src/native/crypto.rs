@@ -20,7 +20,7 @@ fn hash_pair(kind: u8, a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
 }
 
 fn nodes(bytes: &[u8], label: &str, cty: NativeFunc) -> VmrtRes<Vec<[u8; 32]>> {
-    if bytes.len() % 32 != 0 {
+    if !bytes.len().is_multiple_of(32) {
         return itr_err_fmt!(
             NativeFuncError,
             "{} {} length must be a multiple of 32",
@@ -180,6 +180,9 @@ pub(crate) fn bitmap_find(_: NativeFnEnv<'_>, argv: Value) -> VmrtRes<Value> {
     if start < end {
         let first_byte = (start / 8) as usize;
         let last_byte = ((end - 1) / 8) as usize;
+        // byte_at is both the bitmap index and the bit-offset base of this
+        // byte; numeric role makes an iterator form less faithful.
+        #[allow(clippy::needless_range_loop)]
         for byte_at in first_byte..=last_byte {
             let byte_start = (byte_at as u64) * 8;
             let lo = start.saturating_sub(byte_start).min(8) as u8;
@@ -780,9 +783,9 @@ mod tests {
     #[test]
     fn p256_verify_reduces_verification_point_x_mod_order() {
         use p256::elliptic_curve::{
+            PrimeField,
             group::Group,
             sec1::{FromEncodedPoint, ToEncodedPoint},
-            PrimeField,
         };
         use p256::{AffinePoint, EncodedPoint, FieldBytes, ProjectivePoint, Scalar};
 

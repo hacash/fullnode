@@ -1,11 +1,11 @@
 use super::super::*;
 
 impl<'a> Lower<'a> {
-
     /// FIN2 lowering (div_* / sqrt_mul_* / quantize_* / sat_add /
     /// sat_sub — instruction.rs fin2_checked).
     pub(crate) fn emit_fin2(&mut self, n: &IRNodeParam1Double) -> Ret<()> {
-        let spec = fin_spec_lookup(Bytecode::FIN2, n.para).map_err(|e| format!("rv64 lower: {e}"))?;
+        let spec =
+            fin_spec_lookup(Bytecode::FIN2, n.para).map_err(|e| format!("rv64 lower: {e}"))?;
         let wx = self.fin_arg_width(self.int_width(&*n.subx), spec.name)?;
         let wy = self.fin_arg_width(self.int_width(&*n.suby), spec.name)?;
         let w = wx.max(wy);
@@ -421,8 +421,8 @@ impl<'a> Lower<'a> {
     /// Square-and-multiply over y's bits (the interpreter's loop shape —
     /// ~log2(y) iterations, each one mul_wide + divmod + HalfUp).
     pub(crate) fn emit_finpow3(&mut self, n: &IRNodeParam1Triple) -> Ret<()> {
-        let spec = fin_spec_lookup(Bytecode::FINPOW3, n.para)
-            .map_err(|e| format!("rv64 lower: {e}"))?;
+        let spec =
+            fin_spec_lookup(Bytecode::FINPOW3, n.para).map_err(|e| format!("rv64 lower: {e}"))?;
         if spec.kernel != FinKernel::RPow {
             return errf!(
                 "rv64 lower: fin kernel {} is outside the translatable kernel subset",
@@ -433,7 +433,11 @@ impl<'a> Lower<'a> {
         let wy = self.fin_arg_width(self.int_width(&*n.suby), spec.name)?;
         let wz = self.fin_arg_width(self.int_width(&*n.subz), spec.name)?;
         let w = wx.max(wy).max(wz);
-        let (lx, ly, lz) = (self.nil_val(&*n.subx), self.nil_val(&*n.suby), self.nil_val(&*n.subz));
+        let (lx, ly, lz) = (
+            self.nil_val(&*n.subx),
+            self.nil_val(&*n.suby),
+            self.nil_val(&*n.subz),
+        );
         self.fin_stage_args(
             &[(&*n.subx, wx), (&*n.suby, wy), (&*n.subz, wz)],
             lx || ly || lz,
@@ -580,7 +584,11 @@ impl<'a> Lower<'a> {
         let wy = self.fin_arg_width(self.int_width(&*n.suby), spec.name)?;
         let wz = self.fin_arg_width(self.int_width(&*n.subz), spec.name)?;
         let _ = (wx, wy, wz); // per-operand staging widths only (Bool result)
-        let (lx, ly, lz) = (self.nil_val(&*n.subx), self.nil_val(&*n.suby), self.nil_val(&*n.subz));
+        let (lx, ly, lz) = (
+            self.nil_val(&*n.subx),
+            self.nil_val(&*n.suby),
+            self.nil_val(&*n.subz),
+        );
         self.eval_fin_arg(&*n.subx, Some(wx))?;
         self.eval_fin_arg(&*n.suby, Some(wy))?;
         self.eval_fin_arg(&*n.subz, Some(wz))?;
@@ -607,15 +615,21 @@ impl<'a> Lower<'a> {
         self.asm.mv(t1, y.1);
         self.emit_u128_sub(t0, t1, x.0, x.1);
         self.place(l_join);
-        // Release the staged entries top-down: the diff pair (its registers
-        // keep the value), then z/y/x (registers likewise; the final compare
-        // still reads z, which no later allocation clobbers at vregs[4..5]).
+        // Final compare runs BEFORE releasing the staged operands: d LE z is
+        // computed into the fixed scratch a0 while every input pair is still
+        // live on the stack, then the boolean moves into the freshly pushed
+        // result slot. The previous shape compared AFTER popping x/y/z and
+        // relied on their pool registers surviving reclamation — layout
+        // sensitive (a deeper surrounding expression could hand those slots
+        // to intermediate values and flip the verdict).
+        self.emit_u128_cmp(Bytecode::LE, self.a0, (t0, t1), z);
+        // Release the staged entries top-down: the diff pair, then z, y, x.
         let _ = self.fin_pop_pair(); // the diff pair
         let _ = self.fin_pop_pair(); // z
         let _ = self.fin_pop_pair(); // y
         let _ = self.fin_pop_pair(); // x
         let d = self.push_vreg();
-        self.emit_u128_cmp(Bytecode::LE, d, (t0, t1), z);
+        self.asm.mv(d, self.a0);
         Ok(())
     }
 
@@ -747,7 +761,11 @@ impl<'a> Lower<'a> {
         // every other FIN3 kernel casts back to the three-way common width.
         let mad = spec.kernel == FinKernel::U64Mad;
         let w = if mad { wx } else { wx.max(wy).max(wz) };
-        let (lx, ly, lz) = (self.nil_val(&*n.subx), self.nil_val(&*n.suby), self.nil_val(&*n.subz));
+        let (lx, ly, lz) = (
+            self.nil_val(&*n.subx),
+            self.nil_val(&*n.suby),
+            self.nil_val(&*n.subz),
+        );
         self.fin_stage_args(
             &[(&*n.subx, wx), (&*n.suby, wy), (&*n.subz, wz)],
             lx || ly || lz,
@@ -893,7 +911,11 @@ impl<'a> Lower<'a> {
                     let q = self.fin_pair_at(base + 2);
                     let r = self.fin_pair_at(base + 4);
                     self.emit_u128_round_quot(
-                        if ceil { FinRoundPolicy::Ceil } else { FinRoundPolicy::Floor },
+                        if ceil {
+                            FinRoundPolicy::Ceil
+                        } else {
+                            FinRoundPolicy::Floor
+                        },
                         q,
                         r,
                         (d0, d1),
@@ -1035,15 +1057,7 @@ impl<'a> Lower<'a> {
                     let rh = loc_reg(*self.vstack.get(base + 4).expect("fin rh entry"));
                     // Floor/Ceil only — the policy tail never reads d/dh
                     // (the FINA/FINB parks hold the true divisor)
-                    self.emit_u129_round_quot(
-                        spec.round_or_exact(),
-                        q,
-                        r,
-                        rh,
-                        z,
-                        t0,
-                        None,
-                    )?;
+                    self.emit_u129_round_quot(spec.round_or_exact(), q, r, rh, z, t0, None)?;
                     let _ = self.pop_reg(); // rh (single entry)
                     let _ = self.fin_pop_pair(); // r
                     let (q0, q1) = self.fin_pop_pair();

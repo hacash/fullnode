@@ -78,8 +78,7 @@ pub fn sandbox_call(ctx: &mut dyn Context, spec: SandboxSpec) -> Ret<SandboxResu
     let params = *ctx.services().vm_params()?;
     let (_tx_gas_max, gas_budget) = resolve_sandbox_gas(&spec, &params)?;
     let codes = build_call_codes(&spec.function, &spec.args)?;
-    verify_bytecodes_with_registry(&codes, ctx.services().as_ref())
-        .map_err(|e| sys::Error::from(e))?;
+    verify_bytecodes_with_registry(&codes, ctx.services().as_ref()).map_err(sys::Error::from)?;
     let caller = spec.caller.unwrap_or_else(|| ctx.tx().main());
     hac_add(ctx, &caller, &Amount::unit232(SANDBOX_FUND_232))?;
     ctx.gas_initialize(gas_budget)?;
@@ -254,7 +253,7 @@ fn append_push_bytes_code(codes: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 fn parse_one_param(t: &str, v: &str) -> Ret<Value> {
-    let ty = ValueTy::from_name(t).map_err(sys::Error::from)?;
+    let ty = ValueTy::from_name(t)?;
     Ok(match ty {
         ValueTy::Nil => Value::Nil,
         ValueTy::Bool => match v {

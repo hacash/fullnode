@@ -1,13 +1,13 @@
 use base58check::ToBase58Check;
 #[cfg(not(feature = "secp-static-context"))]
 use libsecp256k1::curve::{ECMultContext, ECMultGenContext};
-use libsecp256k1::{util, Message, PublicKey, RecoveryId, SecretKey, Signature};
+use libsecp256k1::{Message, PublicKey, RecoveryId, SecretKey, Signature, util};
 use ripemd::Ripemd160;
 use sha2::{Digest, Sha256};
 #[cfg(not(feature = "secp-static-context"))]
 use std::sync::OnceLock;
 
-use crate::{errf, Rerr, Ret};
+use crate::{Rerr, Ret, errf};
 
 const ADDRESS_SIZE: usize = 21;
 const PRIVATE_SIZE: usize = 32;
@@ -67,13 +67,13 @@ fn recover_impl(
 #[cfg(not(feature = "secp-static-context"))]
 fn ecmult_ctx() -> &'static ECMultContext {
     static CTX: OnceLock<Box<ECMultContext>> = OnceLock::new();
-    &**CTX.get_or_init(ECMultContext::new_boxed)
+    CTX.get_or_init(ECMultContext::new_boxed)
 }
 
 #[cfg(not(feature = "secp-static-context"))]
 fn ecmult_gen_ctx() -> &'static ECMultGenContext {
     static CTX: OnceLock<Box<ECMultGenContext>> = OnceLock::new();
-    &**CTX.get_or_init(ECMultGenContext::new_boxed)
+    CTX.get_or_init(ECMultGenContext::new_boxed)
 }
 
 #[derive(Clone, PartialEq)]
@@ -124,14 +124,13 @@ impl Account {
     }
 
     pub fn create_by(pass: &str) -> Ret<Account> {
-        if pass.len() == PRIVATE_SIZE * 2 {
-            if let Ok(bts) = hex::decode(pass) {
-                if bts.len() == PRIVATE_SIZE {
-                    let mut key = [0u8; PRIVATE_SIZE];
-                    key.copy_from_slice(&bts);
-                    return Account::create_by_secret_key_value(key);
-                }
-            }
+        if pass.len() == PRIVATE_SIZE * 2
+            && let Ok(bts) = hex::decode(pass)
+            && bts.len() == PRIVATE_SIZE
+        {
+            let mut key = [0u8; PRIVATE_SIZE];
+            key.copy_from_slice(&bts);
+            return Account::create_by_secret_key_value(key);
         }
         Account::create_by_password(pass)
     }
@@ -194,10 +193,10 @@ impl Account {
     }
 
     pub fn verify_signature(msg: &[u8; 32], publickey: &[u8; 33], signature: &[u8; 64]) -> bool {
-        if let Ok(pubkey) = PublicKey::parse_compressed(publickey) {
-            if let Ok(sigobj) = Signature::parse_standard(signature) {
-                return verify_impl(&Message::parse(msg), &sigobj, &pubkey);
-            }
+        if let Ok(pubkey) = PublicKey::parse_compressed(publickey)
+            && let Ok(sigobj) = Signature::parse_standard(signature)
+        {
+            return verify_impl(&Message::parse(msg), &sigobj, &pubkey);
         }
         false
     }

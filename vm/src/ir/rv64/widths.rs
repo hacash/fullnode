@@ -1,6 +1,5 @@
 use super::*;
 
-
 /// Extract a bytes literal from a node (PBUF/PBUFL payload, PNBUF → empty).
 pub(crate) fn bytes_literal(node: &dyn IRNode) -> Option<Vec<u8>> {
     if let Some(leaf) = node.as_any().downcast_ref::<IRNodeLeaf>() {
@@ -49,7 +48,12 @@ pub(crate) fn widen2(a: Option<u32>, b: Option<u32>) -> Option<u32> {
 /// as None (no static width — the `as bytes` consumer rejects, arithmetic
 /// keeps the legacy uniform-u64 behavior via the None/1 → 64 fallback).
 /// Nil-guarded slots fault 71 before any width question matters.
-pub(crate) fn node_int_width(node: &dyn IRNode, slot: &[SlotTy], slotw: &[Option<u32>], ew: &[u32]) -> Option<u32> {
+pub(crate) fn node_int_width(
+    node: &dyn IRNode,
+    slot: &[SlotTy],
+    slotw: &[Option<u32>],
+    ew: &[u32],
+) -> Option<u32> {
     node_int_width_with(node, slot, &slot_width_lookup(slot, slotw, ew))
 }
 
@@ -119,31 +123,28 @@ pub(crate) fn body_needs_divmod(
                 Bytecode::XOP => {
                     if let Some(p) = n.as_any().downcast_ref::<IRNodeParam1Single>() {
                         let (lxop, idx) = decode_local_operand_mark(p.para);
-                        if lxop == LxOp::Div {
-                            if let Some(Some(128)) = slotw.get(idx as usize) {
-                                if matches!(slot.get(idx as usize), Some(SlotTy::Int)) {
-                                    return true;
-                                }
-                            }
+                        if lxop == LxOp::Div
+                            && let Some(Some(128)) = slotw.get(idx as usize)
+                            && matches!(slot.get(idx as usize), Some(SlotTy::Int))
+                        {
+                            return true;
                         }
                     }
                 }
                 // T8: the high-slot local compound fragment — a `/=` on a
                 // u128 slot needs the soft-divmod save area like XOP's
                 Bytecode::IRLIST
-                    if n
-                        .as_any()
+                    if n.as_any()
                         .downcast_ref::<IRNodeArray>()
-                        .map(|a| local_compound_assign_parts(&*a).is_some())
+                        .map(|a| local_compound_assign_parts(a).is_some())
                         .unwrap_or(false) =>
                 {
                     let (_, idx, aop) = local_compound_assign_parts(n).unwrap();
-                    if aop == Bytecode::DIV {
-                        if let Some(Some(128)) = slotw.get(idx as usize) {
-                            if matches!(slot.get(idx as usize), Some(SlotTy::Int)) {
-                                return true;
-                            }
-                        }
+                    if aop == Bytecode::DIV
+                        && let Some(Some(128)) = slotw.get(idx as usize)
+                        && matches!(slot.get(idx as usize), Some(SlotTy::Int))
+                    {
+                        return true;
                     }
                 }
                 // T19: the compound item assignment `l[i] /= v` on a u128
@@ -153,14 +154,12 @@ pub(crate) fn body_needs_divmod(
                 // above cannot see it. The receiver GET names the slot;
                 // its fixed element width decides.
                 Bytecode::IRLIST | Bytecode::IRBLOCK | Bytecode::IRBLOCKR => {
-                    if let Some((_value, recv, _index, aop)) = compound_assign_parts(n) {
-                        if aop == Bytecode::DIV {
-                            if let Some(i) = slot_get_index(recv) {
-                                if ew.get(i as usize).copied() == Some(128) {
-                                    return true;
-                                }
-                            }
-                        }
+                    if let Some((_value, recv, _index, aop)) = compound_assign_parts(n)
+                        && aop == Bytecode::DIV
+                        && let Some(i) = slot_get_index(recv)
+                        && ew.get(i as usize).copied() == Some(128)
+                    {
+                        return true;
                     }
                 }
                 _ => {}
@@ -202,10 +201,7 @@ pub(crate) fn body_needs_u256(
                 // T4 mul_div / mul_div_up at the u64 and u128 common widths
                 // ride the 256/128 soft-division routine.
                 Bytecode::MULDIV | Bytecode::MULDIVUP => {
-                    if matches!(
-                        node_int_width(n, slot, slotw, ew),
-                        Some(64) | Some(128)
-                    ) {
+                    if matches!(node_int_width(n, slot, slotw, ew), Some(64) | Some(128)) {
                         return true;
                     }
                 }
@@ -314,81 +310,79 @@ pub(crate) fn body_routine_site_counts(
                         .downcast_ref::<IRNodeParam1Quad>()
                         .map(|q| q.para)
                 };
-                if let Some(para) = para {
-                    if let Ok(spec) = fin_spec_lookup(op, para) {
-                        let pol = spec.round_or_exact();
-                        let half = matches!(pol, FinRoundPolicy::HalfUp | FinRoundPolicy::HalfEven);
-                        match spec.kernel {
-                            // emit_fin2: x·y plus the isqrt's cand·cand
-                            // (lib_fin.rs); the Ceil arm adds f·f
-                            FinKernel::SqrtMul => {
-                                acc.0 += 2 + usize::from(pol == FinRoundPolicy::Ceil);
-                            }
-                            FinKernel::Div => {
-                                if half {
-                                    add_round(acc, pol, 1);
-                                }
-                            }
-                            // one mul_wide each; MulShr / MulDivDenAdd /
-                            // U64Mad never reach emit_u128_round_quot
-                            FinKernel::MulDiv
-                            | FinKernel::ScaledDiv
-                            | FinKernel::DevScaled
-                            | FinKernel::ScaledAdd
-                            | FinKernel::ScaledSub
-                            | FinKernel::MulDivDenSub => {
-                                acc.0 += 1;
-                                if half {
-                                    add_round(acc, pol, 1);
-                                }
-                            }
-                            FinKernel::MulShr
-                            | FinKernel::MulDivDenAdd
-                            | FinKernel::U64Mad => {
-                                acc.0 += 1;
-                            }
-                            // emit_fin4: one mul_wide (+ the round tail)
-                            FinKernel::MulAddDiv | FinKernel::MulSubDiv => {
-                                acc.0 += 1;
-                                if half {
-                                    add_round(acc, pol, 1);
-                                }
-                            }
-                            // three chained mul_wides, one round tail
-                            FinKernel::Mul3Div => {
-                                acc.0 += 3;
-                                if half {
-                                    add_round(acc, pol, 1);
-                                }
-                            }
-                            // wavg2's round is specialized (emit_wavg2_round)
-                            FinKernel::Wavg2 => {
-                                acc.0 += 1;
-                            }
-                            // start·left + end·weight, one round tail
-                            FinKernel::Lerp => {
-                                acc.0 += 2;
-                                if half {
-                                    add_round(acc, pol, 1);
-                                }
-                            }
-                            // emit_finpow3: two mul_wide + two HalfUp round
-                            // sites inside the square-and-multiply loop
-                            FinKernel::RPow => {
-                                acc.0 += 2;
-                                acc.1 += 2;
-                            }
-                            // emit_finp4: two cross products each
-                            FinKernel::WithinBps
-                            | FinKernel::CrossLte
-                            | FinKernel::CrossGte
-                            | FinKernel::CrossEq => {
-                                acc.0 += 2;
-                            }
-                            // Quantize / SatAdd / SatSub / AbsDiffLte: no
-                            // mul_wide, no u128 round tail
-                            _ => {}
+                if let Some(para) = para
+                    && let Ok(spec) = fin_spec_lookup(op, para)
+                {
+                    let pol = spec.round_or_exact();
+                    let half = matches!(pol, FinRoundPolicy::HalfUp | FinRoundPolicy::HalfEven);
+                    match spec.kernel {
+                        // emit_fin2: x·y plus the isqrt's cand·cand
+                        // (lib_fin.rs); the Ceil arm adds f·f
+                        FinKernel::SqrtMul => {
+                            acc.0 += 2 + usize::from(pol == FinRoundPolicy::Ceil);
                         }
+                        FinKernel::Div => {
+                            if half {
+                                add_round(acc, pol, 1);
+                            }
+                        }
+                        // one mul_wide each; MulShr / MulDivDenAdd /
+                        // U64Mad never reach emit_u128_round_quot
+                        FinKernel::MulDiv
+                        | FinKernel::ScaledDiv
+                        | FinKernel::DevScaled
+                        | FinKernel::ScaledAdd
+                        | FinKernel::ScaledSub
+                        | FinKernel::MulDivDenSub => {
+                            acc.0 += 1;
+                            if half {
+                                add_round(acc, pol, 1);
+                            }
+                        }
+                        FinKernel::MulShr | FinKernel::MulDivDenAdd | FinKernel::U64Mad => {
+                            acc.0 += 1;
+                        }
+                        // emit_fin4: one mul_wide (+ the round tail)
+                        FinKernel::MulAddDiv | FinKernel::MulSubDiv => {
+                            acc.0 += 1;
+                            if half {
+                                add_round(acc, pol, 1);
+                            }
+                        }
+                        // three chained mul_wides, one round tail
+                        FinKernel::Mul3Div => {
+                            acc.0 += 3;
+                            if half {
+                                add_round(acc, pol, 1);
+                            }
+                        }
+                        // wavg2's round is specialized (emit_wavg2_round)
+                        FinKernel::Wavg2 => {
+                            acc.0 += 1;
+                        }
+                        // start·left + end·weight, one round tail
+                        FinKernel::Lerp => {
+                            acc.0 += 2;
+                            if half {
+                                add_round(acc, pol, 1);
+                            }
+                        }
+                        // emit_finpow3: two mul_wide + two HalfUp round
+                        // sites inside the square-and-multiply loop
+                        FinKernel::RPow => {
+                            acc.0 += 2;
+                            acc.1 += 2;
+                        }
+                        // emit_finp4: two cross products each
+                        FinKernel::WithinBps
+                        | FinKernel::CrossLte
+                        | FinKernel::CrossGte
+                        | FinKernel::CrossEq => {
+                            acc.0 += 2;
+                        }
+                        // Quantize / SatAdd / SatSub / AbsDiffLte: no
+                        // mul_wide, no u128 round tail
+                        _ => {}
                     }
                 }
             }
@@ -438,13 +432,7 @@ pub(crate) fn body_u128_mul_site_count(
     slotw: &[Option<u32>],
     ew: &[u32],
 ) -> usize {
-    fn walk(
-        n: &dyn IRNode,
-        slot: &[SlotTy],
-        slotw: &[Option<u32>],
-        ew: &[u32],
-        acc: &mut usize,
-    ) {
+    fn walk(n: &dyn IRNode, slot: &[SlotTy], slotw: &[Option<u32>], ew: &[u32], acc: &mut usize) {
         if let Some(w) = n.as_any().downcast_ref::<IRNodeWrapOne>() {
             return walk(&*w.node, slot, slotw, ew, acc);
         }
@@ -462,34 +450,29 @@ pub(crate) fn body_u128_mul_site_count(
                 Bytecode::XOP => {
                     if let Some(p) = n.as_any().downcast_ref::<IRNodeParam1Single>() {
                         let (lxop, idx) = decode_local_operand_mark(p.para);
-                        if lxop == LxOp::Mul {
-                            if let Some(Some(128)) = slotw.get(idx as usize) {
-                                if matches!(slot.get(idx as usize), Some(SlotTy::Int)) {
-                                    if !matches!(int_literal(&*p.subx), Some(0) | Some(1)) {
-                                        *acc += 1;
-                                    }
-                                }
-                            }
+                        if lxop == LxOp::Mul
+                            && let Some(Some(128)) = slotw.get(idx as usize)
+                            && matches!(slot.get(idx as usize), Some(SlotTy::Int))
+                            && !matches!(int_literal(&*p.subx), Some(0) | Some(1))
+                        {
+                            *acc += 1;
                         }
                     }
                 }
                 // T8: the high-slot local compound fragment (slots >= 64)
                 Bytecode::IRLIST
-                    if n
-                        .as_any()
+                    if n.as_any()
                         .downcast_ref::<IRNodeArray>()
-                        .map(|a| local_compound_assign_parts(&*a).is_some())
+                        .map(|a| local_compound_assign_parts(a).is_some())
                         .unwrap_or(false) =>
                 {
                     let (value, idx, aop) = local_compound_assign_parts(n).unwrap();
-                    if aop == Bytecode::MUL {
-                        if let Some(Some(128)) = slotw.get(idx as usize) {
-                            if matches!(slot.get(idx as usize), Some(SlotTy::Int)) {
-                                if !matches!(int_literal(value), Some(0) | Some(1)) {
-                                    *acc += 1;
-                                }
-                            }
-                        }
+                    if aop == Bytecode::MUL
+                        && let Some(Some(128)) = slotw.get(idx as usize)
+                        && matches!(slot.get(idx as usize), Some(SlotTy::Int))
+                        && !matches!(int_literal(value), Some(0) | Some(1))
+                    {
+                        *acc += 1;
                     }
                 }
                 // T19: the compound item assignment `l[i] *= v` on a u128
@@ -497,14 +480,12 @@ pub(crate) fn body_u128_mul_site_count(
                 // IRNodeBytecodes, so the fragment's MUL is only visible
                 // here — same shape as body_needs_divmod's T19 arm)
                 Bytecode::IRLIST | Bytecode::IRBLOCK | Bytecode::IRBLOCKR => {
-                    if let Some((_value, recv, _index, aop)) = compound_assign_parts(n) {
-                        if aop == Bytecode::MUL {
-                            if let Some(i) = slot_get_index(recv) {
-                                if ew.get(i as usize).copied() == Some(128) {
-                                    *acc += 1;
-                                }
-                            }
-                        }
+                    if let Some((_value, recv, _index, aop)) = compound_assign_parts(n)
+                        && aop == Bytecode::MUL
+                        && let Some(i) = slot_get_index(recv)
+                        && ew.get(i as usize).copied() == Some(128)
+                    {
+                        *acc += 1;
                     }
                 }
                 _ => {}
@@ -528,12 +509,11 @@ pub(crate) fn body_u128_mul_site_count(
                         .downcast_ref::<IRNodeParam1Quad>()
                         .map(|q| q.para)
                 };
-                if let Some(para) = para {
-                    if let Ok(spec) = fin_spec_lookup(op, para) {
-                        if spec.kernel == FinKernel::Quantize {
-                            *acc += 1;
-                        }
-                    }
+                if let Some(para) = para
+                    && let Ok(spec) = fin_spec_lookup(op, para)
+                    && spec.kernel == FinKernel::Quantize
+                {
+                    *acc += 1;
                 }
             }
         }
@@ -571,20 +551,33 @@ pub(crate) fn fin_nesting_depth(nodes: &[Box<dyn IRNode>]) -> usize {
                 )
             })
             .unwrap_or(false);
-        if is_fin {
-            child + 1
-        } else {
-            child
-        }
+        if is_fin { child + 1 } else { child }
     }
     nodes.iter().map(|n| walk(&**n)).max().unwrap_or(0)
+}
+
+/// The three faces of the Task-1 width join that the plan walk consumes.
+pub(crate) struct SlotWidths {
+    /// the joined static width per slot (`Some(0)` is the mixed-u128
+    /// sentinel, `None` the bool-ish/no-static-width face)
+    pub slot_w: Vec<Option<u32>>,
+    /// narrow-PUT face: the `as bytes` view of a slot with not-all-equal
+    /// write widths → the runtime width shadow (`FramePlan::dyn_w`)
+    pub put_view_mixed: Vec<bool>,
+    /// D1①: slots whose write sites land ≥2 distinct sub-128 static widths
+    /// AND that are read outside an `as bytes` view — `Some((min, max))`.
+    /// The interpreter reads such a slot at its runtime tag width, the
+    /// kernel at the joined width, so one body would compute two different
+    /// result widths; the plan walk compile-rejects the shape (the same
+    /// stance as the mixed-u128 sentinel above).
+    pub mixed_read: Vec<Option<(u32, u32)>>,
 }
 
 pub(crate) fn join_slot_widths(
     nodes: &[Box<dyn IRNode>],
     slot: &[SlotTy],
     ew: &[u32],
-) -> (Vec<Option<u32>>, Vec<bool>) {
+) -> SlotWidths {
     // internal lattice: 0 = no write seen, 1 = pure bool (canonical byte),
     // 8/16/32/64 = width, 128 = u128 (task 3), 254 = mixed u128/sub-128
     // flows (compile-rejected), 255 = mixed bool-ish (no static width)
@@ -613,9 +606,59 @@ pub(crate) fn join_slot_widths(
             (x, y) => x.max(y),
         }
     }
-    fn walk(node: &dyn IRNode, slot: &[SlotTy], w: &mut Vec<u8>, ew: &[u32], dw: &mut DynW) {
+    /// D1①: the write sites' landed static widths per Int slot, as a bitmask
+    /// over {8, 16, 32, 64} (real widths only — bool/nil/u128/mixed codes
+    /// carry no sub-128 narrow face). Set only with a converged width table
+    /// (one walk = one stable pass), so an XOP rhs that reads a still-moving
+    /// slot cannot contribute an intermediate width.
+    fn land_bit(w: u8) -> u8 {
+        match w {
+            8 => 1,
+            16 => 2,
+            32 => 4,
+            64 => 8,
+            _ => 0,
+        }
+    }
+    fn land_widths(mask: u8) -> (u32, u32) {
+        let mut lo = 0u32;
+        let mut hi = 0u32;
+        for (bit, w) in [(1u8, 8u32), (2, 16), (4, 32), (8, 64)] {
+            if mask & bit != 0 {
+                if lo == 0 {
+                    lo = w;
+                }
+                hi = w;
+            }
+        }
+        (lo, hi)
+    }
+    fn bump(v: &mut [u32], idx: usize) {
+        if idx < v.len() {
+            v[idx] += 1;
+        }
+    }
+    /// per-pass read faces: every Int-slot read (`reads`) and the subset of
+    /// those that sit inside an `as bytes` view of EXACTLY that slot
+    /// (`views`). A read is "non-view" iff `reads > views` — the view is a
+    /// pass-through (the shadow replays its width), an arithmetic/base-width
+    /// read is not.
+    #[derive(Default)]
+    struct ReadFaces {
+        reads: Vec<u32>,
+        views: Vec<u32>,
+    }
+    fn walk(
+        node: &dyn IRNode,
+        slot: &[SlotTy],
+        w: &mut Vec<u8>,
+        ew: &[u32],
+        dw: &mut DynW,
+        land: &mut Vec<u8>,
+        rf: &mut ReadFaces,
+    ) {
         if let Some(wr) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
-            return walk(&*wr.node, slot, w, ew, dw);
+            return walk(&*wr.node, slot, w, ew, dw, land, rf);
         }
         let grow = |w: &mut Vec<u8>, idx: usize| {
             while w.len() <= idx {
@@ -631,6 +674,7 @@ pub(crate) fn join_slot_widths(
                             let e = expr_w(&*p.subx, slot, w, ew);
                             grow(w, idx);
                             dw.record(idx, e);
+                            land[idx] |= land_bit(e);
                             w[idx] = join(w[idx], e);
                         }
                     }
@@ -643,6 +687,18 @@ pub(crate) fn join_slot_widths(
                             let e = expr_w(&*p.subx, slot, w, ew);
                             grow(w, idx);
                             dw.record(idx, e);
+                            // D1b: XOP is a read-modify-write, but its
+                            // IMPLICIT self-read is a shadow-protected face,
+                            // not an independent observation channel: the
+                            // interpreter reads the slot at the runtime tag
+                            // width and the `dyn_w` shadow replays exactly
+                            // the `max(current, rhs)` growth (`shadow_grow`),
+                            // so a viewed slot updated by `+=` must not count
+                            // this read (`rf.reads > rf.views` would make it
+                            // a D1① candidate — the corpus
+                            // `narrow_put_compound_growth_matches_xop_join`
+                            // shapes are green before and after D1). The
+                            // EXPLICIT rhs reads stay in the child walk.
                             // T5/T7: XOP computes at the slot/rhs COMMON
                             // width and stores the WIDENED result — a
                             // narrower rhs never narrows or mixes the slot
@@ -655,20 +711,23 @@ pub(crate) fn join_slot_widths(
                             } else if e > w[idx] {
                                 w[idx] = e;
                             }
+                            // the unit lands at the UPDATED slot width
+                            land[idx] |= land_bit(w[idx]);
                         }
                     }
                 }
                 // T11: constant-index local_x_put(i, v) — the PUT width face
                 Bytecode::PUTX => {
-                    if let Some(p) = node.as_any().downcast_ref::<IRNodeDouble>() {
-                        if let Ok(idx) = local_x_slot_index(&*p.subx, "PUTX") {
-                            let idx = idx as usize;
-                            if matches!(slot.get(idx), Some(SlotTy::Int)) {
-                                let e = expr_w(&*p.suby, slot, w, ew);
-                                grow(w, idx);
-                                dw.record(idx, e);
-                                w[idx] = join(w[idx], e);
-                            }
+                    if let Some(p) = node.as_any().downcast_ref::<IRNodeDouble>()
+                        && let Ok(idx) = local_x_slot_index(&*p.subx, "PUTX")
+                    {
+                        let idx = idx as usize;
+                        if matches!(slot.get(idx), Some(SlotTy::Int)) {
+                            let e = expr_w(&*p.suby, slot, w, ew);
+                            grow(w, idx);
+                            dw.record(idx, e);
+                            land[idx] |= land_bit(e);
+                            w[idx] = join(w[idx], e);
                         }
                     }
                 }
@@ -678,7 +737,7 @@ pub(crate) fn join_slot_widths(
                     if node
                         .as_any()
                         .downcast_ref::<IRNodeArray>()
-                        .map(|a| local_compound_assign_parts(&*a).is_some())
+                        .map(|a| local_compound_assign_parts(a).is_some())
                         .unwrap_or(false) =>
                 {
                     let (value, idx, _) = local_compound_assign_parts(node).unwrap();
@@ -687,6 +746,11 @@ pub(crate) fn join_slot_widths(
                         let e = expr_w(value, slot, w, ew);
                         grow(w, idx);
                         dw.record(idx, e);
+                        land[idx] |= land_bit(e);
+                        // D1b: the compound fragment's implicit self-read is
+                        // the same shadow-protected face as XOP's above — the
+                        // slot's own read is not an independent observation
+                        // channel (only the explicit rhs reads count).
                         w[idx] = join(w[idx], e);
                     }
                 }
@@ -700,18 +764,58 @@ pub(crate) fn join_slot_widths(
                         while let Some(wr) = inner.as_any().downcast_ref::<IRNodeWrapOne>() {
                             inner = &*wr.node;
                         }
-                        if let Some(idx) = slot_get_index(inner) {
-                            if matches!(slot.get(idx as usize), Some(SlotTy::Int)) {
-                                dw.viewed(idx as usize);
-                            }
+                        if let Some(idx) = slot_get_index(inner)
+                            && matches!(slot.get(idx as usize), Some(SlotTy::Int))
+                        {
+                            dw.viewed(idx as usize);
+                            // D1①: a view of EXACTLY this slot. The
+                            // inner read still counts in `reads` (the
+                            // child walk revisits it), so a slot whose
+                            // every read is a view has reads == views.
+                            bump(&mut rf.views, idx as usize);
                         }
+                    }
+                }
+                // D1①: the local read faces — GET/GET0..GET3 (slot
+                // number in `para`/the opcode) and GETX (constant index).
+                // Counted here so the plan walk can tell a slot that is
+                // only ever VIEWED (`as bytes`) from one whose joined width
+                // feeds arithmetic (the interpreter would compute there at
+                // the runtime tag width instead).
+                Bytecode::GET
+                | Bytecode::GET0
+                | Bytecode::GET1
+                | Bytecode::GET2
+                | Bytecode::GET3 => {
+                    let idx = match op {
+                        Bytecode::GET => node
+                            .as_any()
+                            .downcast_ref::<IRNodeParam1>()
+                            .map(|p| p.para as usize),
+                        Bytecode::GET0 => Some(0),
+                        Bytecode::GET1 => Some(1),
+                        Bytecode::GET2 => Some(2),
+                        _ => Some(3),
+                    };
+                    if let Some(idx) = idx
+                        && matches!(slot.get(idx), Some(SlotTy::Int))
+                    {
+                        bump(&mut rf.reads, idx);
+                    }
+                }
+                Bytecode::GETX => {
+                    if let Some(p) = node.as_any().downcast_ref::<IRNodeSingle>()
+                        && let Ok(idx) = local_x_slot_index(&*p.subx, "GETX")
+                        && matches!(slot.get(idx as usize), Some(SlotTy::Int))
+                    {
+                        bump(&mut rf.reads, idx as usize);
                     }
                 }
                 _ => {}
             }
         }
         for c in children(node) {
-            walk(c, slot, w, ew, dw);
+            walk(c, slot, w, ew, dw, land, rf);
         }
     }
     fn expr_w(node: &dyn IRNode, slot: &[SlotTy], w: &[u8], ew: &[u32]) -> u8 {
@@ -749,14 +853,247 @@ pub(crate) fn join_slot_widths(
     }
     let mut w = vec![0u8; slot.len()];
     let mut dw = DynW::new(slot.len());
+    // D1①: the landed-width / read-face tables are rebuilt every pass. The
+    // loop exits on the pass that changes nothing, so the tables kept here
+    // are the ones computed against the CONVERGED width table — no
+    // intermediate lattice value can leak into a reject decision. (`dw`
+    // stays cumulative: its flags are monotone by construction.)
+    let mut land = vec![0u8; slot.len()];
+    let mut rf = ReadFaces {
+        reads: vec![0; slot.len()],
+        views: vec![0; slot.len()],
+    };
     for _ in 0..64 {
         let before = w.clone();
         let dw_before = dw.snapshot();
+        for v in land.iter_mut() {
+            *v = 0;
+        }
+        for v in rf.reads.iter_mut().chain(rf.views.iter_mut()) {
+            *v = 0;
+        }
         for n in nodes {
-            walk(&**n, slot, &mut w, ew, &mut dw);
+            walk(&**n, slot, &mut w, ew, &mut dw, &mut land, &mut rf);
         }
         if w == before && dw.snapshot() == dw_before {
             break;
+        }
+    }
+    // D1① witness pass. The reject fires only when a mixed slot's width
+    // escapes to a BYTE BOUNDARY: the interpreter answers such a read with
+    // the value's runtime tag width, the kernel with the joined width, so
+    // the emitted length (or a copied value's width) can differ. Two shapes
+    // are benign and stay compilable:
+    //  - the read only feeds a comparison, or arithmetic already dominated
+    //    by a wider operand (the result width is the same either way) — the
+    //    HIP5/hacd200 corpus kernels rely on this;
+    //  - the slot is only ever read through `as bytes` (the dyn_w shadow
+    //    replays its width).
+    // D1b: a compound assignment's (XOP / IRLIST fragment) IMPLICIT self-read
+    // is part of the `dyn_w` shadow face, not an escape channel — the
+    // interpreter's read-modify-write grows the runtime width by
+    // `max(current, rhs)` and `shadow_grow` replays exactly that, so `+=` on
+    // a viewed mixed slot stays compilable (the corpus
+    // `narrow_put_compound_growth_matches_xop_join` bodies). Its stored width
+    // is therefore compared as `max(shadow floor, rhs)` — the target slot's
+    // narrowest landed width floors the result, so a change already swallowed
+    // by a wider shadow (HIP5's `sum += total`) emits no different length.
+    // The EXPLICIT rhs read still propagates: when its join exceeds the floor,
+    // a narrow runtime rhs makes the kernel over-grow (a mixed-rhs `v += x`
+    // stays rejected).
+    // Observability is seeded at every `as bytes` view and propagated through
+    // stores: a value written into an observable slot carries its width to
+    // the byte boundary, so a DIRECT slot read there (`var v = x`) makes x's
+    // width observable (and, if x is the mixed slot, divergent).
+    fn direct_read(node: &dyn IRNode) -> Option<usize> {
+        let mut n = node;
+        while let Some(wr) = n.as_any().downcast_ref::<IRNodeWrapOne>() {
+            n = &*wr.node;
+        }
+        slot_get_index(n).map(|i| i as usize)
+    }
+    /// `(target slot, stored-width root, shadow floor)`: the node whose static
+    /// width IS the width the store lands, plus the runtime shadow's lower
+    /// bound at an XOP-class store. A plain PUT/PUTX stores the value's own
+    /// width (floor `None`). A compound store lands `max(shadow, rhs)`: the
+    /// interpreter's `max(current tag, rhs tag)`, the kernel's `max(previous
+    /// shadow, rhs static width)` — the slot's own read is replayed by the
+    /// shadow (`shadow_grow`), so its contribution floors the result instead
+    /// of propagating (D1b: the implicit self-read is not an escape channel).
+    fn collect_obs<'a>(
+        node: &'a dyn IRNode,
+        slot: &[SlotTy],
+        land: &[u8],
+        writes: &mut Vec<(usize, &'a dyn IRNode, Option<u32>)>,
+        views: &mut Vec<(&'a dyn IRNode, Option<usize>)>,
+    ) {
+        if let Some(wr) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
+            return collect_obs(&*wr.node, slot, land, writes, views);
+        }
+        if let Ok(op) = Bytecode::try_from_u8(node.bytecode()) {
+            match op {
+                Bytecode::PUT => {
+                    if let Some(p) = node.as_any().downcast_ref::<IRNodeParam1Single>()
+                        && matches!(slot.get(p.para as usize), Some(SlotTy::Int))
+                    {
+                        writes.push((p.para as usize, &*p.subx, None));
+                    }
+                }
+                Bytecode::PUTX => {
+                    if let Some(p) = node.as_any().downcast_ref::<IRNodeDouble>()
+                        && let Ok(idx) = local_x_slot_index(&*p.subx, "PUTX")
+                        && matches!(slot.get(idx as usize), Some(SlotTy::Int))
+                    {
+                        writes.push((idx as usize, &*p.suby, None));
+                    }
+                }
+                Bytecode::XOP => {
+                    if let Some(p) = node.as_any().downcast_ref::<IRNodeParam1Single>() {
+                        let (_, idx) = decode_local_operand_mark(p.para);
+                        if matches!(slot.get(idx as usize), Some(SlotTy::Int)) {
+                            // D1b: the stored width is `max(shadow, rhs)`.
+                            // The shadow half is replayed exactly on both
+                            // channels, so it is a FLOOR (the target slot's
+                            // narrowest landed width), never a propagation
+                            // edge. The rhs read still propagates: when its
+                            // join exceeds the floor, a narrow runtime rhs
+                            // makes the kernel over-grow (`v += x` with a
+                            // mixed `x` stays rejected).
+                            let floor = land_widths(land.get(idx as usize).copied().unwrap_or(0)).0;
+                            writes.push((idx as usize, &*p.subx, Some(floor)));
+                        }
+                    }
+                }
+                Bytecode::IRLIST if local_compound_assign_parts(node).is_some() => {
+                    let (value, idx, _) = local_compound_assign_parts(node).unwrap();
+                    if matches!(slot.get(idx as usize), Some(SlotTy::Int)) {
+                        // same XOP-class face as the arm above
+                        let floor = land_widths(land.get(idx as usize).copied().unwrap_or(0)).0;
+                        writes.push((idx as usize, value, Some(floor)));
+                    }
+                }
+                Bytecode::CBYTES => {
+                    if let Some(p) = node.as_any().downcast_ref::<IRNodeSingle>() {
+                        let mut inner: &dyn IRNode = &*p.subx;
+                        while let Some(wr) = inner.as_any().downcast_ref::<IRNodeWrapOne>() {
+                            inner = &*wr.node;
+                        }
+                        let idx = slot_get_index(inner)
+                            .map(|i| i as usize)
+                            .filter(|i| matches!(slot.get(*i), Some(SlotTy::Int)));
+                        views.push((&*p.subx, idx));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for c in children(node) {
+            collect_obs(c, slot, land, writes, views);
+        }
+    }
+    // the cheap gate first: no slot lands ≥2 sub-128 widths with a non-view
+    // read → nothing to analyze (the common body), so the observability
+    // collection below is skipped entirely.
+    let candidates: Vec<usize> = (0..slot.len())
+        .filter(|&i| {
+            matches!(slot.get(i), Some(SlotTy::Int))
+                && land[i].count_ones() >= 2
+                && rf.reads[i] > rf.views[i]
+        })
+        .collect();
+    let mut writes: Vec<(usize, &dyn IRNode, Option<u32>)> = Vec::new();
+    let mut views: Vec<(&dyn IRNode, Option<usize>)> = Vec::new();
+    if !candidates.is_empty() {
+        for n in nodes {
+            collect_obs(&**n, slot, &land, &mut writes, &mut views);
+        }
+    }
+    // `carried[i]`: i's width reaches a byte boundary through a store value.
+    // `roots`: `(expression, shadow floor)` whose width IS an emitted length
+    // at that boundary (`floor` = the compound store's replayed shadow lower
+    // bound, maxed into the result).
+    let mut carried = vec![false; slot.len()];
+    let mut roots: Vec<(&dyn IRNode, Option<u32>)> = Vec::new();
+    let mut obs: Vec<usize> = Vec::new();
+    let mut queued = vec![false; slot.len()];
+    for (term, idx) in &views {
+        match idx {
+            Some(i) => {
+                if !queued[*i] {
+                    queued[*i] = true;
+                    obs.push(*i);
+                }
+            }
+            None => roots.push((*term, None)),
+        }
+    }
+    let mut k = 0;
+    while k < obs.len() {
+        let s = obs[k];
+        k += 1;
+        for (idx, root, floor) in &writes {
+            if *idx != s {
+                continue;
+            }
+            // D1b: a compound store's width is `max(shadow, rhs)` — the
+            // shadow half is replayed on both channels, so it only clamps
+            // (floors) the compared width; the rhs still propagates through
+            // the root expression. A plain store has no floor and keeps the
+            // copy channel below (`var v = x`).
+            if floor.is_some() {
+                roots.push((*root, *floor));
+                continue;
+            }
+            match direct_read(*root) {
+                // a copy: the interpreter stores the source's tag width, the
+                // kernel the source slot's join
+                Some(u) => {
+                    if !carried[u] {
+                        carried[u] = true;
+                        if !queued[u] {
+                            queued[u] = true;
+                            obs.push(u);
+                        }
+                    }
+                }
+                None => roots.push((*root, None)),
+            }
+        }
+    }
+    let get_hi = |j: usize| -> Option<u32> {
+        if matches!(slot.get(j), Some(SlotTy::List)) {
+            return match ew.get(j).copied() {
+                Some(x) if x > 0 => Some(x),
+                _ => Some(64),
+            };
+        }
+        match w.get(j) {
+            Some(0) | None => None,
+            Some(255) => None,
+            Some(x) => Some(*x as u32),
+        }
+    };
+    // apply a compound store's shadow floor: the emitted width is
+    // `max(shadow, rhs)` and the shadow never narrows below the slot's
+    // narrowest landed width, so a value the floor swallows changes no byte
+    // (the same "wider operand absorbs the change" rule as arithmetic).
+    let clamp = |w: Option<u32>, floor: Option<u32>| -> Option<u32> {
+        match (w, floor) {
+            (Some(w), Some(f)) => Some(w.max(f)),
+            (w, _) => w,
+        }
+    };
+    let mut mixed_read: Vec<Option<(u32, u32)>> = vec![None; slot.len()];
+    for &i in &candidates {
+        let (lo, hi) = land_widths(land[i]);
+        let low = |j: usize| -> Option<u32> { if j == i { Some(lo) } else { get_hi(j) } };
+        let escapes = carried[i]
+            || roots.iter().any(|(r, floor)| {
+                clamp(node_int_width_with(*r, slot, &get_hi), *floor)
+                    != clamp(node_int_width_with(*r, slot, &low), *floor)
+            });
+        if escapes {
+            mixed_read[i] = Some((lo, hi));
         }
     }
     let slotw = w
@@ -770,7 +1107,11 @@ pub(crate) fn join_slot_widths(
             x => Some(x as u32),
         })
         .collect();
-    (slotw, dw.finish())
+    SlotWidths {
+        slot_w: slotw,
+        put_view_mixed: dw.finish(),
+        mixed_read,
+    }
 }
 
 /// Narrow-PUT dynamic-width face detection (the interpreter's per-assignment
@@ -799,7 +1140,11 @@ pub(crate) struct DynW {
 
 impl DynW {
     fn new(n: usize) -> Self {
-        DynW { min_w: vec![0; n], max_w: vec![0; n], viewed: vec![false; n] }
+        DynW {
+            min_w: vec![0; n],
+            max_w: vec![0; n],
+            viewed: vec![false; n],
+        }
     }
     /// one write-site width contribution (lattice code; real widths only —
     /// bool/nil/u128/mixed codes carry no narrow-PUT face of their own)
@@ -845,15 +1190,14 @@ pub(crate) fn node_int_width_with(
     if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
         return node_int_width_with(&*w.node, slot, slotw);
     }
-    let Ok(op) = Bytecode::try_from_u8(node.bytecode()) else { return None };
+    let Ok(op) = Bytecode::try_from_u8(node.bytecode()) else {
+        return None;
+    };
     use Bytecode::*;
     match op {
         GET | GET0 | GET1 | GET2 | GET3 => {
             let idx = match op {
-                GET => node
-                    .as_any()
-                    .downcast_ref::<IRNodeParam1>()?
-                    .para as usize,
+                GET => node.as_any().downcast_ref::<IRNodeParam1>()?.para as usize,
                 GET0 => 0,
                 GET1 => 1,
                 GET2 => 2,
@@ -900,7 +1244,9 @@ pub(crate) fn node_int_width_generic(
     slot: &[SlotTy],
     slotw: &dyn Fn(usize) -> Option<u32>,
 ) -> Option<u32> {
-    let Ok(op) = Bytecode::try_from_u8(node.bytecode()) else { return None };
+    let Ok(op) = Bytecode::try_from_u8(node.bytecode()) else {
+        return None;
+    };
     use Bytecode::*;
     match op {
         PTRUE | PFALSE => Some(1),
@@ -1161,25 +1507,25 @@ pub(crate) fn body_sqrt_site_counts(
         if let Some(w) = n.as_any().downcast_ref::<IRNodeWrapOne>() {
             return walk(&*w.node, slot, slotw, ew, acc);
         }
-        if let Ok(op) = Bytecode::try_from_u8(n.bytecode()) {
-            if matches!(op, Bytecode::SQRT | Bytecode::SQRTUP) {
-                match node_int_width(n, slot, slotw, ew) {
-                    Some(128) => {
-                        if op == Bytecode::SQRTUP {
-                            acc.3 += 1;
-                        } else {
-                            acc.2 += 1;
-                        }
+        if let Ok(op) = Bytecode::try_from_u8(n.bytecode())
+            && matches!(op, Bytecode::SQRT | Bytecode::SQRTUP)
+        {
+            match node_int_width(n, slot, slotw, ew) {
+                Some(128) => {
+                    if op == Bytecode::SQRTUP {
+                        acc.3 += 1;
+                    } else {
+                        acc.2 += 1;
                     }
-                    Some(w) if (8..=64).contains(&w) => {
-                        if op == Bytecode::SQRTUP {
-                            acc.1 += 1;
-                        } else {
-                            acc.0 += 1;
-                        }
-                    }
-                    _ => {}
                 }
+                Some(w) if (8..=64).contains(&w) => {
+                    if op == Bytecode::SQRTUP {
+                        acc.1 += 1;
+                    } else {
+                        acc.0 += 1;
+                    }
+                }
+                _ => {}
             }
         }
         for c in children(n) {

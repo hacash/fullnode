@@ -5,8 +5,57 @@ enum ArgPackMode {
     Packed,
 }
 
+/// What a named selector is called on (T3), for the cross-contract name
+/// check. Derived from the call target before the selector token is read.
+#[derive(Clone)]
+enum CheckTarget {
+    /// Short-token call forms (decompiled bodies, `0::sel`) and raw
+    /// selectors: no cross-contract check.
+    Skip,
+    /// `self.x` — this contract only.
+    Own,
+    /// `this.x` / `upper.x` — this contract plus its parents.
+    OwnOrParents,
+    /// `super.x` — the parents only.
+    Parents,
+    /// `LibName.x` — that library's loaded header.
+    Lib(String),
+}
+
 impl Syntax {
     pub(super) fn parse_free_call(&mut self, id: String) -> Ret<Box<dyn IRNode>> {
+        // WP-C (§3.2.3): unified bare-name resolution order at a call site —
+        // ① locals → ② unit scope (unit functions ∪ symbols) → ③ native. A
+        // hit at ①/② that is not callable is a type-position compile error
+        // and never falls through to the native tables (no piercing).
+        match self.symbols.get(&id) {
+            Some(SymbolEntryV2::Slot(_)) => {
+                return Err(self.err_here(format!(
+                    "cannot call '{id}': it is a local variable, not a function"
+                )));
+            }
+            Some(SymbolEntryV2::Const(_)) => {
+                return Err(self.err_here(format!(
+                    "cannot call '{id}': it is a constant, not a function"
+                )));
+            }
+            Some(SymbolEntryV2::Bind(_)) => {
+                return Err(self.err_here(format!(
+                    "cannot call '{id}': it is a `bind` value, not a function"
+                )));
+            }
+            Some(SymbolEntryV2::UnitFn(idx)) => {
+                return self.splice_unit_fn(*idx);
+            }
+            None => {}
+        }
+        if self.libs.contains_key(&id) {
+            return Err(self.err_here(format!(
+                "cannot call '{id}': it is a library binding; call it as {id}.name(..) \
+                 (edit), {id}:name(..) (view) or {id}::name(..) (pure)"
+            )));
+        }
+
         if let Some((inst, fin_id, argc, hrtv)) = parse_fin_func_spec(&id)? {
             let argvs = self.parse_value_container('(', ')', "call argv format error")?;
             if argvs.len() != argc {
@@ -101,7 +150,11 @@ impl Syntax {
         }
 
         if let Some((hrtv, inst, para, arg_len)) = pick_action_func(&id) {
-            let (num, argvs) = self.parse_call_args(ArgPackMode::Concat)?;
+            // F9.4 (GAP-7): args are kept as a list until after the lint so
+            // bare-literal widths can be checked per position; the emitted
+            // node is the same Concat pack `parse_call_args` built before.
+            let arg_nodes = self.parse_value_container('(', ')', "call argv format error")?;
+            let num = arg_nodes.len();
             if num != arg_len && !(id == "sigset_at_least" && num == 1) {
                 return errf!(
                     "action function '{}' argv length must {} but got {}",
@@ -118,13 +171,20 @@ impl Syntax {
                     text: s!(""),
                 }));
             }
+            act_width_lint::warn_action_literal_width(
+                &id,
+                &arg_nodes,
+                self.pos_here(),
+                &mut self.emit.warnings,
+            );
+            let argvs = concat_func_args(arg_nodes)?;
             return Ok(push_single_p1_hr(hrtv, inst, para, argvs));
         }
 
         // P2-D03 T6: a `$`-prefixed call that survived macro expansion is a
         // macro misuse (undefined name, or a contract-level macro not visible
         // to this body, e.g. the CLI kernel-body path). Diagnose it as such
-        // instead of a bare `unknown function '$x'` (doc 66 §5 E13).
+        // instead of a bare `not find: '$x'` (doc 66 §5 E13).
         if id.starts_with('$') {
             return Err(self.err_here(format!(
                 "'{id}' looks like a macro call, but no macro with this name was \
@@ -134,7 +194,9 @@ impl Syntax {
                  macro body by hand"
             )));
         }
-        Err(self.err_here(format!("unknown function '{id}'")))
+        // WP-C (§3.2.3): unified miss diagnostic — one message, no per-layer
+        // explanation; the position prefix carries file:line:col.
+        Err(self.err_here(format!("not find: {id}")))
     }
 
     fn track_special_ir_func(&mut self, inst: Bytecode, argvs: &[Box<dyn IRNode>]) -> Rerr {
@@ -152,6 +214,12 @@ impl Syntax {
         if slots > self.local_alloc {
             self.local_alloc = slots;
         }
+        // WP-R7: mirror the cursor bump into the monotonic frame size so a
+        // later block-scope rollback can never shrink the ALLOC para below
+        // what this explicit `alloc(n)` reserved.
+        if self.local_alloc > self.local_max {
+            self.local_max = self.local_alloc;
+        }
         Ok(())
     }
 
@@ -165,9 +233,8 @@ impl Syntax {
         Ok((len, node))
     }
 
-    fn parse_packed_call_args(&mut self) -> Ret<Box<dyn IRNode>> {
+    fn parse_packed_call_args(&mut self) -> Ret<(usize, Box<dyn IRNode>)> {
         self.parse_call_args(ArgPackMode::Packed)
-            .map(|(_, argv)| argv)
     }
 
     fn build_call_node(
@@ -175,15 +242,162 @@ impl Syntax {
         call: CallSpec,
         allow_implicit_nil: bool,
     ) -> Ret<Box<dyn IRNode>> {
-        let argv =
+        let (argc, argv) =
             if allow_implicit_nil && !matches!(self.cursor.peek(), Some(Token::Partition('('))) {
-                push_nil()
+                (0, push_nil())
             } else {
                 self.parse_packed_call_args()?
             };
+        self.check_call_against_declared_shape(&call, argc)?;
         match call {
             CallSpec::Invoke { .. } => push_user_invoke(call, argv),
             CallSpec::Splice { .. } => push_user_splice(call, argv),
+        }
+    }
+
+    /// T3/T4: check a call's argument count against the declaration on the
+    /// target the call resolves to. Rules (PLAN T3):
+    /// - 2+ declared parameters, or a single typed parameter: the count must
+    ///   match (error);
+    /// - a single untyped parameter: not checked (binds any call data);
+    /// - `()`: compiles but warns — the call data is discarded (T4 wording).
+    ///   Targets without a loaded header (or the disabled table on non-contract
+    ///   paths) are skipped, so correct contracts never see a false report.
+    fn check_call_against_declared_shape(&mut self, call: &CallSpec, argc: usize) -> Ret<()> {
+        let CallSpec::Invoke {
+            target, selector, ..
+        } = call
+        else {
+            return Ok(()); // splice targets carry no declared shape here
+        };
+        let hc = &self.injected.header_checks;
+        if !hc.enabled {
+            return Ok(());
+        }
+        let found: Option<(String, String, FnParamShape)> = match target {
+            CallTarget::Self_ => hc
+                .own_funcs
+                .get(selector)
+                .map(|e| ("this contract".to_string(), e.name.clone(), e.shape)),
+            CallTarget::Super => hc
+                .parent_declaring(*selector)
+                .map(|(p, e)| (format!("parent contract '{p}'"), e.name.clone(), e.shape)),
+            CallTarget::This | CallTarget::Upper => hc
+                .own_funcs
+                .get(selector)
+                .map(|e| ("this contract".to_string(), e.name.clone(), e.shape))
+                .or_else(|| {
+                    hc.parent_declaring(*selector)
+                        .map(|(p, e)| (format!("parent contract '{p}'"), e.name.clone(), e.shape))
+                }),
+            CallTarget::Ext(idx) | CallTarget::Use(idx) => {
+                let Some(lib) = self.lib_name_of_idx(*idx) else {
+                    return Ok(());
+                };
+                hc.lib_tables
+                    .get(lib)
+                    .and_then(|t| t.funcs.get(selector))
+                    .map(|e| (format!("library '{lib}'"), e.name.clone(), e.shape))
+            }
+        };
+        let Some((where_, name, shape)) = found else {
+            return Ok(());
+        };
+        match shape {
+            FnParamShape::Zero => {
+                if argc > 0 {
+                    let at = self.pos_here();
+                    self.emit.warnings.push(format!(
+                        "{at}function '{name}' is declared '()' but called with {argc} \
+                         argument(s); the call data is discarded"
+                    ));
+                }
+                Ok(())
+            }
+            FnParamShape::Typed(declared) => {
+                if argc != declared {
+                    return Err(self.err_here(format!(
+                        "function '{name}' on {where_} declares {declared} parameter(s) \
+                         but is called with {argc}"
+                    )));
+                }
+                Ok(())
+            }
+            FnParamShape::Untyped(declared) => {
+                // One untyped parameter accepts any call data; several are
+                // count-constrained by the UNPACK prelude.
+                if declared > 1 && argc != declared {
+                    return Err(self.err_here(format!(
+                        "function '{name}' on {where_} declares {declared} parameter(s) \
+                         but is called with {argc}"
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// T3: a named selector must resolve on its call target — this contract
+    /// (`self.x`), the parents (`super.x`, plus `this.x` / `upper.x`), or
+    /// the named library's header (`LibName.x`). `super.x` without any
+    /// parent contract is an error outright. Targets whose header is
+    /// missing are skipped (no fabricated "not found"); the table is
+    /// disabled on every non-contract path.
+    fn check_named_fn_on_target(&self, name: &str, target: CheckTarget) -> Rerr {
+        let hc = &self.injected.header_checks;
+        if !hc.enabled {
+            return Ok(());
+        }
+        let sign = calc_func_sign(name);
+        let at = self.pos_here();
+        match target {
+            CheckTarget::Skip => Ok(()),
+            CheckTarget::Own => {
+                if !hc.own_funcs.contains_key(&sign) {
+                    return errf!(
+                        "{at}: function '{name}' not found in this contract (called as self.{name})"
+                    );
+                }
+                Ok(())
+            }
+            CheckTarget::OwnOrParents => {
+                if hc.own_funcs.contains_key(&sign) {
+                    return Ok(());
+                }
+                // Only when every parent's header was loaded can the parent
+                // set be trusted to miss the function; a headerless parent
+                // could still declare it.
+                if hc.parents_complete && !hc.any_parent_declares(sign) {
+                    return errf!(
+                        "{at}: function '{name}' not found in this contract or its parent contracts"
+                    );
+                }
+                Ok(())
+            }
+            CheckTarget::Parents => {
+                if hc.parents.is_empty() {
+                    return errf!(
+                        "{at}: super.{name}() but the contract declares no parent contracts \
+                         (no inherit)"
+                    );
+                }
+                if hc.parents_complete && !hc.any_parent_declares(sign) {
+                    let list = hc.parents.join(", ");
+                    return errf!("{at}: function '{name}' not found in parent contracts ({list})");
+                }
+                Ok(())
+            }
+            CheckTarget::Lib(lib) => {
+                if let Some(table) = hc.lib_tables.get(&lib)
+                    && !table.funcs.contains_key(&sign)
+                {
+                    return errf!(
+                        "{at}: function '{name}' not found in library '{lib}' \
+                             (header {lib}.fitsh)"
+                    );
+                }
+                Ok(())
+            }
         }
     }
 
@@ -236,7 +450,8 @@ impl Syntax {
             _ => return errf!("{}", err_msg),
         };
         let selector = self.cursor.next()?;
-        let sig = self.parse_call_selector_token(&selector)?;
+        let check = self.check_target_of(target);
+        let sig = self.parse_call_selector_token(&selector, check)?;
         Ok(CallSpec::invoke(target, effect, sig))
     }
 
@@ -250,8 +465,17 @@ impl Syntax {
     }
 
     fn parse_identifier_receiver_call_spec(&mut self, id: String, sep: KwTy) -> Ret<CallSpec> {
+        // T3: the check target follows from the receiver name and separator
+        // before the selector is read (`self` / `this` / `upper` / `super`,
+        // otherwise the named library).
+        let check = match (id.as_str(), sep) {
+            ("self", _) => CheckTarget::Own,
+            ("this", KwTy::Dot) | ("upper", _) => CheckTarget::OwnOrParents,
+            ("super", KwTy::Dot) => CheckTarget::Parents,
+            _ => CheckTarget::Lib(id.clone()),
+        };
         let selector = self.cursor.next()?;
-        let sig = self.parse_call_selector_token(&selector)?;
+        let sig = self.parse_call_selector_token(&selector, check)?;
         Ok(match sep {
             KwTy::Dot => match id.as_str() {
                 "this" => CallSpec::invoke(CallTarget::This, EffectMode::Edit, sig),
@@ -283,14 +507,38 @@ impl Syntax {
         })
     }
 
-    fn parse_call_selector_token(&mut self, token: &Token) -> Ret<[u8; 4]> {
+    /// Map a resolved call target to its T3 check target (library indexes
+    /// resolve back to the bound name; unknown targets skip the check).
+    fn check_target_of(&self, target: CallTarget) -> CheckTarget {
+        match target {
+            CallTarget::Self_ => CheckTarget::Own,
+            CallTarget::This | CallTarget::Upper => CheckTarget::OwnOrParents,
+            CallTarget::Super => CheckTarget::Parents,
+            CallTarget::Ext(idx) | CallTarget::Use(idx) => match self.lib_name_of_idx(idx) {
+                Some(name) => CheckTarget::Lib(name.to_string()),
+                None => CheckTarget::Skip,
+            },
+        }
+    }
+
+    fn parse_call_selector_token(&mut self, token: &Token, check: CheckTarget) -> Ret<[u8; 4]> {
         match token {
-            Token::Identifier(name) => self.parse_named_selector(name),
+            Token::Identifier(name) => self.parse_named_selector(name, check),
+            // TESTRT WP-H H1: a keyword in the method position (`test.view(..)`,
+            // `test.deploy(..)`, `test.log(..)` — the §3.4.6 hook spellings) is a
+            // named selector like any identifier. Keywords can never be declared
+            // function names, so this only opens injected-lib method spellings
+            // that were a hard parse error before — no existing program changes
+            // meaning.
+            Token::Keyword(k) => {
+                let name = format!("{k:?}").to_lowercase();
+                self.parse_named_selector(&name, check)
+            }
             _ => Self::parse_raw_selector_token(token),
         }
     }
 
-    fn parse_named_selector(&mut self, name: &str) -> Ret<[u8; 4]> {
+    fn parse_named_selector(&mut self, name: &str, check: CheckTarget) -> Ret<[u8; 4]> {
         if Self::is_ambiguous_hex_selector_ident(name) {
             return errf!(
                 "ambiguous selector '{}', use 0x{} for raw selector",
@@ -300,6 +548,8 @@ impl Syntax {
         }
         let sig = calc_func_sign(name);
         self.emit.source_map.register_func(sig, name.to_string())?;
+        // T3: the function must exist on the target it is called on.
+        self.check_named_fn_on_target(name, check)?;
         Ok(sig)
     }
 
@@ -385,7 +635,8 @@ impl Syntax {
         let target = self.parse_call_target_head(head, err_msg)?;
         self.cursor.expect_keyword(KwTy::Dot, err_msg)?;
         let selector = self.cursor.next()?;
-        Ok((target, self.parse_call_selector_token(&selector)?))
+        let check = self.check_target_of(target);
+        Ok((target, self.parse_call_selector_token(&selector, check)?))
     }
 
     fn parse_codecall_target_selector(
@@ -400,8 +651,9 @@ impl Syntax {
             _ => return errf!("{}", err_msg),
         };
         self.cursor.expect_keyword(KwTy::Dot, err_msg)?;
+        let check = self.lib_check_target(idx);
         let selector = self.cursor.next()?;
-        Ok((idx, self.parse_call_selector_token(&selector)?))
+        Ok((idx, self.parse_call_selector_token(&selector, check)?))
     }
 
     fn parse_shortcut_lib_selector(
@@ -416,8 +668,17 @@ impl Syntax {
             _ => return errf!("{}", err_msg),
         };
         self.cursor.expect_keyword(KwTy::DColon, err_msg)?;
+        let check = self.lib_check_target(idx);
         let selector = self.cursor.next()?;
-        Ok((idx, self.parse_call_selector_token(&selector)?))
+        Ok((idx, self.parse_call_selector_token(&selector, check)?))
+    }
+
+    /// T3 check target of a library index (codecall / shortcut lib forms).
+    fn lib_check_target(&self, idx: u8) -> CheckTarget {
+        match self.lib_name_of_idx(idx) {
+            Some(name) => CheckTarget::Lib(name.to_string()),
+            None => CheckTarget::Skip,
+        }
     }
 
     fn parse_short_lib_call_spec<F>(
@@ -474,7 +735,11 @@ impl Syntax {
         }
         self.cursor.expect_keyword(KwTy::DColon, err_msg)?;
         let selector = self.cursor.next()?;
-        Ok(build(self.parse_call_selector_token(&selector)?))
+        // Short local forms (`callself 0::sel`, decompiled bodies) carry no
+        // receiver spelling; the T3 checks run on the dot-form call sites.
+        Ok(build(
+            self.parse_call_selector_token(&selector, CheckTarget::Skip)?,
+        ))
     }
 
     pub(super) fn parse_short_local_call_invoke<F>(
@@ -576,10 +841,10 @@ fn build_ir_func(
                 _ => errf!("ir func call param must be an immediate u8 literal"),
             };
         }
-        if let Some(node) = arg.as_any().downcast_ref::<IRNodeParam1>() {
-            if node.inst == PU8 {
-                return Ok(node.para);
-            }
+        if let Some(node) = arg.as_any().downcast_ref::<IRNodeParam1>()
+            && node.inst == PU8
+        {
+            return Ok(node.para);
         }
         errf!("ir func call param must be an immediate u8 literal")
     }

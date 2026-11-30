@@ -85,6 +85,8 @@ pub(crate) fn tx_signature_report_json(tx: &dyn base::TransactionSign) -> Option
     })))
 }
 
+// P1 exception (clippy::too_many_arguments): pass-through of mint query/API parameters
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn transaction_fields_json(
     tx: &dyn base::TransactionSign,
     block: Option<&dyn base::Block>,
@@ -126,10 +128,8 @@ pub(crate) fn transaction_fields_json(
             )),
         ));
     }
-    if signature {
-        if let Some(report) = tx_signature_report_json(tx) {
-            fields.push(json_member("signatures", report));
-        }
+    if signature && let Some(report) = tx_signature_report_json(tx) {
+        fields.push(json_member("signatures", report));
     }
     if let Some(block) = block {
         let tx_height = block.height();
@@ -157,6 +157,8 @@ pub(crate) fn transaction_fields_json(
     fields.join(",")
 }
 
+// P1 exception (clippy::too_many_arguments): pass-through of mint query/API parameters
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn transaction_basic_json(
     tx: &dyn base::TransactionSign,
     block: Option<&dyn base::Block>,

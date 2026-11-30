@@ -1,6 +1,5 @@
 use super::*;
 
-
 /* ------------------------------------------------------------------ */
 /* Assembler                                                           */
 /* ------------------------------------------------------------------ */
@@ -132,7 +131,10 @@ impl Asm {
     /// fixup that references it needs no bias arithmetic.
     pub(crate) fn place_at(&mut self, label: usize, pos: usize) {
         assert!(self.labels[label].is_none(), "label {label} placed twice");
-        assert!(pos <= self.buf.len(), "interior label {label} past the emitted pool");
+        assert!(
+            pos <= self.buf.len(),
+            "interior label {label} past the emitted pool"
+        );
         self.labels[label] = Some(pos);
     }
     pub(crate) fn word(&mut self, w: u32) {
@@ -149,18 +151,17 @@ impl Asm {
     /// c.mv(f3=4,b12=0,rs2!=0) / c.add(f3=4,b12=1,rs2!=0) / c.slli(f3=0,
     /// shamt in rs2) / c.jr(f3=4,b12=0,rs2=0) / c.jalr(f3=4,b12=1,rs2=0).
     pub(crate) fn c_q2(f3: u32, bit12: u32, rd: u8, rs2: u8) -> u16 {
-        0b10 | ((rd as u16) << 7) | ((f3 as u16) << 13) | ((bit12 as u16) << 12) | ((rs2 as u16) << 2)
+        0b10 | ((rd as u16) << 7)
+            | ((f3 as u16) << 13)
+            | ((bit12 as u16) << 12)
+            | ((rs2 as u16) << 2)
     }
 
     /// Quadrant-1 CI: rd[11:7], funct3[15:13], imm[5]=h12, imm[4:0]=h6:2.
     /// c.addi(f3=0) / c.li(f3=2) / c.lui(f3=3, rd!=2, imm!=0).
     pub(crate) fn c_q1_ci(f3: u32, rd: u8, imm: i32) -> u16 {
         let u = (imm as u16) & 0x3F;
-        0b01
-            | ((rd as u16) << 7)
-            | ((f3 as u16) << 13)
-            | ((u & 0x20) << 7)
-            | ((u & 0x1F) << 2)
+        0b01 | ((rd as u16) << 7) | ((f3 as u16) << 13) | ((u & 0x20) << 7) | ((u & 0x1F) << 2)
     }
 
     /// c.ldsp rd, off(x2): quadrant-2 CL form, funct3=011. Immediate bit
@@ -169,7 +170,7 @@ impl Asm {
     /// [0,504] (imm[2:0] are implicit zeros; rd is the full 5-bit field,
     /// x0 reserved).
     pub(crate) fn c_ldsp(rd: u8, off: u32) -> u16 {
-        debug_assert!(off % 8 == 0 && off <= 504);
+        debug_assert!(off.is_multiple_of(8) && off <= 504);
         let u = off as u16;
         (0b011u16 << 13)
             | ((u & (1 << 5)) << 7)
@@ -183,19 +184,17 @@ impl Asm {
     /// uimm = (h12:10) | (h6:5) << 3, byte offset = uimm * 8.
     pub(crate) fn c_q0_ldst(f3: u32, r01: u8, base: u8, imm: i32) -> u16 {
         let u = (imm >> 3) as u16; // 0..=31
-        0b00
-            | ((f3 as u16) << 13)
-            | (((u & 7) as u16) << 10)
+        ((f3 as u16) << 13)
+            | ((u & 7) << 10)
             | (((base & 7) as u16) << 7)
             | (((r01 & 7) as u16) << 2)
-            | (((u >> 3) as u16) << 5)
+            | ((u >> 3) << 5)
     }
 
     /// c.j: 11-bit signed offset, bit-scattered per decode_profile_c.
     pub(crate) fn c_j(off: i32) -> u16 {
         let o = (off as u16) & 0xFFF; // 12-bit imm, sign bit is imm[11]
-        0b01
-            | (5 << 13)
+        0b01 | (5 << 13)
             | ((o & 0x800) << 1)
             | (((o >> 4) & 1) << 11)
             | (((o >> 8) & 0x3) << 9)
@@ -209,8 +208,7 @@ impl Asm {
     /// c.beqz/c.bnez: rs1' [9:7]+8, 9-bit signed offset (±256 B).
     pub(crate) fn c_bz(f3: u32, rs1: u8, off: i32) -> u16 {
         let o = (off as u16) & 0x1FF; // 9-bit imm, sign bit imm[8] -> h12
-        0b01
-            | ((f3 as u16) << 13)
+        0b01 | ((f3 as u16) << 13)
             | ((o & 0x100) << 4)
             | (((o >> 3) & 0x3) << 10)
             | (((o >> 6) & 0x3) << 5)
@@ -274,7 +272,13 @@ impl Asm {
                     return;
                 }
                 self.half(Self::c_bz(cf3, rs1, 0));
-                self.fixups.push(Fixup { at, label, kind: FixKind::CBranchZ, seq, aux: 0 });
+                self.fixups.push(Fixup {
+                    at,
+                    label,
+                    kind: FixKind::CBranchZ,
+                    seq,
+                    aux: 0,
+                });
                 return;
             }
         }
@@ -289,7 +293,13 @@ impl Asm {
                 }
             }
             self.word(Self::branch_word(f3, rs1, rs2, 0));
-            self.fixups.push(Fixup { at, label, kind: FixKind::Branch, seq, aux: 0 });
+            self.fixups.push(Fixup {
+                at,
+                label,
+                kind: FixKind::Branch,
+                seq,
+                aux: 0,
+            });
             return;
         }
         // trampoline: inverted conditional skips the long jal
@@ -299,7 +309,13 @@ impl Asm {
             self.word(Self::jal_word(ZERO, off as u32));
         } else {
             self.word(Self::jal_word(ZERO, 0));
-            self.fixups.push(Fixup { at: at + 4, label, kind: FixKind::Jal, seq, aux: 0 });
+            self.fixups.push(Fixup {
+                at: at + 4,
+                label,
+                kind: FixKind::Jal,
+                seq,
+                aux: 0,
+            });
         }
     }
     pub(crate) fn beq(&mut self, rs1: u8, rs2: u8, l: usize) {
@@ -335,13 +351,25 @@ impl Asm {
                 }
             } else {
                 self.half(Self::c_j(0));
-                self.fixups.push(Fixup { at, label, kind: FixKind::CJ, seq: wseq, aux: 0 });
+                self.fixups.push(Fixup {
+                    at,
+                    label,
+                    kind: FixKind::CJ,
+                    seq: wseq,
+                    aux: 0,
+                });
                 return;
             }
         }
         let at = self.here();
         self.word(Self::jal_word(rd, 0));
-        self.fixups.push(Fixup { at, label, kind: FixKind::Jal, seq: usize::MAX, aux: 0 });
+        self.fixups.push(Fixup {
+            at,
+            label,
+            kind: FixKind::Jal,
+            seq: usize::MAX,
+            aux: 0,
+        });
     }
     pub(crate) fn ret(&mut self) {
         if self.rvc {
@@ -372,13 +400,25 @@ impl Asm {
         let at = self.here();
         self.word(0b0010111u32 | ((rd as u32) << 7)); // auipc rd, 0 (patched)
         self.word(0b0010011u32 | ((rd as u32) << 7) | ((rd as u32) << 15)); // addi rd, rd, 0
-        self.fixups.push(Fixup { at, label, kind: FixKind::PcRelHiLo, seq: usize::MAX, aux: 0 });
+        self.fixups.push(Fixup {
+            at,
+            label,
+            kind: FixKind::PcRelHiLo,
+            seq: usize::MAX,
+            aux: 0,
+        });
     }
 
     /// `addi rd, base, <lit - base>`: literal address relative to a
     /// function-wide pool-base register (2-byte c.addi when the offset is
     /// small), resolved by `finish` once the pool layout is known.
-    pub(crate) fn addi_label_off(&mut self, rd: u8, base_reg: u8, base_label: usize, lit_label: usize) {
+    pub(crate) fn addi_label_off(
+        &mut self,
+        rd: u8,
+        base_reg: u8,
+        base_label: usize,
+        lit_label: usize,
+    ) {
         let at = self.here();
         // addi rd, base, 0 (patched)
         self.word(0b0010011u32 | ((rd as u32) << 7) | ((base_reg as u32) << 15));
@@ -401,13 +441,20 @@ impl Asm {
     /// 2-byte compressed load is emitted directly with no fixup. Any
     /// other shape keeps the 4-byte PoolLd fixup path (which places no
     /// alignment requirement on the entry).
-    pub(crate) fn ld_label_off(&mut self, rd: u8, base_reg: u8, base_label: usize, lit_label: usize, lit_off: usize) {
+    pub(crate) fn ld_label_off(
+        &mut self,
+        rd: u8,
+        base_reg: u8,
+        base_label: usize,
+        lit_label: usize,
+        lit_off: usize,
+    ) {
         if self.rvc
             && base_reg == SP
             && rd != SP
             && rd != ZERO
             && lit_off <= 504
-            && lit_off % 8 == 0
+            && lit_off.is_multiple_of(8)
         {
             self.half(Self::c_ldsp(rd, lit_off as u32));
             return;
@@ -593,7 +640,6 @@ impl Asm {
         if self.rvc && rd == rs1 && rvc_win(rd) && (1..=63).contains(&shamt) {
             let h = 0b01u16
                 | (4 << 13)
-                | (0b00 << 10)
                 | (((shamt & 0x1F) as u16) << 2)
                 | (((shamt >> 5) as u16) << 12)
                 | (((rd & 7) as u16) << 7);
@@ -631,14 +677,14 @@ impl Asm {
         }
         // v ≥ 0x7FFF_F800 (rounded hi would overflow 20 bits): two 16-bit
         // halves; the temp must differ from the destination.
-        let lo16 = (v & 0xFFFF) as u64;
+        let lo16 = v & 0xFFFF;
         let hi16 = v >> 16;
         let tmp = if rd == self.sc1 { self.sc2 } else { self.sc1 };
         self.li_pair(rd, hi16);
         self.slli_(rd, rd, 16);
         match lo16 {
             0 => {}
-            0..=2047 => self.i(lo16 as i32, rd, 6, rd, 0b0010011), // ori
+            1..=2047 => self.i(lo16 as i32, rd, 6, rd, 0b0010011), // ori
             _ => {
                 self.li_pair(tmp, lo16);
                 self.r(0, tmp, rd, 6, rd, 0b0110011); // or rd, rd, tmp
@@ -715,8 +761,7 @@ impl Asm {
                         continue;
                     }
                     let imm = off as u32 & 0x1FFF;
-                    word
-                        | (((imm >> 12) & 1) << 31)
+                    word | (((imm >> 12) & 1) << 31)
                         | (((imm >> 5) & 0x3F) << 25)
                         | (((imm >> 1) & 0xF) << 8)
                         | (((imm >> 11) & 1) << 7)
@@ -728,8 +773,7 @@ impl Asm {
                         )));
                     }
                     let imm = off as u32 & 0x1F_FFFF;
-                    word
-                        | (((imm >> 1) & 0x3FF) << 21)
+                    word | (((imm >> 1) & 0x3FF) << 21)
                         | (((imm >> 11) & 1) << 20)
                         | (((imm >> 12) & 0xFF) << 12)
                         | (((imm >> 20) & 1) << 31)
@@ -737,7 +781,7 @@ impl Asm {
                 FixKind::PcRelHiLo => {
                     let hi = ((off + 0x800) >> 12) as u32 & 0xFF_FFF;
                     let lo = off - ((hi as i64) << 12);
-                    let rd = ((word >> 7) & 0x1F) as u32;
+                    let rd = (word >> 7) & 0x1F;
                     let w_lo = ((lo as u32 & 0xFFF) << 20) | (rd << 15) | (rd << 7) | 0b0010011;
                     self.buf[f.at + 4..f.at + 8].copy_from_slice(&w_lo.to_le_bytes());
                     (hi << 12) | (rd << 7) | 0b0010111

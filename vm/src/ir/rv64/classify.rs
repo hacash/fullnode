@@ -1,6 +1,5 @@
 use super::*;
 
-
 /// P3-V2IMPL: the list side of a `FramePlan` — `kind` is index-aligned with
 /// slots; `lits` carries the compile-time element values of `Rodata`
 /// tables (empty for the other kinds; T19: one full u128 per element, the
@@ -16,53 +15,54 @@ pub(crate) struct ListPlanData {
     pub(crate) ew: Vec<u32>,
     /// T16: slot is a map-produced Bytes-element list (KEYS / a Bytes-
     /// valued VALUES). Index-aligned with slots; false elsewhere.
+    #[allow(dead_code)]
     pub(crate) bytes_elem: Vec<bool>,
 }
 
 /// Every child of `node` in evaluation order.
 pub(crate) fn children(node: &dyn IRNode) -> Vec<&dyn IRNode> {
-    fn push_box<'a>(out: &mut Vec<&'a dyn IRNode>, b: &'a Box<dyn IRNode>) {
-        out.push(&**b);
+    fn push_box<'a>(out: &mut Vec<&'a dyn IRNode>, b: &'a dyn IRNode) {
+        out.push(b);
     }
     let any = node.as_any();
     let mut out = Vec::new();
     if let Some(n) = any.downcast_ref::<IRNodeWrapOne>() {
-        push_box(&mut out, &n.node);
+        push_box(&mut out, &*n.node);
     } else if let Some(n) = any.downcast_ref::<IRNodeSingle>() {
-        push_box(&mut out, &n.subx);
+        push_box(&mut out, &*n.subx);
     } else if let Some(n) = any.downcast_ref::<IRNodeDouble>() {
-        push_box(&mut out, &n.subx);
-        push_box(&mut out, &n.suby);
+        push_box(&mut out, &*n.subx);
+        push_box(&mut out, &*n.suby);
     } else if let Some(n) = any.downcast_ref::<IRNodeTriple>() {
-        push_box(&mut out, &n.subx);
-        push_box(&mut out, &n.suby);
-        push_box(&mut out, &n.subz);
+        push_box(&mut out, &*n.subx);
+        push_box(&mut out, &*n.suby);
+        push_box(&mut out, &*n.subz);
     } else if let Some(n) = any.downcast_ref::<IRNodeParam1Double>() {
         // T26 FIN2: the fin call's argv subtrees are plain expressions —
         // every walk (slot typing, Nil tracking, width joins, the u256
         // scan) must see them like any other op's operands.
-        push_box(&mut out, &n.subx);
-        push_box(&mut out, &n.suby);
+        push_box(&mut out, &*n.subx);
+        push_box(&mut out, &*n.suby);
     } else if let Some(n) = any.downcast_ref::<IRNodeParam1Triple>() {
         // T26 FIN3/FINP3/FINPOW3 (same shape family)
-        push_box(&mut out, &n.subx);
-        push_box(&mut out, &n.suby);
-        push_box(&mut out, &n.subz);
+        push_box(&mut out, &*n.subx);
+        push_box(&mut out, &*n.suby);
+        push_box(&mut out, &*n.subz);
     } else if let Some(n) = any.downcast_ref::<IRNodeParam1Quad>() {
         // T26 FIN4/FINP4 (same shape family)
-        push_box(&mut out, &n.subx);
-        push_box(&mut out, &n.suby);
-        push_box(&mut out, &n.subz);
-        push_box(&mut out, &n.subw);
+        push_box(&mut out, &*n.subx);
+        push_box(&mut out, &*n.suby);
+        push_box(&mut out, &*n.subz);
+        push_box(&mut out, &*n.subw);
     } else if let Some(n) = any.downcast_ref::<IRNodeParamsSingle>() {
-        push_box(&mut out, &n.subx);
+        push_box(&mut out, &*n.subx);
     } else if let Some(n) = any.downcast_ref::<IRNodeParam1Single>() {
-        push_box(&mut out, &n.subx);
+        push_box(&mut out, &*n.subx);
     } else if let Some(n) = any.downcast_ref::<IRNodeParam2Single>() {
-        push_box(&mut out, &n.subx);
+        push_box(&mut out, &*n.subx);
     } else if let Some(n) = any.downcast_ref::<IRNodeArray>() {
         for s in &n.subs {
-            push_box(&mut out, s);
+            push_box(&mut out, &**s);
         }
     }
     out
@@ -227,12 +227,7 @@ pub(crate) fn map_slot_kind(slot: &[SlotTy], idx: usize) -> MapValKind {
 /// — stays on the generic path and rejects there).
 pub(crate) fn compound_assign_parts(
     node: &dyn IRNode,
-) -> Option<(
-    &dyn IRNode,
-    &dyn IRNode,
-    &dyn IRNode,
-    Bytecode,
-)> {
+) -> Option<(&dyn IRNode, &dyn IRNode, &dyn IRNode, Bytecode)> {
     let arr = node.as_any().downcast_ref::<IRNodeArray>()?;
     if arr.inst != Bytecode::IRLIST || arr.subs.len() != 5 {
         return None;
@@ -259,7 +254,9 @@ pub(crate) fn compound_assign_parts(
 /// read/modify/write). Returns the value subtree, the slot index and the
 /// arithmetic opcode when `node` is exactly that shape (any other
 /// IRBYTECODE payload stays on the generic path and rejects there).
-pub(crate) fn local_compound_assign_parts(node: &dyn IRNode) -> Option<(&dyn IRNode, u8, Bytecode)> {
+pub(crate) fn local_compound_assign_parts(
+    node: &dyn IRNode,
+) -> Option<(&dyn IRNode, u8, Bytecode)> {
     let arr = node.as_any().downcast_ref::<IRNodeArray>()?;
     if arr.inst != Bytecode::IRLIST || arr.subs.len() != 2 {
         return None;
@@ -277,7 +274,9 @@ pub(crate) fn expr_is_list_valued(node: &dyn IRNode, slot: &[SlotTy]) -> bool {
     if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
         return expr_is_list_valued(&*w.node, slot);
     }
-    let Ok(op) = Bytecode::try_from_u8(node.bytecode()) else { return false };
+    let Ok(op) = Bytecode::try_from_u8(node.bytecode()) else {
+        return false;
+    };
     use Bytecode::*;
     match op {
         NEWLIST | PACKLIST | APPEND | CLEAR => true,
@@ -305,17 +304,18 @@ pub(crate) fn expr_is_list_valued(node: &dyn IRNode, slot: &[SlotTy]) -> bool {
         // statement (its POP tail discards the container) — at a block drop
         // position it is the admitted mutation form, like APPEND/ITEMSET.
         IRLIST | IRBLOCK | IRBLOCKR if compound_assign_parts(node).is_some() => true,
-        // T16: KEYS/VALUES yield a fresh compo list (the map snapshot).
-        KEYS | VALUES => true,
         GET | GET0 | GET1 | GET2 | GET3 => slot_get_index(node)
-            .map(|i| matches!(slot.get(i as usize), Some(SlotTy::List) | Some(SlotTy::ListBytes)))
+            .map(|i| {
+                matches!(
+                    slot.get(i as usize),
+                    Some(SlotTy::List) | Some(SlotTy::ListBytes)
+                )
+            })
             .unwrap_or(false),
         CHOOSE | IRIFR => node
             .as_any()
             .downcast_ref::<IRNodeTriple>()
-            .map(|t| {
-                expr_is_list_valued(&*t.suby, slot) || expr_is_list_valued(&*t.subz, slot)
-            })
+            .map(|t| expr_is_list_valued(&*t.suby, slot) || expr_is_list_valued(&*t.subz, slot))
             .unwrap_or(false),
         IRLIST | IRBLOCK | IRBLOCKR => node
             .as_any()
@@ -337,7 +337,9 @@ pub(crate) fn expr_is_map_valued(node: &dyn IRNode, slot: &[SlotTy]) -> bool {
     if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
         return expr_is_map_valued(&*w.node, slot);
     }
-    let Ok(op) = Bytecode::try_from_u8(node.bytecode()) else { return false };
+    let Ok(op) = Bytecode::try_from_u8(node.bytecode()) else {
+        return false;
+    };
     use Bytecode::*;
     let receiver_is_map = |n: &dyn IRNode| {
         slot_get_index(n)
@@ -484,7 +486,10 @@ pub(crate) fn expr_touches_slot(node: &dyn IRNode, s: usize) -> bool {
     if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
         return expr_touches_slot(&*w.node, s);
     }
-    if slot_get_index(node).map(|i| i as usize == s).unwrap_or(false) {
+    if slot_get_index(node)
+        .map(|i| i as usize == s)
+        .unwrap_or(false)
+    {
         return true;
     }
     children(node).into_iter().any(|c| expr_touches_slot(c, s))
@@ -499,14 +504,20 @@ pub(crate) fn expr_has_stmt_form(node: &dyn IRNode) -> bool {
     if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
         return expr_has_stmt_form(&*w.node);
     }
-    let Ok(op) = Bytecode::try_from_u8(node.bytecode()) else { return false };
+    let Ok(op) = Bytecode::try_from_u8(node.bytecode()) else {
+        return false;
+    };
     if matches!(
         op,
-        Bytecode::IRLIST | Bytecode::IRBLOCK | Bytecode::IRBLOCKR | Bytecode::IRIF | Bytecode::IRWHILE
+        Bytecode::IRLIST
+            | Bytecode::IRBLOCK
+            | Bytecode::IRBLOCKR
+            | Bytecode::IRIF
+            | Bytecode::IRWHILE
     ) {
         return true;
     }
-    children(node).into_iter().any(|c| expr_has_stmt_form(c))
+    children(node).into_iter().any(expr_has_stmt_form)
 }
 
 /// The receiver slot of an admitted list op (ITEMGET/APPEND/CLEAR/LENGTH/
@@ -518,9 +529,7 @@ pub(crate) fn list_receiver_slot(node: &dyn IRNode, slot: &[SlotTy], op: Bytecod
     if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
         return list_receiver_slot(&*w.node, slot, op);
     }
-    match slot_get_index(node)
-        .filter(|i| matches!(slot.get(*i as usize), Some(SlotTy::List)))
-    {
+    match slot_get_index(node).filter(|i| matches!(slot.get(*i as usize), Some(SlotTy::List))) {
         Some(i) => Ok(i as usize),
         None => errf!("rv64 lower: opcode {op:?} is outside the translatable kernel subset"),
     }
@@ -528,7 +537,11 @@ pub(crate) fn list_receiver_slot(node: &dyn IRNode, slot: &[SlotTy], op: Bytecod
 
 /// T16: the receiver of a READ-ONLY list consumer (ITEMGET/LENGTH/HASKEY)
 /// — admits both the uint-element class and the map-produced Bytes class.
-pub(crate) fn list_any_receiver_slot(node: &dyn IRNode, slot: &[SlotTy], op: Bytecode) -> Ret<usize> {
+pub(crate) fn list_any_receiver_slot(
+    node: &dyn IRNode,
+    slot: &[SlotTy],
+    op: Bytecode,
+) -> Ret<usize> {
     if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
         return list_any_receiver_slot(&*w.node, slot, op);
     }
@@ -548,7 +561,9 @@ pub(crate) fn map_receiver_slot(node: &dyn IRNode, slot: &[SlotTy], op: Bytecode
         return map_receiver_slot(&*w.node, slot, op);
     }
     match slot_get_index(node).filter(|i| {
-        slot.get(*i as usize).map(|t| is_map_slot(*t)).unwrap_or(false)
+        slot.get(*i as usize)
+            .map(|t| is_map_slot(*t))
+            .unwrap_or(false)
     }) {
         Some(i) => Ok(i as usize),
         None => errf!(

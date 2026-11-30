@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 
-use hex;
 
 /// Source map for human-readable decompilation: maps bytecode/IR indices back
 /// to fitsh source names (libraries, function selectors, local slots, const
@@ -35,6 +34,7 @@ pub struct LibInfo {
 }
 
 #[derive(Debug, Clone)]
+#[derive(Default)]
 pub struct SourceMap {
     libs: HashMap<u8, LibInfo>,
     funcs: HashMap<FnSign, String>,
@@ -47,21 +47,6 @@ pub struct SourceMap {
     const_name_to_val: HashMap<String, String>,
 }
 
-impl Default for SourceMap {
-    fn default() -> Self {
-        Self {
-            libs: HashMap::new(),
-            funcs: HashMap::new(),
-            slots: HashMap::new(),
-            params: Vec::new(),
-            param_prelude_count: None,
-            lets: HashSet::new(),
-            vars: HashSet::new(),
-            const_val_to_name: HashMap::new(),
-            const_name_to_val: HashMap::new(),
-        }
-    }
-}
 
 impl SourceMap {
     /// Keep only function labels for security-sensitive review output. Slot names,
@@ -355,7 +340,6 @@ impl SourceMap {
             let mut consts: Vec<(&String, &String)> = self
                 .const_name_to_val
                 .iter()
-                .map(|(name, value)| (name, value))
                 .collect();
             consts.sort_by(|a, b| a.0.cmp(b.0));
             let mut buf = String::from("\"consts\":[");

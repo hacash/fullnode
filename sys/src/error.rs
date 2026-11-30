@@ -151,10 +151,11 @@ impl Error {
         let primary_was_abort = primary.is_abort();
         primary.msg = Self::append_secondary_message(primary.msg, secondary_text);
         primary.kind = kind;
-        if kind == ErrorKind::Abort && !primary_was_abort {
-            if let Some(code) = secondary_code {
-                primary = primary.with_code(code);
-            }
+        if kind == ErrorKind::Abort
+            && !primary_was_abort
+            && let Some(code) = secondary_code
+        {
+            primary = primary.with_code(code);
         }
         primary
     }

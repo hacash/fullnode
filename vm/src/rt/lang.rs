@@ -71,6 +71,7 @@ keyword_define! {
     ByteCode  : "bytecode"
     IrCode    : "ircode"
     Contract  : "contract"
+    Lockscript : "lockscript"
     Library   : "library"
     Inherit   : "inherit"
     Abstract  : "abstract"
@@ -336,10 +337,17 @@ irfn_define! {
 pub struct TokenSpan {
     pub line: u32,
     pub col: u32,
+    /// Index into the loader's file table. `0` is the entry file. Display
+    /// stays `{line}:{col}`; the file name is resolved by the caller.
+    pub file: u16,
 }
 
 impl TokenSpan {
-    pub const NONE: Self = Self { line: 0, col: 0 };
+    pub const NONE: Self = Self {
+        line: 0,
+        col: 0,
+        file: 0,
+    };
     /// `Some` only for real positions (line 0 = synthesized/unknown).
     pub fn known(&self) -> bool {
         self.line != 0

@@ -20,12 +20,10 @@ pub fn pickout_diamond_mint_action(tx: &dyn Transaction) -> Option<HacdMint> {
 pub fn pickout_diamond_mint_action_from_block(
     blk: &dyn Block,
 ) -> Option<(usize, base::TxRef, HacdMint)> {
-    let mut txposi: usize = 0;
-    for tx in blk.transactions() {
+    for (txposi, tx) in blk.transactions().iter().enumerate() {
         if let Some(act) = pickout_diamond_mint_action(tx.as_ref()) {
             return Some((txposi, tx.clone(), act));
         }
-        txposi += 1;
     }
     None
 }

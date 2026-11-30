@@ -10,10 +10,10 @@ pub mod decode;
 pub mod interp;
 pub mod verify;
 
-pub use config::CalcHostConfig;
 /// Re-exported so packers and tests can name the chain caps through the
 /// public `calc` module (`vm::rt` is crate-private).
 pub use crate::rt::SpaceCap;
+pub use config::CalcHostConfig;
 // x86-64 AOT. Official builds turn `calc-aot` on and `CalcFnObj::run` executes
 // it in lockstep with the interpreter. See `aot.rs`.
 #[cfg(all(feature = "calc-aot", target_arch = "x86_64"))]
@@ -25,11 +25,11 @@ mod isa_tests;
 use crate::rt::{ItrErr, ItrErrCode, VmrtRes};
 
 pub use container::{
-    profile_admitted, profile_has_bitmanip, profile_has_compressed, profile_has_hash, profile_known,
-    CALC_PROFILE_BITMANIP, CALC_PROFILE_COMPRESSED, CALC_PROFILE_HASH,
-    CALC_PROFILE_RV64IM, CALC_PROFILE_RV64IM_B, CALC_PROFILE_RV64IMC, CALC_PROFILE_RV64IMC_B,
+    CALC_PROFILE_BITMANIP, CALC_PROFILE_COMPRESSED, CALC_PROFILE_HASH, CALC_PROFILE_RV64IM,
+    CALC_PROFILE_RV64IM_B, CALC_PROFILE_RV64IMC, CALC_PROFILE_RV64IMC_B,
     CODE_BASE as CALC_CODE_BASE, HALT_STUB as CALC_HALT_STUB,
-    IMAGE_ID_DOMAIN as CALC_IMAGE_ID_DOMAIN,
+    IMAGE_ID_DOMAIN as CALC_IMAGE_ID_DOMAIN, profile_admitted, profile_has_bitmanip,
+    profile_has_compressed, profile_has_hash, profile_known,
 };
 
 /// Exchange rate: 1 compute = 56 cycles. CONSENSUS CONSTANT: changing this
@@ -285,13 +285,14 @@ impl CalcFnObj {
     ) -> VmrtRes<Self> {
         let module = verify::verify_container_with_cap(&c, cap)?;
         #[cfg(all(feature = "calc-aot", target_arch = "x86_64"))]
-        let aot = if host.aot_mount {
-            Some(aot::aot_compile(&module).ok_or_else(|| {
-                ItrErr::new(ItrErrCode::ContractError, "calc aot compile failed")
-            })?)
-        } else {
-            None
-        };
+        let aot =
+            if host.aot_mount {
+                Some(aot::aot_compile(&module).ok_or_else(|| {
+                    ItrErr::new(ItrErrCode::ContractError, "calc aot compile failed")
+                })?)
+            } else {
+                None
+            };
         #[cfg(not(all(feature = "calc-aot", target_arch = "x86_64")))]
         let _ = host;
         Ok(Self {
@@ -414,17 +415,13 @@ impl CalcFnObj {
             return calc_exec(Err(CalcAbort2::Trap), 0, 0, 0, 0);
         }
         if limits.resource >= 0
-            && in_res
-                .saturating_add(mem_res)
-                .saturating_add(out_res_max)
-                > limits.resource
+            && in_res.saturating_add(mem_res).saturating_add(out_res_max) > limits.resource
         {
             return calc_exec(Err(CalcAbort2::OutOfResource), 0, 0, 0, 0);
         }
         // The per-call setup charge (memory allocation + zeroing + image
         // copies) is deducted up front and always kept, even on traps.
-        let setup =
-            CALC_SETUP_BASE_CYCLES + (lay.usable_len / 1024) * CALC_SETUP_PER_KIB_CYCLES;
+        let setup = CALC_SETUP_BASE_CYCLES + (lay.usable_len / 1024) * CALC_SETUP_PER_KIB_CYCLES;
         if limits.cycles < setup {
             // Terminal OutOfGas: report the attempted setup charge only, not
             // the whole remaining budget. A tx reaching this abort cannot be
@@ -461,8 +458,8 @@ impl CalcFnObj {
         #[cfg(all(feature = "calc-aot", target_arch = "x86_64"))]
         if let Some(aot) = self.aot.as_ref() {
             let budget = limits.cycles - setup;
-            let (interp_out, interp_regs, interp_mem) = match std::panic::catch_unwind(
-                std::panic::AssertUnwindSafe(|| {
+            let (interp_out, interp_regs, interp_mem) =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let (r, regs, mem) = interp::run_lockstep(
                         &self.module,
                         &self.container,
@@ -471,21 +468,19 @@ impl CalcFnObj {
                         limits.deadline,
                     );
                     (engine_from_interp(setup, r), regs, mem)
-                }),
-            ) {
-                Ok(out) => out,
-                Err(_) => return calc_exec(Err(CalcAbort2::EngineMismatch), 0, 0, 0, 0),
-            };
-            let (aot_out, aot_regs, aot_mem) = match std::panic::catch_unwind(
-                std::panic::AssertUnwindSafe(|| {
+                })) {
+                    Ok(out) => out,
+                    Err(_) => return calc_exec(Err(CalcAbort2::EngineMismatch), 0, 0, 0, 0),
+                };
+            let (aot_out, aot_regs, aot_mem) =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let (out, regs, mem) =
                         aot.run_with_state(&self.module, &self.container, input, budget);
                     (engine_from_aot(setup, out), regs, mem)
-                }),
-            ) {
-                Ok(out) => out,
-                Err(_) => return calc_exec(Err(CalcAbort2::EngineMismatch), 0, 0, 0, 0),
-            };
+                })) {
+                    Ok(out) => out,
+                    Err(_) => return calc_exec(Err(CalcAbort2::EngineMismatch), 0, 0, 0, 0),
+                };
             if matches!(interp_out.result, Err(CalcAbort2::Deadline)) {
                 return calc_exec(
                     Err(CalcAbort2::Deadline),
@@ -546,7 +541,11 @@ fn engine_from_interp(
                 interp::CalcAbort::OutOfGas => (CalcAbort2::OutOfGas, 0),
                 interp::CalcAbort::Deadline => (CalcAbort2::Deadline, 0),
             };
-            EngineOut { result: Err(cls), cycles_used: setup + used, exit_code }
+            EngineOut {
+                result: Err(cls),
+                cycles_used: setup + used,
+                exit_code,
+            }
         }
     }
 }
@@ -587,9 +586,8 @@ fn calc_exec(
 /// ceil(a / b) for non-negative a and positive b.
 #[inline(always)]
 pub(crate) fn ceil_div(a: u64, b: u64) -> u64 {
-    a / b + u64::from(a % b != 0)
+    a / b + u64::from(!a.is_multiple_of(b))
 }
-
 
 /// SHA-256 of `data` (receipt / image-id helper).
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
@@ -660,7 +658,10 @@ pub fn pack_code(
         entry,
         input_max,
         output_max,
-        vec![container::CalcSegment::rx(container::CODE_BASE as u32, code)],
+        vec![container::CalcSegment::rx(
+            container::CODE_BASE as u32,
+            code,
+        )],
     )
 }
 
@@ -680,24 +681,9 @@ pub fn pack_regions(
     init: Vec<u8>,
 ) -> VmrtRes<container::CalcContainer> {
     let c = container::CalcContainer::from_regions(
-        profile,
-        mem_kib,
-        entry,
-        code,
-        rodata,
-        init,
-        input_max,
-        output_max,
+        profile, mem_kib, entry, code, rodata, init, input_max, output_max,
     );
-    pack_container(
-        cap,
-        profile,
-        mem_kib,
-        entry,
-        input_max,
-        output_max,
-        c.segs,
-    )
+    pack_container(cap, profile, mem_kib, entry, input_max, output_max, c.segs)
 }
 
 /// Pack an ELF64 little-endian RISC-V (`e_machine` 243) image into a calc
@@ -820,15 +806,21 @@ fn elf_err(t: &str) -> ItrErr {
 }
 
 fn ru16(b: &[u8], o: usize) -> VmrtRes<u16> {
-    let s = b.get(o..o + 2).ok_or_else(|| elf_err("calc elf: truncated"))?;
+    let s = b
+        .get(o..o + 2)
+        .ok_or_else(|| elf_err("calc elf: truncated"))?;
     Ok(u16::from_le_bytes([s[0], s[1]]))
 }
 fn ru32(b: &[u8], o: usize) -> VmrtRes<u32> {
-    let s = b.get(o..o + 4).ok_or_else(|| elf_err("calc elf: truncated"))?;
+    let s = b
+        .get(o..o + 4)
+        .ok_or_else(|| elf_err("calc elf: truncated"))?;
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 fn ru64(b: &[u8], o: usize) -> VmrtRes<u64> {
-    let s = b.get(o..o + 8).ok_or_else(|| elf_err("calc elf: truncated"))?;
+    let s = b
+        .get(o..o + 8)
+        .ok_or_else(|| elf_err("calc elf: truncated"))?;
     Ok(u64::from_le_bytes([
         s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
     ]))
@@ -852,7 +844,8 @@ fn cstr_at(buf: &[u8], off: u64) -> VmrtRes<String> {
 fn sec_bytes<'a>(elf: &'a [u8], sec: &ElfSec) -> VmrtRes<&'a [u8]> {
     let off = usize::try_from(sec.offset).map_err(|_| elf_err("calc elf: section offset"))?;
     let len = usize::try_from(sec.size).map_err(|_| elf_err("calc elf: section size"))?;
-    elf.get(off..off + len).ok_or_else(|| elf_err("calc elf: section out of file"))
+    elf.get(off..off + len)
+        .ok_or_else(|| elf_err("calc elf: section out of file"))
 }
 
 fn parse_elf64_riscv(elf: &[u8], profile: u8) -> VmrtRes<ParsedElf> {
@@ -896,10 +889,16 @@ fn parse_elf64_riscv(elf: &[u8], profile: u8) -> VmrtRes<ParsedElf> {
         sections.reserve(e_shnum);
         for i in 0..e_shnum {
             let base = e_shoff
-                .checked_add((i as u64).checked_mul(e_shentsize).ok_or_else(|| elf_err("calc elf: shoff"))?)
+                .checked_add(
+                    (i as u64)
+                        .checked_mul(e_shentsize)
+                        .ok_or_else(|| elf_err("calc elf: shoff"))?,
+                )
                 .ok_or_else(|| elf_err("calc elf: shoff"))?;
             let base = usize::try_from(base).map_err(|_| elf_err("calc elf: shoff"))?;
-            let hdr = elf.get(base..base + 64).ok_or_else(|| elf_err("calc elf: truncated section header"))?;
+            let hdr = elf
+                .get(base..base + 64)
+                .ok_or_else(|| elf_err("calc elf: truncated section header"))?;
             sections.push(ElfSec {
                 name: String::new(),
                 typ: ru32(hdr, 4)?,
@@ -912,7 +911,11 @@ fn parse_elf64_riscv(elf: &[u8], profile: u8) -> VmrtRes<ParsedElf> {
         let shstr = sec_bytes(elf, &sections[e_shstrndx])?.to_vec();
         for (i, sec) in sections.iter_mut().enumerate() {
             let base = e_shoff
-                .checked_add((i as u64).checked_mul(e_shentsize).ok_or_else(|| elf_err("calc elf: shoff"))?)
+                .checked_add(
+                    (i as u64)
+                        .checked_mul(e_shentsize)
+                        .ok_or_else(|| elf_err("calc elf: shoff"))?,
+                )
                 .ok_or_else(|| elf_err("calc elf: shoff"))?;
             let base = usize::try_from(base).map_err(|_| elf_err("calc elf: shoff"))?;
             let name_off = ru32(elf, base)?;
@@ -940,10 +943,16 @@ fn parse_elf64_riscv(elf: &[u8], profile: u8) -> VmrtRes<ParsedElf> {
     let mut segs = Vec::new();
     for i in 0..e_phnum {
         let base = e_phoff
-            .checked_add((i as u64).checked_mul(e_phentsize).ok_or_else(|| elf_err("calc elf: phoff"))?)
+            .checked_add(
+                (i as u64)
+                    .checked_mul(e_phentsize)
+                    .ok_or_else(|| elf_err("calc elf: phoff"))?,
+            )
             .ok_or_else(|| elf_err("calc elf: phoff"))?;
         let base = usize::try_from(base).map_err(|_| elf_err("calc elf: phoff"))?;
-        let hdr = elf.get(base..base + 56).ok_or_else(|| elf_err("calc elf: truncated phdr"))?;
+        let hdr = elf
+            .get(base..base + 56)
+            .ok_or_else(|| elf_err("calc elf: truncated phdr"))?;
         let p_type = ru32(hdr, 0)?;
         let p_flags = ru32(hdr, 4)?;
         let p_offset = ru64(hdr, 8)?;
@@ -962,7 +971,8 @@ fn parse_elf64_riscv(elf: &[u8], profile: u8) -> VmrtRes<ParsedElf> {
         }
         let vaddr = u32::try_from(p_vaddr).map_err(|_| elf_err("calc elf: p_vaddr exceeds u32"))?;
         let memsz = u32::try_from(p_memsz).map_err(|_| elf_err("calc elf: p_memsz exceeds u32"))?;
-        let filesz = usize::try_from(p_filesz).map_err(|_| elf_err("calc elf: p_filesz exceeds usize"))?;
+        let filesz =
+            usize::try_from(p_filesz).map_err(|_| elf_err("calc elf: p_filesz exceeds usize"))?;
         if filesz as u64 > p_memsz {
             return Err(elf_err("calc elf: p_filesz exceeds p_memsz"));
         }
@@ -997,21 +1007,27 @@ fn parse_elf64_riscv(elf: &[u8], profile: u8) -> VmrtRes<ParsedElf> {
     let mut entry = u32::try_from(e_entry).map_err(|_| elf_err("calc elf: e_entry exceeds u32"))?;
     if let Some(symtab) = sections.iter().find(|s| s.name == ".symtab") {
         let str_idx = symtab.link as usize;
-        let strtab = sections.get(str_idx).ok_or_else(|| elf_err("calc elf: bad strtab"))?;
+        let strtab = sections
+            .get(str_idx)
+            .ok_or_else(|| elf_err("calc elf: bad strtab"))?;
         let strbytes = sec_bytes(elf, strtab)?;
         let syms = sec_bytes(elf, symtab)?;
-        let entsize = if symtab.entsize == 0 { 24 } else { symtab.entsize as usize };
+        let entsize = if symtab.entsize == 0 {
+            24
+        } else {
+            symtab.entsize as usize
+        };
         if entsize >= 24 {
             let mut off = 0;
             while off + entsize <= syms.len() {
                 let name_off = ru32(syms, off)?;
                 let value = ru64(syms, off + 8)?;
-                if let Ok(name) = cstr_at(strbytes, name_off as u64) {
-                    if name == "calc_entry" {
-                        entry = u32::try_from(value)
-                            .map_err(|_| elf_err("calc elf: calc_entry exceeds u32"))?;
-                        break;
-                    }
+                if let Ok(name) = cstr_at(strbytes, name_off as u64)
+                    && name == "calc_entry"
+                {
+                    entry = u32::try_from(value)
+                        .map_err(|_| elf_err("calc elf: calc_entry exceeds u32"))?;
+                    break;
                 }
                 off += entsize;
             }
@@ -1144,7 +1160,11 @@ mod tests {
     fn synth_elf(bss_addr: u64, bss_size: u64, symbol: bool) -> Vec<u8> {
         let text = halt_text();
         let shstr = b"\0.text\0.bss\0.symtab\0.strtab\0.shstrtab\0";
-        let strtab = if symbol { b"\0calc_entry\0".to_vec() } else { b"\0other\0".to_vec() };
+        let strtab = if symbol {
+            b"\0calc_entry\0".to_vec()
+        } else {
+            b"\0other\0".to_vec()
+        };
         let mut sym = vec![0u8; 24];
         sym.extend_from_slice(&1u32.to_le_bytes());
         sym.extend_from_slice(&[0x12, 0]);
@@ -1164,23 +1184,39 @@ mod tests {
         body.extend_from_slice(shstr);
         let shoff = body.len() as u64;
 
-        let mut ph = |i: usize, typ: u32, flags: u32, off: u64, vaddr: u64, filesz: u64, memsz: u64| {
-            let at = 64 + i * 56;
-            body[at..at + 4].copy_from_slice(&typ.to_le_bytes());
-            body[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
-            body[at + 8..at + 16].copy_from_slice(&off.to_le_bytes());
-            body[at + 16..at + 24].copy_from_slice(&vaddr.to_le_bytes());
-            body[at + 24..at + 32].copy_from_slice(&vaddr.to_le_bytes());
-            body[at + 32..at + 40].copy_from_slice(&filesz.to_le_bytes());
-            body[at + 40..at + 48].copy_from_slice(&memsz.to_le_bytes());
-            body[at + 48..at + 56].copy_from_slice(&1u64.to_le_bytes());
-        };
-        ph(0, 1, 5, text_off, container::CODE_BASE, text.len() as u64, text.len() as u64);
+        let mut ph =
+            |i: usize, typ: u32, flags: u32, off: u64, vaddr: u64, filesz: u64, memsz: u64| {
+                let at = 64 + i * 56;
+                body[at..at + 4].copy_from_slice(&typ.to_le_bytes());
+                body[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
+                body[at + 8..at + 16].copy_from_slice(&off.to_le_bytes());
+                body[at + 16..at + 24].copy_from_slice(&vaddr.to_le_bytes());
+                body[at + 24..at + 32].copy_from_slice(&vaddr.to_le_bytes());
+                body[at + 32..at + 40].copy_from_slice(&filesz.to_le_bytes());
+                body[at + 40..at + 48].copy_from_slice(&memsz.to_le_bytes());
+                body[at + 48..at + 56].copy_from_slice(&1u64.to_le_bytes());
+            };
+        ph(
+            0,
+            1,
+            5,
+            text_off,
+            container::CODE_BASE,
+            text.len() as u64,
+            text.len() as u64,
+        );
         if bss_size > 0 {
             ph(1, 1, 6, 0, bss_addr, 0, bss_size);
         }
 
-        let mut sh = |name: u32, typ: u32, flags: u64, addr: u64, off: u64, size: u64, link: u32, entsize: u64| {
+        let mut sh = |name: u32,
+                      typ: u32,
+                      flags: u64,
+                      addr: u64,
+                      off: u64,
+                      size: u64,
+                      link: u32,
+                      entsize: u64| {
             let mut h = Vec::new();
             h.extend_from_slice(&name.to_le_bytes());
             h.extend_from_slice(&typ.to_le_bytes());
@@ -1195,7 +1231,16 @@ mod tests {
             body.extend_from_slice(&h);
         };
         sh(0, 0, 0, 0, 0, 0, 0, 0);
-        sh(1, 1, 6, container::CODE_BASE, text_off, text.len() as u64, 0, 0);
+        sh(
+            1,
+            1,
+            6,
+            container::CODE_BASE,
+            text_off,
+            text.len() as u64,
+            0,
+            0,
+        );
         sh(7, 8, 3, bss_addr, 0, bss_size, 0, 0);
         sh(12, 2, 0, 0, sym_off, sym.len() as u64, 4, 24);
         sh(20, 3, 0, 0, str_off, strtab.len() as u64, 0, 0);
@@ -1316,14 +1361,27 @@ mod tests {
     #[test]
     fn pack_elf_keeps_bss_off_chain_and_uses_calc_entry() {
         let data_base = container::CODE_BASE + halt_text().len() as u64;
-        let ok = pack_elf(&SpaceCap::new(0), &synth_elf(data_base, 16, true), 0, 5, 64, 64)
-            .unwrap();
+        let ok = pack_elf(
+            &SpaceCap::new(0),
+            &synth_elf(data_base, 16, true),
+            0,
+            5,
+            64,
+            64,
+        )
+        .unwrap();
         assert_eq!(ok.entry, container::CODE_BASE as u32);
         assert_eq!(ok.first_rx_data(), halt_text());
         assert_eq!(ok.rw_filesz(), 0);
         assert_eq!(ok.layout().stack_bottom, data_base + 16 + CALC_STACK_GUARD);
-        let min = pack_elf_min_mem(&SpaceCap::new(0), &synth_elf(data_base, 16, true), 0, 64, 64)
-            .unwrap();
+        let min = pack_elf_min_mem(
+            &SpaceCap::new(0),
+            &synth_elf(data_base, 16, true),
+            0,
+            64,
+            64,
+        )
+        .unwrap();
         assert!(min.layout().fits());
         assert!(min.mem_kib <= 8);
         let err = pack_elf(
@@ -1336,8 +1394,15 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("memory overflows"), "{err}");
-        let from_ehdr =
-            pack_elf(&SpaceCap::new(0), &synth_elf(data_base, 16, false), 0, 5, 64, 64).unwrap();
+        let from_ehdr = pack_elf(
+            &SpaceCap::new(0),
+            &synth_elf(data_base, 16, false),
+            0,
+            5,
+            64,
+            64,
+        )
+        .unwrap();
         assert_eq!(from_ehdr.entry, container::CODE_BASE as u32);
     }
 

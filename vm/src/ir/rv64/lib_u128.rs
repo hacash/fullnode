@@ -5,6 +5,9 @@ use super::*;
 /// 128-bit operand paths have legal constants above it (`x / 2^100`).
 /// Same node family as `int_literal` (pure int literals; cast-wrapped
 /// forms fall through and keep the general lowering).
+/// One (lo,hi) offset triple per u128 lane of the u256 save area.
+type LaneOffsetTriple = ((u8, u8), (u8, u8), (u8, u8));
+
 pub(crate) fn u128_literal(node: &dyn IRNode) -> Option<u128> {
     crate::lang::ir_literal_value(node)
         .ok()
@@ -13,7 +16,6 @@ pub(crate) fn u128_literal(node: &dyn IRNode) -> Option<u128> {
 }
 
 impl<'a> Lower<'a> {
-
     /// Pop one operand of static width `w` as a (lo, hi) register pair.
     /// A sub-128 operand is zero-extended (the interpreter's widen-to-max
     /// arithmetic casts uints up without loss); `None` (bool-ish) passes
@@ -47,7 +49,7 @@ impl<'a> Lower<'a> {
         wx: Option<u32>,
         wy: Option<u32>,
         wz: Option<u32>,
-    ) -> Ret<((u8, u8), (u8, u8), (u8, u8))> {
+    ) -> Ret<LaneOffsetTriple> {
         let s = self.u256_save_off;
         if s < 0 {
             return errf!(
@@ -87,7 +89,14 @@ impl<'a> Lower<'a> {
     /// stack (x below y), `ex`/`ey` entries each, tags on the LOW entries.
     /// EQ/NEQ fault 90 iff exactly one side is Nil; ordered compares fault
     /// 90 on any Nil — identical to `nil_guard_int_pair`'s contract.
-    pub(crate) fn nil_guard_u128_cmp(&mut self, op: Bytecode, lx: bool, ly: bool, ex: usize, ey: usize) {
+    pub(crate) fn nil_guard_u128_cmp(
+        &mut self,
+        op: Bytecode,
+        lx: bool,
+        ly: bool,
+        ex: usize,
+        ey: usize,
+    ) {
         let len = self.vstack.len();
         match op {
             Bytecode::EQ | Bytecode::NEQ if lx && ly => {
@@ -333,9 +342,7 @@ impl<'a> Lower<'a> {
     /// Register the shared soft-divmod routine label (lazily — the routine
     /// is emitted after the body only when some site actually calls it).
     pub(crate) fn u128_divmod_label(&mut self) -> usize {
-        *self
-            .divmod_lbl
-            .get_or_insert_with(|| self.asm.new_label())
+        *self.divmod_lbl.get_or_insert_with(|| self.asm.new_label())
     }
 
     /// A9: the shared u128 multiply routine's label (lazy, same pattern as
@@ -348,9 +355,7 @@ impl<'a> Lower<'a> {
     /// T2: the shared u128 mul_mod routine's label (lazy, same pattern as
     /// [`Self::u128_divmod_label`]).
     pub(crate) fn u128_mulmod_label(&mut self) -> usize {
-        *self
-            .mulmod_lbl
-            .get_or_insert_with(|| self.asm.new_label())
+        *self.mulmod_lbl.get_or_insert_with(|| self.asm.new_label())
     }
 
     /// The 128-bit form of the binary int arm. Comparisons accept mixed
@@ -402,22 +407,21 @@ impl<'a> Lower<'a> {
                 // (emit_xop128_k) already folds; this repairs the
                 // expression-path asymmetry. Zero → 90, 1 → identity,
                 // pow2 → shift/mask; other constants keep the routine.
-                if matches!(op, DIV | MOD) {
-                    if let Some(k) =
+                if matches!(op, DIV | MOD)
+                    && let Some(k) =
                         u128_literal(&*n.suby).filter(|&k| k == 0 || k == 1 || k.is_power_of_two())
-                    {
-                        let lx = self.nil_val(&*n.subx);
-                        self.eval_int(&*n.subx)?;
-                        let len = self.vstack.len();
-                        if lx {
-                            // the same 71 face on the same entry (the
-                            // lhs sits alone on the stack; a literal rhs
-                            // never evaluates and never carries a tag)
-                            self.nil_guard_tag(len - Self::entries_of_width(wx), 71);
-                        }
-                        let lhs = self.pop_u128_pair(wx);
-                        return self.emit_u128_divmod_k(op, lhs, k);
+                {
+                    let lx = self.nil_val(&*n.subx);
+                    self.eval_int(&*n.subx)?;
+                    let len = self.vstack.len();
+                    if lx {
+                        // the same 71 face on the same entry (the
+                        // lhs sits alone on the stack; a literal rhs
+                        // never evaluates and never carries a tag)
+                        self.nil_guard_tag(len - Self::entries_of_width(wx), 71);
                     }
+                    let lhs = self.pop_u128_pair(wx);
+                    return self.emit_u128_divmod_k(op, lhs, k);
                 }
                 let (lx, ly) = (self.nil_val(&*n.subx), self.nil_val(&*n.suby));
                 self.eval_int(&*n.subx)?;
@@ -488,39 +492,38 @@ impl<'a> Lower<'a> {
                 // before the rhs evaluates (the eval.rs u128 route fires
                 // BEFORE the u64 constant-absorption path — this is the
                 // 128-bit counterpart of the arith_k BSHL/BSHR arms).
-                if matches!(op, BSHL | BSHR) {
-                    if let Some(k) = u128_literal(&*n.suby) {
-                        let lx = self.nil_val(&*n.subx);
-                        self.eval_int(&*n.subx)?;
-                        let len = self.vstack.len();
-                        if lx {
-                            // the same 71 face on the same entry: the lhs
-                            // sits alone on the stack (a literal rhs never
-                            // evaluates and never carries a tag, so the
-                            // general path's ly guard is unreachable here)
-                            self.nil_guard_tag(len - Self::entries_of_width(wx), 71);
-                        }
-                        let a = self.pop_u128_pair(wx);
-                        return self.emit_u128_shift_k(op, a, k);
+                if matches!(op, BSHL | BSHR)
+                    && let Some(k) = u128_literal(&*n.suby)
+                {
+                    let lx = self.nil_val(&*n.subx);
+                    self.eval_int(&*n.subx)?;
+                    let len = self.vstack.len();
+                    if lx {
+                        // the same 71 face on the same entry: the lhs
+                        // sits alone on the stack (a literal rhs never
+                        // evaluates and never carries a tag, so the
+                        // general path's ly guard is unreachable here)
+                        self.nil_guard_tag(len - Self::entries_of_width(wx), 71);
                     }
+                    let a = self.pop_u128_pair(wx);
+                    return self.emit_u128_shift_k(op, a, k);
                 }
                 // A2: constant DIVUP/DIVEXACT divisors — zero → 90,
                 // 1 → identity, pow2 → the shift+mask round forms; the
                 // shared routine call (and its 66-slot body) drops away
                 // when this is the body's only division site.
-                if matches!(op, DIVUP | DIVEXACT) {
-                    if let Some(k) = u128_literal(&*n.suby)
-                        .filter(|&k| k == 0 || k == 1 || k.is_power_of_two())
-                    {
-                        let lx = self.nil_val(&*n.subx);
-                        self.eval_int(&*n.subx)?;
-                        let len = self.vstack.len();
-                        if lx {
-                            self.nil_guard_tag(len - Self::entries_of_width(wx), 71);
-                        }
-                        let lhs = self.pop_u128_pair(wx);
-                        return self.emit_u128_divup_exact_k(op, lhs, k);
+                if matches!(op, DIVUP | DIVEXACT)
+                    && let Some(k) =
+                        u128_literal(&*n.suby).filter(|&k| k == 0 || k == 1 || k.is_power_of_two())
+                {
+                    let lx = self.nil_val(&*n.subx);
+                    self.eval_int(&*n.subx)?;
+                    let len = self.vstack.len();
+                    if lx {
+                        self.nil_guard_tag(len - Self::entries_of_width(wx), 71);
                     }
+                    let lhs = self.pop_u128_pair(wx);
+                    return self.emit_u128_divup_exact_k(op, lhs, k);
                 }
                 let (lx, ly) = (self.nil_val(&*n.subx), self.nil_val(&*n.suby));
                 self.eval_int(&*n.subx)?;
@@ -798,7 +801,14 @@ impl<'a> Lower<'a> {
     /// 90 from inside the routine — the fault path skips the routine's
     /// restores exactly like the old call-site `ld RA` was skipped: the
     /// kernel exits whole, same observable face.
-    pub(crate) fn emit_u128_divmod(&mut self, want_mod: bool, dlo: u8, dhi: u8, rlo: u8, rhi: u8) -> Ret<()> {
+    pub(crate) fn emit_u128_divmod(
+        &mut self,
+        want_mod: bool,
+        dlo: u8,
+        dhi: u8,
+        rlo: u8,
+        rhi: u8,
+    ) -> Ret<()> {
         let s = self.divmod_save_off;
         debug_assert!(s >= 0, "divmod call without a reserved save area");
         self.asm.sd(dlo, S0, s);
@@ -807,7 +817,11 @@ impl<'a> Lower<'a> {
         self.asm.sd(rhi, S0, s + 24);
         let lbl = self.u128_divmod_label();
         self.asm.jal_(self.a0, lbl); // D1: a0-linked call — RA stays intact
-        let (qoff_lo, qoff_hi) = if want_mod { (s + 48, s + 56) } else { (s + 32, s + 40) };
+        let (qoff_lo, qoff_hi) = if want_mod {
+            (s + 48, s + 56)
+        } else {
+            (s + 32, s + 40)
+        };
         let out_lo = self.push_vreg();
         let out_hi = self.push_vreg();
         self.asm.ld(out_lo, S0, qoff_lo);
@@ -892,13 +906,13 @@ impl<'a> Lower<'a> {
             let j = k.trailing_zeros();
             if j < 64 {
                 // lo' = (lo >> j) | (hi << (64−j)); hi' = hi >> j
-                self.asm.slli_(t1, ahi, (64 - j) as u32);
+                self.asm.slli_(t1, ahi, 64 - j);
                 self.asm.srli_(out_lo, alo, j);
                 self.asm.or_(out_lo, out_lo, t1);
                 self.asm.srli_(out_hi, ahi, j);
             } else {
                 // lo' = hi >> (j−64); hi' = 0
-                self.asm.srli_(out_lo, ahi, (j - 64) as u32);
+                self.asm.srli_(out_lo, ahi, j - 64);
                 self.asm.addi(out_hi, ZERO, 0);
             }
             return Ok(());
@@ -965,7 +979,12 @@ impl<'a> Lower<'a> {
     ///   with a nonzero remainder would need x > u128::MAX — only the lo
     ///   carry into hi needs handling), DIVEXACT faults 90 on one;
     /// · other constants keep the shared routine (caller filters).
-    pub(crate) fn emit_u128_divup_exact_k(&mut self, op: Bytecode, lhs: (u8, u8), k: u128) -> Ret<()> {
+    pub(crate) fn emit_u128_divup_exact_k(
+        &mut self,
+        op: Bytecode,
+        lhs: (u8, u8),
+        k: u128,
+    ) -> Ret<()> {
         let (alo, ahi) = lhs;
         let (t1, t2) = (self.asm.sc1, self.asm.sc2);
         if k == 0 {
@@ -1006,7 +1025,7 @@ impl<'a> Lower<'a> {
                     let _ = self.pop_vreg();
                 }
             }
-            self.asm.slli_(t2, ahi, (64 - j) as u32);
+            self.asm.slli_(t2, ahi, 64 - j);
             self.asm.srli_(out_lo, alo, j);
             self.asm.or_(out_lo, out_lo, t2);
             self.asm.srli_(out_hi, ahi, j);
@@ -1049,7 +1068,7 @@ impl<'a> Lower<'a> {
                 self.asm.or_(t1, alo, t1); // nonzero iff r != 0
             }
             // q = hi >> (j−64) < 2^64 (the DIVUP bump cannot carry)
-            self.asm.srli_(out_lo, ahi, (j - 64) as u32);
+            self.asm.srli_(out_lo, ahi, j - 64);
             self.asm.addi(out_hi, ZERO, 0);
             if op == Bytecode::DIVEXACT {
                 // div_exact: a nonzero remainder faults 90
@@ -1396,10 +1415,16 @@ impl<'a> Lower<'a> {
     /// faces remain (ADD/SUB/MUL checked at 128 bits → 90; DIV by a zero
     /// constant → 90 unconditionally; a pow2 divisor is a plain shift, no
     /// routine call). The result stores back to the 16-byte cell.
-    pub(crate) fn emit_xop128_k(&mut self, op: Bytecode, idx: u8, k: u64, slo: u8, shi: u8) -> Ret<()> {
-        let pow2j = |k: u64| -> Option<u32> {
-            (k != 0 && k.count_ones() == 1).then(|| k.trailing_zeros())
-        };
+    pub(crate) fn emit_xop128_k(
+        &mut self,
+        op: Bytecode,
+        idx: u8,
+        k: u64,
+        slo: u8,
+        shi: u8,
+    ) -> Ret<()> {
+        let pow2j =
+            |k: u64| -> Option<u32> { (k != 0 && k.count_ones() == 1).then(|| k.trailing_zeros()) };
         match op {
             Bytecode::ADD | Bytecode::SUB => {
                 // the constant rides a POOL register: the shared emit
@@ -1472,7 +1497,7 @@ impl<'a> Lower<'a> {
                 return errf!(
                     "rv64 lower: opcode XOP is outside the translatable kernel subset \
                      (compound {other:?} on a u128 slot)"
-                )
+                );
             }
         }
         let off = self.slot_offset(idx);
@@ -1701,8 +1726,10 @@ mod a9_mul_routine_tests {
     //! forced ON and two sites per kernel (the amortized shape).
 
     use super::*;
-    use crate::calc::container::{CalcContainer, CODE_BASE, CALC_PROFILE_RV64IM, CALC_PROFILE_RV64IMC};
-    use crate::calc::interp::{run, CalcAbort};
+    use crate::calc::container::{
+        CALC_PROFILE_RV64IM, CALC_PROFILE_RV64IMC, CODE_BASE, CalcContainer,
+    };
+    use crate::calc::interp::{CalcAbort, run};
     use crate::calc::verify::verify_container_with_cap;
     use crate::rt::SpaceCap;
     use std::collections::HashMap;
@@ -1717,7 +1744,11 @@ mod a9_mul_routine_tests {
         let mut wide_ids = std::collections::HashSet::new();
         let code = loop {
             let lists = ListPlanData::default();
-            let nilp = NilPlan { tracked: vec![], occ: HashMap::new(), tag_bytes: false };
+            let nilp = NilPlan {
+                tracked: vec![],
+                occ: HashMap::new(),
+                tag_bytes: false,
+            };
             let mut lw = Lower::new_mode_arena_bank(
                 &[],
                 &[],
@@ -1880,20 +1911,20 @@ mod a9_mul_routine_tests {
             (u128::MAX, 1),
             ((1u128 << 64) - 1, (1u128 << 64) - 1), // 2^128 − 2^65 + 1 fits
             ((1u128 << 64) - 1, (1u128 << 64)),     // 2^128 − 2^64 fits
-            ((1u128 << 127), 1), // fits
-            (1u128 << 64, 0),    // 2^64 · 0 fits
-            ((1u128 << 64) + 1, (1u128 << 63)), // 2^127 + 2^63 fits
+            ((1u128 << 127), 1),                    // fits
+            (1u128 << 64, 0),                       // 2^64 · 0 fits
+            ((1u128 << 64) + 1, (1u128 << 63)),     // 2^127 + 2^63 fits
         ];
         let mut rng = Rng(0xA9_0001);
         for _ in 0..4000 {
             cases.push((rng.u128(), rng.u128()));
         }
         let overflow_cases: Vec<(u128, u128)> = vec![
-            (u128::MAX, 2),                         // → 90
-            (1u128 << 64, 1u128 << 64),             // 2^128 → 90
-            ((1u128 << 127), (1u128 << 1)),         // → 90
-            ((1u128 << 127) + 1, 3),                // → 90
-            (u128::MAX, u128::MAX),                 // → 90
+            (u128::MAX, 2),                 // → 90
+            (1u128 << 64, 1u128 << 64),     // 2^128 → 90
+            ((1u128 << 127), (1u128 << 1)), // → 90
+            ((1u128 << 127) + 1, 3),        // → 90
+            (u128::MAX, u128::MAX),         // → 90
         ];
         let safe: Vec<(u128, u128)> = cases
             .into_iter()
@@ -1934,12 +1965,36 @@ mod a9_mul_routine_tests {
     #[test]
     fn a9_gate_label_laziness() {
         // gate OFF: a site stays inline — no label, no routine
-        let nilp = NilPlan { tracked: vec![], occ: HashMap::new(), tag_bytes: false };
+        let nilp = NilPlan {
+            tracked: vec![],
+            occ: HashMap::new(),
+            tag_bytes: false,
+        };
         let lists = ListPlanData::default();
         let mut lw = Lower::new_mode_arena_bank(
-            &[], &[], Rv64Mode::Im, ARENA_SIZE, 8,
-            WebPlan { banked: vec![], homes: vec![], init_zero: vec![], segs_debug: vec![], no_split_debug: vec![] },
-            None, &[], &nilp, &lists, &[], &[], true, false, 0, None, false,
+            &[],
+            &[],
+            Rv64Mode::Im,
+            ARENA_SIZE,
+            8,
+            WebPlan {
+                banked: vec![],
+                homes: vec![],
+                init_zero: vec![],
+                segs_debug: vec![],
+                no_split_debug: vec![],
+            },
+            None,
+            &[],
+            &nilp,
+            &lists,
+            &[],
+            &[],
+            true,
+            false,
+            0,
+            None,
+            false,
             (false, false, false, false, false, false, false, false),
         );
         lw.asm.addi(S0, SP, -(lw.frame_bytes as i32));
@@ -1947,14 +2002,37 @@ mod a9_mul_routine_tests {
         assert!(lw.mul128_lbl.is_none(), "gate OFF must stay inline");
         // gate ON: the site stages through the routine label
         let mut lw = Lower::new_mode_arena_bank(
-            &[], &[], Rv64Mode::Im, ARENA_SIZE, 8,
-            WebPlan { banked: vec![], homes: vec![], init_zero: vec![], segs_debug: vec![], no_split_debug: vec![] },
-            None, &[], &nilp, &lists, &[], &[], true, false, 0, None, false,
+            &[],
+            &[],
+            Rv64Mode::Im,
+            ARENA_SIZE,
+            8,
+            WebPlan {
+                banked: vec![],
+                homes: vec![],
+                init_zero: vec![],
+                segs_debug: vec![],
+                no_split_debug: vec![],
+            },
+            None,
+            &[],
+            &nilp,
+            &lists,
+            &[],
+            &[],
+            true,
+            false,
+            0,
+            None,
+            false,
             (false, false, false, true, false, false, false, false),
         );
         lw.asm.addi(S0, SP, -(lw.frame_bytes as i32));
         lw.emit_u128_mul(5, 6, 7, 8);
-        assert!(lw.mul128_lbl.is_some(), "gate ON must stage through the routine");
+        assert!(
+            lw.mul128_lbl.is_some(),
+            "gate ON must stage through the routine"
+        );
         // mul_keep rides the same routine
         lw.emit_u128_mul_keep(5, 6, 7, 8);
         assert!(lw.mul128_lbl.is_some());
@@ -1983,8 +2061,10 @@ mod a6_divmod_tests {
     //!    boundary cases, and the V == 0 → exit 90 face.
 
     use super::*;
-    use crate::calc::container::{CalcContainer, CODE_BASE, CALC_PROFILE_RV64IM, CALC_PROFILE_RV64IMC};
-    use crate::calc::interp::{run, CalcAbort};
+    use crate::calc::container::{
+        CALC_PROFILE_RV64IM, CALC_PROFILE_RV64IMC, CODE_BASE, CalcContainer,
+    };
+    use crate::calc::interp::{CalcAbort, run};
     use crate::calc::verify::verify_container_with_cap;
     use crate::rt::SpaceCap;
     use std::collections::HashMap;
@@ -2028,7 +2108,11 @@ mod a6_divmod_tests {
         let vlo = v as u64;
         let vhi = (v >> 64) as u64;
         // stage 1
-        let (q_hi, r1) = if vhi == 0 { (dhi / vlo, dhi % vlo) } else { (0u64, dhi) };
+        let (q_hi, r1) = if vhi == 0 {
+            (dhi / vlo, dhi % vlo)
+        } else {
+            (0u64, dhi)
+        };
         // stage 2
         let mut a1: u64 = 0; // rem hi
         let mut t2: u64 = r1; // rem lo
@@ -2049,7 +2133,10 @@ mod a6_divmod_tests {
                 q_lo |= 1;
             }
         }
-        Some((((q_hi as u128) << 64) | q_lo as u128, ((a1 as u128) << 64) | t2 as u128))
+        Some((
+            ((q_hi as u128) << 64) | q_lo as u128,
+            ((a1 as u128) << 64) | t2 as u128,
+        ))
     }
 
     /* ---- case corpus (deterministic) ---- */
@@ -2128,7 +2215,16 @@ mod a6_divmod_tests {
             }
         }
         // slow path (VHI != 0): crosses with fixed extreme dividends
-        let divs = [0u128, 1, 2, u64::MAX as u128, 1u128 << 64, (1u128 << 64) + 1, u128::MAX - 1, u128::MAX];
+        let divs = [
+            0u128,
+            1,
+            2,
+            u64::MAX as u128,
+            1u128 << 64,
+            (1u128 << 64) + 1,
+            u128::MAX - 1,
+            u128::MAX,
+        ];
         for &vhi in &hs {
             for &vlo in &hs {
                 if vhi == 0 && vlo == 0 {
@@ -2153,9 +2249,9 @@ mod a6_divmod_tests {
         for _ in 0..n {
             let d = rng.u128();
             let v = match rng.next() % 10 {
-                0..=5 => rng.next() as u128,                    // fast path
-                6..=7 => ((rng.next() as u128) << 64).max(1),   // power-of-2-ish slow
-                _ => rng.u128().max(1),                          // general slow
+                0..=5 => rng.next() as u128,                  // fast path
+                6..=7 => ((rng.next() as u128) << 64).max(1), // power-of-2-ish slow
+                _ => rng.u128().max(1),                       // general slow
             };
             let d = if rng.next() % 4 == 0 && v < 1u128 << 64 {
                 // hammer dhi ≥ vlo (quotient ≥ 2^64 — must NOT fault)
@@ -2174,11 +2270,7 @@ mod a6_divmod_tests {
         cases.extend(random_cases(100_000, 0xA6_0001));
         assert!(cases.len() >= 100_000);
         for &(d, v) in &cases {
-            let native = if v == 0 {
-                None
-            } else {
-                Some((d / v, d % v))
-            };
+            let native = if v == 0 { None } else { Some((d / v, d % v)) };
             assert_eq!(
                 model_old_loop(d, v),
                 native,
@@ -2219,7 +2311,11 @@ mod a6_divmod_tests {
         let mut wide_ids = std::collections::HashSet::new();
         let code = loop {
             let lists = ListPlanData::default();
-            let nilp = NilPlan { tracked: vec![], occ: HashMap::new(), tag_bytes: false };
+            let nilp = NilPlan {
+                tracked: vec![],
+                occ: HashMap::new(),
+                tag_bytes: false,
+            };
             let mut lw = Lower::new_mode_arena_bank(
                 &[],
                 &[],
@@ -2239,7 +2335,7 @@ mod a6_divmod_tests {
                 &lists,
                 &[],
                 &[],
-                true,  // needs_divmod — reserve the routine workspace
+                true, // needs_divmod — reserve the routine workspace
                 false,
                 0,
                 None,
@@ -2400,8 +2496,10 @@ mod a6_divmod_tests {
             }
             // the DIV/MOD + mod_pass call shapes on a boundary + random
             // subset (the shape reuse of MULMOD/ADDMOD/DIV/MOD)
-            let mut shape_cases: Vec<(u128, u128)> =
-                boundary_cases().into_iter().filter(|&(_, v)| v != 0).collect();
+            let mut shape_cases: Vec<(u128, u128)> = boundary_cases()
+                .into_iter()
+                .filter(|&(_, v)| v != 0)
+                .collect();
             shape_cases.extend(random_cases(1_000, 0xA6_0003));
             for chunk in shape_cases.chunks(BATCH) {
                 let mut input = Vec::new();
@@ -2419,8 +2517,16 @@ mod a6_divmod_tests {
                 })
                 .unwrap_or_else(|c| panic!("routine must not fault (exit {c}) mode {mode:?}"));
                 for (i, &(d, v)) in chunk.iter().enumerate() {
-                    assert_eq!(out128(&out[i * 32..i * 32 + 16]), d / v, "DIV shape {mode:?}");
-                    assert_eq!(out128(&out[i * 32 + 16..i * 32 + 32]), d % v, "MOD shape {mode:?}");
+                    assert_eq!(
+                        out128(&out[i * 32..i * 32 + 16]),
+                        d / v,
+                        "DIV shape {mode:?}"
+                    );
+                    assert_eq!(
+                        out128(&out[i * 32 + 16..i * 32 + 32]),
+                        d % v,
+                        "MOD shape {mode:?}"
+                    );
                 }
             }
         }
@@ -2435,7 +2541,10 @@ mod a6_divmod_tests {
                 let mut input = limbs128(d);
                 input.extend(limbs128(0));
                 for (name, body) in [
-                    ("qr", &(|lw: &mut Lower| qr_site(lw, 0, 0)) as &dyn Fn(&mut Lower)),
+                    (
+                        "qr",
+                        &(|lw: &mut Lower| qr_site(lw, 0, 0)) as &dyn Fn(&mut Lower),
+                    ),
                     ("div", &|lw: &mut Lower| divmod_site(lw, false, 0, 0)),
                     ("mod", &|lw: &mut Lower| divmod_site(lw, true, 0, 0)),
                 ] {

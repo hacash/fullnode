@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use base::{with_exec_from, Context, ExecFrom, GasBuckets, IntentScope};
+use base::{Context, ExecFrom, GasBuckets, IntentScope, with_exec_from};
 use sys::Ret;
 
 use crate::frame::CallFrame;
@@ -257,7 +257,7 @@ impl NativeVm {
 #[cfg(test)]
 mod entry_semantics_tests {
     use super::*;
-    use crate::machine::test_ctx::{TestCtx, STUB_VM_PARAMS};
+    use crate::machine::test_ctx::{STUB_VM_PARAMS, TestCtx};
     use crate::rt::{ItrErr, ItrErrCode};
     use base::ExecFrom;
 
@@ -267,6 +267,72 @@ mod entry_semantics_tests {
         let mut ctx = TestCtx::new();
         vm.run_main_entry_value(&mut ctx, CodeType::Bytecode, codes.into())
             .map(|(_, value)| value)
+    }
+
+    /// D1① (WD1c): the interpreter face of the corpus differential body
+    /// `rv64_differential::if_else_chain_and_conditional_writes`. A slot
+    /// declared `0u64` and branch-overwritten with u8 literals holds a U8
+    /// value at READ time (PUT stores the value untouched — no cast to the
+    /// declaration), so `cls * 10` is computed at U8 (`arithmetic_args2`
+    /// widens both sides to the common max width) and `out as bytes` emits
+    /// ONE byte. The rv64 kernel joins the slot to u64 and emits EIGHT — a
+    /// real divergence of the same class as the g12/WY 4 B-vs-8 B case, which
+    /// is why the D1① compile reject stays (pinned in
+    /// `ir::rv64::tests::mixed_width_reject_tests`).
+    ///
+    /// Both corpus-side fixes restore the 8-byte face on the interpreter too:
+    /// the `(out as u64)` view cast (the form the corpus' own interp-checked
+    /// oracle test already uses) and the one-slot-one-width migration
+    /// (`cls = 1u64` ...).
+    #[test]
+    fn interp_narrow_put_view_of_a_declared_u64_slot_is_the_runtime_tag() {
+        for (x, want) in [
+            (0u8, 16u8),
+            (9, 15),
+            (10, 21),
+            (49, 20),
+            (50, 31),
+            (199, 30),
+            (200, 41),
+            (255, 45),
+        ] {
+            let body = format!(
+                "var x = {x}u8\n\
+                 var cls = 0u64\n\
+                 if x < 10 {{ cls = 1 }} else {{\n\
+                     if x < 50 {{ cls = 2 }} else {{\n\
+                         if x < 200 {{ cls = 3 }} else {{ cls = 4 }}\n\
+                     }}\n\
+                 }}\n\
+                 var out = cls * 10\n\
+                 if x % 2 == 0 {{ out += 1 }}\n\
+                 if x % 3 == 0 {{ out += 5 }}\n\
+                 return out as bytes"
+            );
+            assert_eq!(
+                run_arithmetic_source(&body).unwrap(),
+                Value::Bytes(vec![want]),
+                "interp view of the narrow-PUT chain must be ONE byte (x = {x})"
+            );
+            // fix 1: the observed byte boundary is cast → 8 B face
+            let cast = body.replace("return out as bytes", "return (out as u64) as bytes");
+            assert_eq!(
+                run_arithmetic_source(&cast).unwrap(),
+                Value::Bytes((want as u64).to_be_bytes().to_vec()),
+                "the `(out as u64)` view must restore the u64 face (x = {x})"
+            );
+            // fix 2: the same body with u64 branch writes → 8 B face
+            let migrated = body
+                .replace("cls = 1 }", "cls = 1u64 }")
+                .replace("cls = 2 }", "cls = 2u64 }")
+                .replace("cls = 3 }", "cls = 3u64 }")
+                .replace("cls = 4 }", "cls = 4u64 }");
+            assert_eq!(
+                run_arithmetic_source(&migrated).unwrap(),
+                Value::Bytes((want as u64).to_be_bytes().to_vec()),
+                "one-slot-one-width migration must restore the u64 face (x = {x})"
+            );
+        }
     }
 
     #[test]
@@ -376,9 +442,11 @@ mod entry_semantics_tests {
             run_arithmetic_source("return 255u8 + 1u8").unwrap(),
             Value::U16(256)
         );
-        assert!(run_arithmetic_source("var x = 255u8\nreturn x + 1u8")
-            .unwrap_err()
-            .contains("Arithmetic"));
+        assert!(
+            run_arithmetic_source("var x = 255u8\nreturn x + 1u8")
+                .unwrap_err()
+                .contains("Arithmetic")
+        );
     }
 
     /// Dev entry semantics: every VM entry executes under `ExecFrom::Call`
@@ -788,7 +856,8 @@ mod entry_semantics_tests {
         let table = GasTable::new(1);
         let mut gas_ctx = TestCtx::new();
         let (_, _, baseline) = run(&mut vm, &mut gas_ctx, who, "return 7").unwrap();
-        let (_, _, with_req) = run(&mut vm, &mut gas_ctx, who, "require 0, true\nreturn 7").unwrap();
+        let (_, _, with_req) =
+            run(&mut vm, &mut gas_ctx, who, "require 0, true\nreturn 7").unwrap();
         assert_eq!(
             with_req - baseline,
             table.gas(Bytecode::P0 as u8)
@@ -818,7 +887,8 @@ mod entry_semantics_tests {
     }
 
     fn verified(source: &str) -> Vec<u8> {
-        let codes = crate::lang::lang_to_bytecode(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        let codes =
+            crate::lang::lang_to_bytecode(source).unwrap_or_else(|e| panic!("{source}: {e}"));
         crate::rt::verify_bytecodes(&codes).unwrap_or_else(|e| panic!("{source}\nverify: {e}"));
         codes
     }
@@ -1018,10 +1088,7 @@ mod entry_semantics_tests {
             assert_eq!(err.0, ItrErrCode::CastParamFail, "{source}: {err}");
         }
         // idx >= len (including idx == len) is CompoNoFindItem 85: no growth.
-        for source in [
-            "var l = [1, 2]\nl[2] = 9",
-            "var l = [1, 2]\nl[7] = 9",
-        ] {
+        for source in ["var l = [1, 2]\nl[2] = 9", "var l = [1, 2]\nl[7] = 9"] {
             let err = fitsh_opcode_run(1, source).unwrap_err();
             assert_eq!(err.0, ItrErrCode::CompoNoFindItem, "{source}: {err}");
         }
@@ -1030,21 +1097,23 @@ mod entry_semantics_tests {
         assert_eq!(v, Value::U8(1));
         let (_, v, _) = fitsh_opcode_run(1, "var l = [1, 2, 3]\nl[1] = 9\nreturn l[2]").unwrap();
         assert_eq!(v, Value::U8(3));
-        let (_, v, _) = fitsh_opcode_run(1, "var l = [1, 2, 3]\nl[1] = 9\nreturn length(l)").unwrap();
+        let (_, v, _) =
+            fitsh_opcode_run(1, "var l = [1, 2, 3]\nl[1] = 9\nreturn length(l)").unwrap();
         assert_eq!(v, Value::U32(3));
         let (_, v, _) = fitsh_opcode_run(1, "var l = [1, 2, 3]\nl[1] = 9\nreturn l[1]").unwrap();
         assert_eq!(v, Value::U8(9));
         // Nested write l[i][j] = v: a compo cannot hold a list (check_scalar),
         // so the inner receiver rides a tuple; when the inner get yields a
         // non-list (bytes here) the receiver rule gives 83.
-        let (_, v, _) = fitsh_opcode_run(
-            1,
-            "var t = tuple([1, 2], 0)\nt[0][1] = 9\nreturn t[0][1]",
-        )
-        .unwrap();
+        let (_, v, _) =
+            fitsh_opcode_run(1, "var t = tuple([1, 2], 0)\nt[0][1] = 9\nreturn t[0][1]").unwrap();
         assert_eq!(v, Value::U8(9));
         let err = fitsh_opcode_run(1, "var l = [0x0102]\nl[0][1] = 9").unwrap_err();
-        assert_eq!(err.0, ItrErrCode::CompoOpNotMatch, "inner bytes receiver: {err}");
+        assert_eq!(
+            err.0,
+            ItrErrCode::CompoOpNotMatch,
+            "inner bytes receiver: {err}"
+        );
         // Nil / bool / address values are writable scalars.
         let (exit, v, _) = fitsh_opcode_run(1, "var l = [1]\nl[0] = nil\nreturn l[0]").unwrap();
         assert!(matches!(exit, crate::rt::CallExit::Return));
@@ -1083,7 +1152,9 @@ mod entry_semantics_tests {
         .unwrap();
         assert_eq!(
             v,
-            Value::Bytes(vec![0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0])
+            Value::Bytes(vec![
+                0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0
+            ])
         );
         // bool writes its single canonical byte.
         let (_, v, _) = fitsh_opcode_run(1, "return buf_set(0x0000, 1, true)").unwrap();
@@ -1134,11 +1205,9 @@ mod entry_semantics_tests {
         assert_eq!(v, Value::Bytes(want));
         // u64 contributes 8 bytes; bool contributes its 1 canonical byte.
         let (_, v, _) = fitsh_opcode_run(1, "var l = [1u64]\nreturn item_concat(l)").unwrap();
-        assert_eq!(
-            v,
-            Value::Bytes(Value::U64(1).extract_bytes().unwrap())
-        );
-        let (_, v, _) = fitsh_opcode_run(1, "var l = [true, false]\nreturn item_concat(l)").unwrap();
+        assert_eq!(v, Value::Bytes(Value::U64(1).extract_bytes().unwrap()));
+        let (_, v, _) =
+            fitsh_opcode_run(1, "var l = [true, false]\nreturn item_concat(l)").unwrap();
         assert_eq!(v, Value::Bytes(vec![1, 0]));
         // A Nil element is BytesHandle 91.
         let err = fitsh_opcode_run(1, "var l = [1, nil]\nreturn item_concat(l)").unwrap_err();
@@ -1166,21 +1235,45 @@ mod entry_semantics_tests {
     }
 
     /// The three opcodes run below the window and from its end; inside
-    /// [800_000, 802_000) every dispatch is refused with InstDisabled (an
-    /// upgrade-window refusal, not an opcode semantic).
+    /// `[FITSH_OPCODES_DISABLE_FROM_HEIGHT, FITSH_OPCODES_DISABLE_UNTIL_HEIGHT)`
+    /// every dispatch is refused with InstDisabled (an upgrade-window
+    /// refusal, not an opcode semantic). Every probed height derives from
+    /// the base constants (`base::runtime::upgrade`), so a window move in
+    /// `upgrade.rs` updates this test without touching it.
     #[test]
     fn fitsh_opcodes_refuse_only_inside_the_upgrade_window() {
+        use base::runtime::{
+            FITSH_OPCODES_DISABLE_FROM_HEIGHT, FITSH_OPCODES_DISABLE_UNTIL_HEIGHT,
+        };
+        // One height in the middle of the window (kept inside for any real
+        // window width): (FROM + UNTIL) / 2.
+        let mid = FITSH_OPCODES_DISABLE_FROM_HEIGHT
+            + (FITSH_OPCODES_DISABLE_UNTIL_HEIGHT - FITSH_OPCODES_DISABLE_FROM_HEIGHT) / 2;
         for source in [
             "var l = [1, 2]\nl[1] = 9\nreturn l[1]",
             "var b = 0x01020304\nbuf_set(b, 1, 0xff)\nreturn b",
             "var l = [1, \"ab\"]\nreturn item_concat(l)",
         ] {
-            for height in [1u64, 799_999, 802_000, 9_999_999] {
+            // Outside the window: below it (1 and FROM - 1) and from its end
+            // (UNTIL, far future).
+            for height in [
+                1u64,
+                FITSH_OPCODES_DISABLE_FROM_HEIGHT - 1,
+                FITSH_OPCODES_DISABLE_UNTIL_HEIGHT,
+                9_999_999,
+            ] {
                 let ran: Result<(crate::rt::CallExit, Value, i64), ItrErr> =
                     fitsh_opcode_run(height, source);
                 assert!(ran.is_ok(), "height {height} {source}: {:?}", ran.err());
             }
-            for height in [800_000u64, 800_001, 801_111, 801_999] {
+            // Inside the window: first height, second height, midpoint, and
+            // the last refused height (UNTIL - 1).
+            for height in [
+                FITSH_OPCODES_DISABLE_FROM_HEIGHT,
+                FITSH_OPCODES_DISABLE_FROM_HEIGHT + 1,
+                mid,
+                FITSH_OPCODES_DISABLE_UNTIL_HEIGHT - 1,
+            ] {
                 let err = fitsh_opcode_run(height, source).unwrap_err();
                 assert_eq!(
                     err.0,
@@ -1220,23 +1313,24 @@ mod entry_semantics_tests {
 
         let one = "var l = [0x0102030405]\n";
         let five = "var l = [1u8, 2u8, 3u8, 4u8, 5u8]\n";
-        let one_delta = spent(&format!("{one}return item_concat(l)")) - spent(&format!("{one}return l"));
+        let one_delta =
+            spent(&format!("{one}return item_concat(l)")) - spent(&format!("{one}return l"));
         let five_delta =
             spent(&format!("{five}return item_concat(l)")) - spent(&format!("{five}return l"));
 
-        assert_eq!(extra.compo_items_read(5), 2, "guard: 5 items are two read units");
+        assert_eq!(
+            extra.compo_items_read(5),
+            2,
+            "guard: 5 items are two read units"
+        );
         assert_eq!(
             one_delta,
-            base.gas(Bytecode::ITEMCAT as u8)
-                + extra.compo_items_read(1)
-                + extra.stack_op(5),
+            base.gas(Bytecode::ITEMCAT as u8) + extra.compo_items_read(1) + extra.stack_op(5),
             "one-element list must bill base + read(1) + stack_op(5)"
         );
         assert_eq!(
             five_delta,
-            base.gas(Bytecode::ITEMCAT as u8)
-                + extra.compo_items_read(5)
-                + extra.stack_op(5),
+            base.gas(Bytecode::ITEMCAT as u8) + extra.compo_items_read(5) + extra.stack_op(5),
             "five-element list must bill base + read(5) + stack_op(5)"
         );
         assert!(
@@ -1269,7 +1363,11 @@ mod entry_semantics_tests {
         );
         let original_err = fitsh_opcode_run(1, source).unwrap_err();
         let recompiled_err = fitsh_opcode_run(1, &printed).unwrap_err();
-        assert_eq!(original_err.0, ItrErrCode::CastFail, "{source}: {original_err}");
+        assert_eq!(
+            original_err.0,
+            ItrErrCode::CastFail,
+            "{source}: {original_err}"
+        );
         assert_eq!(
             original_err.0, recompiled_err.0,
             "{source} => original and recompiled must fail alike: {recompiled_err}"
@@ -1320,11 +1418,8 @@ mod entry_semantics_tests {
         .unwrap();
         assert_eq!(v, Value::U8(7));
         // The RHS mutates the element: the element read happens after it.
-        let (_, v, _) = fitsh_opcode_run(
-            1,
-            "var l = [1]\nl[0] += { l[0] = 10; 5 }\nreturn l[0]",
-        )
-        .unwrap();
+        let (_, v, _) =
+            fitsh_opcode_run(1, "var l = [1]\nl[0] += { l[0] = 10; 5 }\nreturn l[0]").unwrap();
         assert_eq!(v, Value::U8(15));
         // The index is evaluated after the RHS: the RHS sets i=0, then the
         // index expression sets i=1.
@@ -1376,8 +1471,8 @@ mod entry_semantics_tests {
             printed.contains("x += "),
             "decompile lost the high-slot compound assignment: {printed}"
         );
-        let recompiled = crate::lang::lang_to_bytecode(&printed)
-            .unwrap_or_else(|e| panic!("{printed}\n{e}"));
+        let recompiled =
+            crate::lang::lang_to_bytecode(&printed).unwrap_or_else(|e| panic!("{printed}\n{e}"));
         assert_eq!(
             recompiled, codes,
             "high-slot compound assignment must roundtrip:\n{printed}"
@@ -1415,11 +1510,11 @@ mod entry_semantics_tests {
     /// assignment through the call form work like `l[i]`.
     #[test]
     fn item_get_call_form_is_an_assignment_target() {
-        let (_, v, _) = fitsh_opcode_run(1, "var l = [1, 2]\nitem_get(l, 0) = 9\nreturn l[0]")
-            .unwrap();
+        let (_, v, _) =
+            fitsh_opcode_run(1, "var l = [1, 2]\nitem_get(l, 0) = 9\nreturn l[0]").unwrap();
         assert_eq!(v, Value::U8(9));
-        let (_, v, _) = fitsh_opcode_run(1, "var l = [1, 2]\nitem_get(l, 0) += 1\nreturn l[0]")
-            .unwrap();
+        let (_, v, _) =
+            fitsh_opcode_run(1, "var l = [1, 2]\nitem_get(l, 0) += 1\nreturn l[0]").unwrap();
         assert_eq!(v, Value::U8(2));
     }
 
@@ -1428,8 +1523,7 @@ mod entry_semantics_tests {
     /// fail CastFail 71; same-width overflow is Arithmetic 90.
     #[test]
     fn compound_arithmetic_matches_local_width_and_cast_rules() {
-        let (_, v, _) =
-            fitsh_opcode_run(1, "var l = [1u8]\nl[0] += 2u16\nreturn l[0]").unwrap();
+        let (_, v, _) = fitsh_opcode_run(1, "var l = [1u8]\nl[0] += 2u16\nreturn l[0]").unwrap();
         assert_eq!(v, Value::U16(3));
         let (_, v, _) = fitsh_opcode_run(1, "var x = 1u8\nx += 2u16\nreturn x").unwrap();
         assert_eq!(v, Value::U16(3));
@@ -1450,7 +1544,8 @@ mod entry_semantics_tests {
     /// locals path uses, so results (and failures) match `XOP` semantics.
     #[test]
     fn compound_item_assignment_matches_local_arithmetic() {
-        let (_, v, _) = fitsh_opcode_run(1, "var l = [10, 20]\nvar i = 1\nl[i] += 5\nreturn l[1]").unwrap();
+        let (_, v, _) =
+            fitsh_opcode_run(1, "var l = [10, 20]\nvar i = 1\nl[i] += 5\nreturn l[1]").unwrap();
         assert_eq!(v, Value::U8(25));
         let (_, v, _) = fitsh_opcode_run(1, "var l = [10, 20]\nl[1] -= 5\nreturn l[1]").unwrap();
         assert_eq!(v, Value::U8(15));
@@ -1459,11 +1554,8 @@ mod entry_semantics_tests {
         let (_, v, _) = fitsh_opcode_run(1, "var l = [10, 20]\nl[1] /= 2\nreturn l[1]").unwrap();
         assert_eq!(v, Value::U8(10));
         // Nested target (the inner list rides a tuple: compos cannot nest).
-        let (_, v, _) = fitsh_opcode_run(
-            1,
-            "var t = tuple([1, 2], 0)\nt[0][1] += 7\nreturn t[0][1]",
-        )
-        .unwrap();
+        let (_, v, _) =
+            fitsh_opcode_run(1, "var t = tuple([1, 2], 0)\nt[0][1] += 7\nreturn t[0][1]").unwrap();
         assert_eq!(v, Value::U8(9));
         // Same-width overflow is the interpreter's Arithmetic failure; the
         // parser does not pre-restrict operand types.

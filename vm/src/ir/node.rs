@@ -1,4 +1,331 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use crate::rt::Bytecode;
+
+/*************************************/
+
+/// WP-R6 (REFACTOR-LIST §6): how a spliced body's early returns exit the
+/// block. Decided by the splicer after the body is parsed (see
+/// `parse_spliced_body`); read back at codegen time by every
+/// `IRNodeSpliceRet` of the block through the shared `SpliceExitCtx`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpliceRetMode {
+    /// No statement-position early return in the body: every `return` keeps
+    /// the WP-C semantics (tail value / branch value, transparent marker) and
+    /// the emitted bytes are byte-identical to the pre-WP-R6 splice.
+    PassThrough,
+    /// Value-position splice with early returns and a fall-through path:
+    /// `return e` degrades to `[e][PUT slot][JMPSL -> before the tail GET]`,
+    /// the fall-through tail value is PUT into the slot, and the block ends
+    /// with `[GET slot]`.
+    SlotExit { slot: u8 },
+    /// Value-position splice whose body terminates on every path
+    /// (`splice_terminates`): the tail GET is omitted; `return e` degrades to
+    /// `[e][JMPSL -> block end]` — the value stays on the stack (the
+    /// sequence's trailing POP is placed after the jump and therefore
+    /// skipped; a jump is a stack boundary for the verifier).
+    StackExit,
+    /// Statement-position splice (caller discards the value): `return e`
+    /// degrades to `[e][POP][JMPSL -> block end]`; a bare `return` emits no
+    /// value handling at all. No result slot is allocated.
+    VoidExit,
+}
+
+/// WP-R6: shared per-spliced-block state for the splice exit patch list —
+/// the `LoopPatch`-style placeholder/backfill mechanism for early returns.
+/// `jumps` records the buffer-local offsets of the i16 displacement slots of
+/// the emitted `JMPSL 0 0` placeholders; the enclosing `IRNodeSpliceBody`
+/// backfills them once the block's tail position is known, then clears the
+/// list (so nested already-finalized blocks are never shifted by an outer
+/// buffer splice — see `compile.rs`'s snapshot/shift helpers).
+#[derive(Debug)]
+pub struct SpliceExitCtx {
+    pub mode: SpliceRetMode,
+    /// Statement-position (early) `return`s seen while parsing the body.
+    pub early_count: usize,
+    /// Pending jump-placeholder displacement slots (buffer-local offsets).
+    pub jumps: Vec<usize>,
+}
+
+impl Default for SpliceExitCtx {
+    fn default() -> Self {
+        Self {
+            mode: SpliceRetMode::PassThrough,
+            early_count: 0,
+            jumps: Vec::new(),
+        }
+    }
+}
+
+/// WP-R6: emit a `JMPSL 0 0` placeholder and record its displacement slot.
+fn splice_exit_jump_placeholder(ctx: &Rc<RefCell<SpliceExitCtx>>, buf: &mut Vec<u8>) {
+    buf.push(Bytecode::JMPSL as u8);
+    let slot = buf.len();
+    buf.push(0);
+    buf.push(0);
+    ctx.borrow_mut().jumps.push(slot);
+}
+
+/*************************************/
+
+/// WP-C (§3.2.5) / WP-R6 (REFACTOR-LIST §6): marker around a `return e`
+/// inside a spliced body.
+///
+/// A **value-position** construction (`early == false`, the WP-C form) keeps
+/// the transparent semantics: bytecode, serialization and codegen pass
+/// straight through to the wrapped node, and the sequence parsers recognize
+/// "this subtree terminates the spliced function on every path"
+/// (`splice_terminates`) so statements after a fully-returning if-else are
+/// rejected as unreachable.
+///
+/// A **statement-position** construction (`early == true`, the WP-R6 form)
+/// is an early return: at any nesting depth (while body, statement-if
+/// branch, hand-written block) it degrades, per the block's
+/// `SpliceRetMode`, to `[e][PUT slot][JMPSL -> tail]` (value-position splice
+/// with fall-through), `[e][JMPSL -> block end]` (value-position splice,
+/// fully-terminating body — value stays on the stack), or
+/// `[e][POP][JMPSL -> block end]` / `[JMPSL]` (statement-position splice).
+/// While the mode is still `PassThrough` (parse time, or a body with no
+/// early return) the node stays transparent.
+#[derive(Debug, Clone)]
+pub struct IRNodeSpliceRet {
+    pub node: Box<dyn IRNode>,
+    pub ctx: Rc<RefCell<SpliceExitCtx>>,
+    /// True for the WP-R6 statement-position (early-return) construction;
+    /// false for the WP-C value-position (branch/tail value) construction.
+    pub early: bool,
+}
+
+impl IRNode for IRNodeSpliceRet {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn subs(&self) -> usize {
+        1
+    }
+    fn hasretval(&self) -> bool {
+        // Value-position (WP-C transparent) construction: the wrapped value
+        // is the value, regardless of the block's mode.
+        if !self.early {
+            return self.node.hasretval();
+        }
+        // Early construction: the value travels through the slot (or is
+        // popped); only the fully-terminating stack-exit form still "has" a
+        // value on the taken path (its trailing POP is skipped by the jump).
+        // Before the mode is decided (parse time) it parses like the value
+        // form, which is also the transparent fallback.
+        match self.ctx.borrow().mode.clone() {
+            SpliceRetMode::PassThrough => self.node.hasretval(),
+            SpliceRetMode::StackExit => true,
+            _ => false,
+        }
+    }
+    fn bytecode(&self) -> u8 {
+        self.node.bytecode()
+    }
+    #[cfg(feature = "syntax")]
+    fn codegen_into(&self, buf: &mut Vec<u8>) -> VmrtRes<()> {
+        let mode = self.ctx.borrow().mode.clone();
+        if !self.early || mode == SpliceRetMode::PassThrough {
+            return self.node.codegen_into(buf);
+        }
+        let has_value = self.node.as_any().downcast_ref::<IRNodeEmpty>().is_none();
+        match mode {
+            SpliceRetMode::SlotExit { slot } => {
+                self.node.codegen_into(buf)?;
+                buf.push(Bytecode::PUT as u8);
+                buf.push(slot);
+                splice_exit_jump_placeholder(&self.ctx, buf);
+            }
+            SpliceRetMode::StackExit => {
+                self.node.codegen_into(buf)?;
+                splice_exit_jump_placeholder(&self.ctx, buf);
+            }
+            SpliceRetMode::VoidExit => {
+                if has_value {
+                    self.node.codegen_into(buf)?;
+                    buf.push(Bytecode::POP as u8);
+                }
+                splice_exit_jump_placeholder(&self.ctx, buf);
+            }
+            SpliceRetMode::PassThrough => unreachable!(),
+        }
+        Ok(())
+    }
+    #[cfg(feature = "syntax")]
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
+        self.node.serialize()
+    }
+    fn print(&self) -> String {
+        self.node.print()
+    }
+}
+
+/// WP-R6 (REFACTOR-LIST §6): the spliced block itself. Behaves exactly like
+/// the `IRNodeArray` (`IRBLOCK`/`IRBLOCKR`) the splicer built in WP-C while
+/// the body has no early return (`SpliceRetMode::PassThrough` — the emitted
+/// bytes are byte-identical), and additionally owns the splice exit patch
+/// list: once the body is fully emitted it backfills every recorded
+/// `JMPSL 0 0` placeholder with the displacement to the block's tail (before
+/// the tail `GET` when there is one, the block end otherwise), then clears
+/// the list.
+#[derive(Debug, Clone)]
+pub struct IRNodeSpliceBody {
+    pub subs: Vec<Box<dyn IRNode>>,
+    pub inst: Bytecode, // IRBLOCK | IRBLOCKR
+    pub ctx: Rc<RefCell<SpliceExitCtx>>,
+    /// `Some(slot)` for `SlotExit`: emit `GET slot` after the subs; the
+    /// early-return jump target is the position right before it.
+    pub tail_get: Option<u8>,
+}
+
+impl IRNode for IRNodeSpliceBody {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn subs(&self) -> usize {
+        self.subs.len()
+    }
+    fn hasretval(&self) -> bool {
+        // Same contract as IRNodeArray: IRBLOCK never yields a value,
+        // IRBLOCKR yields the last child's value. For SlotExit the last sub
+        // is the PUT-wrapped fall-through tail (no value) — the block's value
+        // comes from the tail GET emitted by `finish_tail`.
+        match self.inst {
+            Bytecode::IRBLOCK => false,
+            _ if self.tail_get.is_some() => true,
+            _ => match self.subs.last() {
+                None => false,
+                Some(s) => s.hasretval(),
+            },
+        }
+    }
+    fn bytecode(&self) -> u8 {
+        self.inst as u8
+    }
+    #[cfg(feature = "syntax")]
+    fn codegen_into(&self, buf: &mut Vec<u8>) -> VmrtRes<()> {
+        let mode = self.ctx.borrow().mode.clone();
+        if mode == SpliceRetMode::PassThrough {
+            return compile_block_into(self.inst, &self.subs, buf);
+        }
+        splice_body_active_push(&self.ctx);
+        let res = self.emit_active_with(buf, |node, buf| node.codegen_into(buf));
+        splice_body_active_pop();
+        res
+    }
+    #[cfg(feature = "syntax")]
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
+        if self.ctx.borrow().mode != SpliceRetMode::PassThrough {
+            mark_active_splice_serialized();
+        }
+        // Same shape as IRNodeArray::serialize.
+        let count = self
+            .subs
+            .iter()
+            .filter(|a| !a.is_serialization_elided())
+            .count();
+        if count > u16::MAX as usize {
+            return itr_err_fmt!(
+                CompileError,
+                "IRNodeSpliceBody length overflow: {} children serialize to {} stripped",
+                self.subs.len(),
+                count
+            );
+        }
+        let mut children_bytes: Vec<u8> = Vec::new();
+        for a in &self.subs {
+            if a.is_serialization_elided() {
+                continue;
+            }
+            let mut b = a.serialize()?;
+            if b.is_empty() {
+                return itr_err_fmt!(
+                    CompileError,
+                    "IRNodeSpliceBody child {:?} serialized to empty bytes without explicit elision",
+                    a.bytecode()
+                );
+            }
+            children_bytes.append(&mut b);
+        }
+        let mut bytes = iter::once(self.inst as u8)
+            .chain((count as u16).to_be_bytes())
+            .collect::<Vec<_>>();
+        bytes.append(&mut children_bytes);
+        Ok(bytes)
+    }
+    fn print(&self) -> String {
+        let num = self.subs.len();
+        if num == 0 {
+            return format!("{:?} {}:", self.inst, num);
+        }
+        let mut buf = format!("{:?} {}:\n", self.inst, num);
+        for a in &self.subs {
+            buf.push_str(&a.print());
+            buf.push('\n');
+        }
+        buf.pop();
+        buf
+    }
+}
+
+#[cfg(feature = "syntax")]
+impl IRNodeSpliceBody {
+    /// Active-path emission shared by `codegen_into` (plain context, emits
+    /// each sub with `codegen_into`) and the loop-lowering context
+    /// (`lower_splice_body_in_loop` in compile.rs, which emits each sub with
+    /// `lower_in_loop` so the block's break/continue keep targeting the
+    /// enclosing while). Applies the same POP discipline as
+    /// `compile_block_into`, then the tail GET, then backfills the splice
+    /// exit patch list and clears it.
+    fn emit_active_with(
+        &self,
+        buf: &mut Vec<u8>,
+        mut emit: impl FnMut(&dyn IRNode, &mut Vec<u8>) -> VmrtErr,
+    ) -> VmrtRes<()> {
+        let is_expr = self.inst == Bytecode::IRBLOCKR;
+        // Block-expression tail check: skipped for SlotExit — the last sub is
+        // the PUT-wrapped fall-through tail (no value); the block's value
+        // comes from the tail GET. The parse-time check already ran against
+        // the unwrapped tail.
+        if is_expr && self.tail_get.is_none() {
+            match self.subs.last() {
+                None => {
+                    return itr_err_fmt!(CompileError, "block expression cannot be empty");
+                }
+                Some(last) if !last.hasretval() => {
+                    return itr_err_fmt!(CompileError, "block expression must return a value");
+                }
+                _ => {}
+            }
+        }
+        for (idx, one) in self.subs.iter().enumerate() {
+            emit(one.as_ref(), buf)?;
+            if one.hasretval() && !(is_expr && idx + 1 == self.subs.len()) {
+                buf.push(Bytecode::POP as u8);
+            }
+        }
+        self.finish_tail(buf)
+    }
+
+    /// Tail GET emission + splice-exit patch backfill. The jump target is
+    /// the position right before the GET (`SlotExit`) or the block end
+    /// (`StackExit`/`VoidExit`).
+    fn finish_tail(&self, buf: &mut Vec<u8>) -> VmrtRes<()> {
+        let target = buf.len();
+        if let Some(slot) = self.tail_get {
+            buf.push(Bytecode::GET as u8);
+            buf.push(slot);
+        }
+        let jumps = std::mem::take(&mut self.ctx.borrow_mut().jumps);
+        for slot_pos in jumps {
+            let offset = target as i32 - (slot_pos as i32 + 2);
+            write_i16_offset(buf, slot_pos, offset, "splice exit")?;
+        }
+        Ok(())
+    }
+}
 
 /*************************************/
 
@@ -51,7 +378,6 @@ impl IRNode for IRNodeTopStackValue {
         0
     }
 
-
     #[cfg(feature = "syntax")]
     fn codegen(&self) -> VmrtRes<Vec<u8>> {
         Ok(vec![])
@@ -62,10 +388,9 @@ impl IRNode for IRNodeTopStackValue {
         Ok(())
     }
 
-
     #[cfg(feature = "syntax")]
-    fn serialize(&self) -> Vec<u8> {
-        panic!("IRNodeTopStackValue is codegen-only and cannot be serialized")
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
+        itr_err_fmt!(CompileError, "IRNodeTopStackValue is codegen-only and cannot be serialized")
     }
 
     fn print(&self) -> String {
@@ -142,10 +467,10 @@ impl IRNode for IRNodeLeaf {
     }
 
     #[cfg(feature = "syntax")]
-    fn serialize(&self) -> Vec<u8> {
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
         // Serialized IR keeps IRBREAK/IRCONTINUE as 1-byte leaves; they are lowered to JMPSL
         // in while-loop codegen and never appear in runtime bytecode.
-        vec![self.inst as u8]
+        Ok(vec![self.inst as u8])
     }
     fn print(&self) -> String {
         format!("{:?}", self.inst)
@@ -204,9 +529,9 @@ impl IRNode for IRNodeParam1 {
     }
 
     #[cfg(feature = "syntax")]
-    fn serialize(&self) -> Vec<u8> {
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
         // IR serialized form is prefix-coded: [opcode][param...]
-        vec![self.bytecode(), self.para]
+        Ok(vec![self.bytecode(), self.para])
     }
     fn print(&self) -> String {
         format!("{:?} {}", self.inst, self.para)
@@ -251,9 +576,9 @@ impl IRNode for IRNodeParam2 {
     }
 
     #[cfg(feature = "syntax")]
-    fn serialize(&self) -> Vec<u8> {
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
         // IR serialized form is prefix-coded: [opcode][param...]
-        iter::once(self.bytecode()).chain(self.para).collect()
+        Ok(iter::once(self.bytecode()).chain(self.para).collect())
     }
     fn print(&self) -> String {
         format!("{:?} {} {}", self.inst, self.para[0], self.para[1])
@@ -286,11 +611,11 @@ impl IRNode for IRNodeParams {
     }
 
     #[cfg(feature = "syntax")]
-    fn serialize(&self) -> Vec<u8> {
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
         // IR serialized form is prefix-coded: [opcode][param...]
-        iter::once(self.bytecode())
+        Ok(iter::once(self.bytecode())
             .chain(self.para.iter().copied())
-            .collect()
+            .collect())
     }
     fn print(&self) -> String {
         let parastr = hex::encode(&self.para);
@@ -329,11 +654,11 @@ impl IRNode for IRNodeParamsSingle {
     }
 
     #[cfg(feature = "syntax")]
-    fn serialize(&self) -> Vec<u8> {
-        iter::once(self.bytecode())
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
+        Ok(iter::once(self.bytecode())
             .chain(self.para.clone())
-            .chain(self.subx.serialize())
-            .collect()
+            .chain(self.subx.serialize()?)
+            .collect())
     }
     fn print(&self) -> String {
         let parastr = hex::encode(&self.para);
@@ -382,7 +707,7 @@ impl IRNode for IRNodeWrapOne {
     }
 
     #[cfg(feature = "syntax")]
-    fn serialize(&self) -> Vec<u8> {
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
         self.node.serialize()
     }
     fn print(&self) -> String {
@@ -414,10 +739,10 @@ impl IRNode for IRNodeSingle {
     }
 
     #[cfg(feature = "syntax")]
-    fn serialize(&self) -> Vec<u8> {
-        iter::once(self.bytecode())
-            .chain(self.subx.serialize())
-            .collect()
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
+        Ok(iter::once(self.bytecode())
+            .chain(self.subx.serialize()?)
+            .collect())
     }
     fn print(&self) -> String {
         let substr = self.subx.print();
@@ -467,8 +792,19 @@ impl IRNode for IRNodeDouble {
 
     #[cfg(feature = "syntax")]
     fn codegen_into(&self, buf: &mut Vec<u8>) -> VmrtRes<()> {
-        if let Some(c) = compile_double(self.inst, &self.subx, &self.suby)? {
-            buf.extend(c);
+        if self.inst == Bytecode::IRWHILE {
+            // WP-R6 (IRWHILE lowering): splice-exit placeholders inside the
+            // compiled subtree are in subtree-local coordinates; shift the
+            // window recorded during its compilation by the base at which it
+            // is appended here. (The mark must be taken BEFORE the subtree is
+            // compiled — `compile_double` runs inside the `if let` of the
+            // generic path below, after which the window would be empty.)
+            let mark = splice_jumps_mark();
+            let codes = compile_double(self.inst, &self.subx, &self.suby)?
+                .expect("IRWHILE lowers through compile_double");
+            let win = splice_jumps_window(&mark);
+            splice_jumps_shift(&win, buf.len());
+            buf.extend(codes);
             return Ok(());
         }
         self.subx.codegen_into(buf)?;
@@ -478,11 +814,11 @@ impl IRNode for IRNodeDouble {
     }
 
     #[cfg(feature = "syntax")]
-    fn serialize(&self) -> Vec<u8> {
-        iter::once(self.bytecode())
-            .chain(self.subx.serialize())
-            .chain(self.suby.serialize())
-            .collect::<Vec<u8>>()
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
+        Ok(iter::once(self.bytecode())
+            .chain(self.subx.serialize()?)
+            .chain(self.suby.serialize()?)
+            .collect::<Vec<u8>>())
     }
     fn print(&self) -> String {
         let subxstr = self.subx.print();
@@ -516,8 +852,18 @@ impl IRNode for IRNodeTriple {
 
     #[cfg(feature = "syntax")]
     fn codegen_into(&self, buf: &mut Vec<u8>) -> VmrtRes<()> {
-        if let Some(c) = compile_triple(self.inst, &self.subx, &self.suby, &self.subz)? {
-            buf.extend(c);
+        if matches!(self.inst, Bytecode::IRIF | Bytecode::IRIFR) {
+            // WP-R6 (IF/IFR lowering): splice-exit placeholders inside the
+            // compiled branches are already in subtree-local coordinates
+            // (compile_if shifted its two branch sub-buffers); shift the
+            // window recorded during the subtree's compilation by the base
+            // at which it is appended here.
+            let mark = splice_jumps_mark();
+            let codes = compile_triple(self.inst, &self.subx, &self.suby, &self.subz)?
+                .expect("IRIF/IRIFR lowers through compile_triple");
+            let win = splice_jumps_window(&mark);
+            splice_jumps_shift(&win, buf.len());
+            buf.extend(codes);
             return Ok(());
         }
         self.subx.codegen_into(buf)?;
@@ -528,12 +874,12 @@ impl IRNode for IRNodeTriple {
     }
 
     #[cfg(feature = "syntax")]
-    fn serialize(&self) -> Vec<u8> {
-        iter::once(self.bytecode())
-            .chain(self.subx.serialize())
-            .chain(self.suby.serialize())
-            .chain(self.subz.serialize())
-            .collect()
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
+        Ok(iter::once(self.bytecode())
+            .chain(self.subx.serialize()?)
+            .chain(self.suby.serialize()?)
+            .chain(self.subz.serialize()?)
+            .collect())
     }
     fn print(&self) -> String {
         let subxstr = self.subx.print();
@@ -580,13 +926,13 @@ impl IRNode for IRNodeQuad {
     }
 
     #[cfg(feature = "syntax")]
-    fn serialize(&self) -> Vec<u8> {
-        iter::once(self.bytecode())
-            .chain(self.subx.serialize())
-            .chain(self.suby.serialize())
-            .chain(self.subz.serialize())
-            .chain(self.subw.serialize())
-            .collect()
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
+        Ok(iter::once(self.bytecode())
+            .chain(self.subx.serialize()?)
+            .chain(self.suby.serialize()?)
+            .chain(self.subz.serialize()?)
+            .chain(self.subw.serialize()?)
+            .collect())
     }
     fn print(&self) -> String {
         let subxstr = self.subx.print();
@@ -639,14 +985,14 @@ impl IRNode for IRNodeQuint {
     }
 
     #[cfg(feature = "syntax")]
-    fn serialize(&self) -> Vec<u8> {
-        iter::once(self.bytecode())
-            .chain(self.suba.serialize())
-            .chain(self.subb.serialize())
-            .chain(self.subc.serialize())
-            .chain(self.subd.serialize())
-            .chain(self.sube.serialize())
-            .collect()
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
+        Ok(iter::once(self.bytecode())
+            .chain(self.suba.serialize()?)
+            .chain(self.subb.serialize()?)
+            .chain(self.subc.serialize()?)
+            .chain(self.subd.serialize()?)
+            .chain(self.sube.serialize()?)
+            .collect())
     }
     fn print(&self) -> String {
         let substrs = [
@@ -696,11 +1042,11 @@ impl IRNode for IRNodeParam1Single {
     }
 
     #[cfg(feature = "syntax")]
-    fn serialize(&self) -> Vec<u8> {
-        iter::once(self.bytecode())
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
+        Ok(iter::once(self.bytecode())
             .chain([self.para])
-            .chain(self.subx.serialize())
-            .collect()
+            .chain(self.subx.serialize()?)
+            .collect())
     }
     fn print(&self) -> String {
         let substr = self.subx.print();
@@ -787,7 +1133,7 @@ fn serialize_param1_multi(
     hrtv: bool,
     args: &[&dyn IRNode],
     invariant_name: &str,
-) -> Vec<u8> {
+) -> VmrtRes<Vec<u8>> {
     if let Err(e) = validate_param1_multi_node(inst, para, hrtv, args) {
         panic!("{} serialize invariant: {}", invariant_name, e.1);
     }
@@ -795,9 +1141,9 @@ fn serialize_param1_multi(
     out.push(inst as u8);
     out.push(para);
     for arg in args {
-        out.extend(arg.serialize());
+        out.extend(arg.serialize()?);
     }
-    out
+    Ok(out)
 }
 
 fn print_param1_multi(inst: Bytecode, para: u8, args: &[&dyn IRNode]) -> String {
@@ -928,7 +1274,7 @@ impl IRNode for IRNodeParam1Double {
     }
 
     #[cfg(feature = "syntax")]
-    fn serialize(&self) -> Vec<u8> {
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
         serialize_param1_multi(
             self.inst,
             self.para,
@@ -978,7 +1324,7 @@ impl IRNode for IRNodeParam1Triple {
     }
 
     #[cfg(feature = "syntax")]
-    fn serialize(&self) -> Vec<u8> {
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
         serialize_param1_multi(
             self.inst,
             self.para,
@@ -1033,7 +1379,7 @@ impl IRNode for IRNodeParam1Quad {
     }
 
     #[cfg(feature = "syntax")]
-    fn serialize(&self) -> Vec<u8> {
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
         serialize_param1_multi(
             self.inst,
             self.para,
@@ -1082,14 +1428,14 @@ impl IRNode for IRNodeParam2Single {
     }
 
     #[cfg(feature = "syntax")]
-    fn serialize(&self) -> Vec<u8> {
-        iter::once(self.bytecode())
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
+        Ok(iter::once(self.bytecode())
             .chain(self.para)
-            .chain(self.subx.serialize())
-            .collect()
+            .chain(self.subx.serialize()?)
+            .collect())
     }
     fn print(&self) -> String {
-        let parastr = hex::encode(&self.para);
+        let parastr = hex::encode(self.para);
         let substr = self.subx.print();
         format!("{:?} 0x{} {}", self.inst, parastr, substr)
     }
@@ -1130,16 +1476,19 @@ impl IRNode for IRNodeBytecodes {
     }
 
     #[cfg(feature = "syntax")]
-    fn serialize(&self) -> Vec<u8> {
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
         // Deliberate panic: a truncated serialize would silently drop trailing instructions and
         // change program semantics. All construction paths enforce the length before this point.
         if self.codes.len() > u16::MAX as usize {
-            panic!("IRNodeBytecodes payload too long ({} bytes)", self.codes.len());
+            panic!(
+                "IRNodeBytecodes payload too long ({} bytes)",
+                self.codes.len()
+            );
         }
-        iter::once(IRBYTECODE as u8)
+        Ok(iter::once(IRBYTECODE as u8)
             .chain((self.codes.len() as u16).to_be_bytes())
             .chain(self.codes.clone())
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>())
     }
     fn print(&self) -> String {
         let codes = format!("0x{}", hex::encode(&self.codes));
@@ -1229,7 +1578,7 @@ impl IRNode for IRNodeArray {
     }
 
     #[cfg(feature = "syntax")]
-    fn serialize(&self) -> Vec<u8> {
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
         // I-5: serialization is not a 1:1 mirror of construction — elided children (IRNodeEmpty) vanish and
         // `count` is recomputed. Visible count must fit u16; panic rather than emit a truncated prefix.
         let count = self
@@ -1238,14 +1587,18 @@ impl IRNode for IRNodeArray {
             .filter(|a| !a.is_serialization_elided())
             .count();
         if count > u16::MAX as usize {
-            panic!("IRNodeArray length overflow: {} children serialize to {} stripped", self.subs.len(), count);
+            panic!(
+                "IRNodeArray length overflow: {} children serialize to {} stripped",
+                self.subs.len(),
+                count
+            );
         }
         let mut children_bytes: Vec<u8> = Vec::new();
         for a in &self.subs {
             if a.is_serialization_elided() {
                 continue;
             }
-            let mut b = a.serialize();
+            let mut b = a.serialize()?;
             if b.is_empty() {
                 panic!(
                     "IRNodeArray child {:?} serialized to empty bytes without explicit elision",
@@ -1258,7 +1611,7 @@ impl IRNode for IRNodeArray {
             .chain((count as u16).to_be_bytes())
             .collect::<Vec<_>>();
         bytes.append(&mut children_bytes);
-        bytes
+        Ok(bytes)
     }
     fn print(&self) -> String {
         let num = self.subs.len();
@@ -1323,3 +1676,69 @@ impl IRNodeArray {
     }
 }
 
+#[cfg(all(test, feature = "syntax"))]
+mod serialize_err_tests {
+    //! WP2 F2.11: `IRNode::serialize` returns Err instead of panicking —
+    //! malformed serialization surfaces through the compile error channel.
+
+    use super::*;
+
+    /// The codegen-only top-stack-value node reports through the error
+    /// channel (previously a bare `panic!`).
+    #[test]
+    fn serialize_returns_err_for_codegen_only_node() {
+        let node = IRNodeTopStackValue {};
+        let err = node
+            .serialize()
+            .expect_err("codegen-only node must not serialize");
+        assert!(
+            err.to_string()
+                .contains("codegen-only and cannot be serialized"),
+            "{err}"
+        );
+    }
+
+    /// The splice body's length-overflow defense rides the same channel:
+    /// a body with more than u16::MAX visible children errors instead of
+    /// panicking (the old law panicked rather than emit a truncated
+    /// prefix — the truncation is still refused, now as a value).
+    #[test]
+    fn splice_body_serialize_reports_overflow_as_err() {
+        let subs: Vec<Box<dyn IRNode>> = (0..(u16::MAX as usize + 1))
+            .map(|_| Box::new(IRNodeBytecodes { codes: vec![1, 2, 3] }) as Box<dyn IRNode>)
+            .collect();
+        let body = IRNodeSpliceBody {
+            subs,
+            inst: Bytecode::IRBLOCK,
+            ctx: Rc::new(std::cell::RefCell::new(SpliceExitCtx::default())),
+            tail_get: None,
+        };
+        let err = body
+            .serialize()
+            .expect_err("overflowing splice body must refuse to serialize");
+        assert!(
+            err.to_string().contains("IRNodeSpliceBody length overflow"),
+            "{err}"
+        );
+    }
+
+    /// Sanity: a normal splice body still serializes (the error path must
+    /// not change the happy-path bytes).
+    #[test]
+    fn splice_body_serialize_happy_path_unchanged() {
+        let subs: Vec<Box<dyn IRNode>> = vec![Box::new(IRNodeBytecodes { codes: vec![9] })];
+        let body = IRNodeSpliceBody {
+            subs,
+            inst: Bytecode::IRBLOCK,
+            ctx: Rc::new(std::cell::RefCell::new(SpliceExitCtx::default())),
+            tail_get: None,
+        };
+        let bytes = body.serialize().expect("normal splice body serializes");
+        assert_eq!(bytes[0], Bytecode::IRBLOCK as u8);
+        assert_eq!(&bytes[1..3], &1u16.to_be_bytes());
+        assert_eq!(bytes[3], IRBYTECODE as u8);
+        // IRNodeBytecodes: [opcode][len u16][payload]
+        assert_eq!(&bytes[4..6], &1u16.to_be_bytes());
+        assert_eq!(bytes[6], 9);
+    }
+}

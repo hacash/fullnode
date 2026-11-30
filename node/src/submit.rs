@@ -171,16 +171,16 @@ impl P2PNode {
             if let Some(parent) = result.requested_parents.first() {
                 self.cache_orphan_block(*parent, blk.clone());
             }
-            if let Some(ref p) = peer {
-                if blk.height() > 1 {
-                    let parent_hei = blk.height() - 1;
-                    let mut request = GetBlocks::new(0, parent_hei);
-                    request.max_blocks = 1;
-                    // Raise to the frame ceiling: collect_blocks rejects a first
-                    // block over the requested max_bytes, so an oversized parent would never be served.
-                    request.max_bytes = (P2P_MSG_DATA_MAX_SIZE - BLOCKS_HEADER_SIZE) as u32;
-                    let _ = p.send_msg(MSG_GET_BLOCKS as u16, request.encode());
-                }
+            if let Some(ref p) = peer
+                && blk.height() > 1
+            {
+                let parent_hei = blk.height() - 1;
+                let mut request = GetBlocks::new(0, parent_hei);
+                request.max_blocks = 1;
+                // Raise to the frame ceiling: collect_blocks rejects a first
+                // block over the requested max_bytes, so an oversized parent would never be served.
+                request.max_bytes = (P2P_MSG_DATA_MAX_SIZE - BLOCKS_HEADER_SIZE) as u32;
+                let _ = p.send_msg(MSG_GET_BLOCKS as u16, request.encode());
             }
             return Ok(());
         }

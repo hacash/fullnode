@@ -13,6 +13,10 @@ use crate::store::ChainStatus;
 // BlockStore
 // =============================================================
 
+/// Visitor type for store scans (`for_each`), spelled out to keep
+/// signatures readable.
+pub type StoreForEach<'a> = dyn FnMut(&[u8], Option<&[u8]>) + 'a;
+
 pub trait BlockStore: Send + Sync {
     /// Persist a block body (content-addressed) without changing the
     /// available cursor; `put_block_available` also advances the index.
@@ -62,7 +66,7 @@ pub trait MemDB: Send + Sync {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    fn for_each(&self, each: &mut dyn FnMut(&[u8], Option<&[u8]>));
+    fn for_each(&self, each: &mut StoreForEach<'_>);
 }
 
 #[derive(Default, Clone, Debug)]
@@ -101,7 +105,7 @@ impl MemDB for MemKV {
         self.memry.len()
     }
 
-    fn for_each(&self, each: &mut dyn FnMut(&[u8], Option<&[u8]>)) {
+    fn for_each(&self, each: &mut StoreForEach<'_>) {
         for (key, value) in &self.memry {
             each(key, value.as_deref());
         }

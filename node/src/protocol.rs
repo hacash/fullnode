@@ -147,7 +147,7 @@ impl P2PNode {
         }
         let end_height = u64::from_be_bytes(body[0..8].try_into().unwrap());
         let hashes = &body[8..];
-        if hashes.is_empty() || hashes.len() % Hash::SIZE != 0 {
+        if hashes.is_empty() || !hashes.len().is_multiple_of(Hash::SIZE) {
             return sys::errf!("p2p block hash list length invalid: {}", hashes.len());
         }
         let hash_num = (hashes.len() / Hash::SIZE) as u64;
@@ -159,7 +159,7 @@ impl P2PNode {
         if self.sync_session.lock().ok().is_some_and(|s| s.is_some()) {
             return Ok(());
         }
-        let max_num = (self.engine.config().unstable_block as u64 + 1).min(hash_num);
+        let max_num = (self.engine.config().unstable_block + 1).min(hash_num);
         let start_height = end_height.saturating_sub(max_num);
         let store = self.engine.store();
         for (idx, height) in ((start_height + 1)..=end_height).rev().enumerate() {

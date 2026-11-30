@@ -266,9 +266,11 @@ impl Tree {
         // No fallible tree computation remains after the chunk is frozen and
         // published through the parent's strong children list.
         parent.attach_block_child(&chunk)?;
-        let tx_diff = is_head
-            .then(|| canonical_tx_diff(&inner.head, &chunk))
-            .unwrap_or_default();
+        let tx_diff = if is_head {
+            canonical_tx_diff(&inner.head, &chunk)
+        } else {
+            Default::default()
+        };
         if is_head {
             inner.head = chunk.clone();
             inner.epoch = inner.epoch.wrapping_add(1);
@@ -641,7 +643,7 @@ impl Inner {
             }
         }
         chain.reverse();
-        let canonical: HashSet<Hash> = chain.iter().map(|c| hash_of(c)).collect();
+        let canonical: HashSet<Hash> = chain.iter().map(hash_of).collect();
 
         // Side subtree roots: children of canonical-chain chunks that are not
         // the next canonical block.

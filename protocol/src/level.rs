@@ -34,6 +34,8 @@ pub struct TopologyFacts {
     pub action_notes: Vec<(usize, String)>,
 }
 
+// P1 exception (clippy::too_many_arguments): wire codec constructor (consensus-layer byte layout)
+#[allow(clippy::too_many_arguments)]
 fn visit(
     tx_type: u8,
     act: &dyn Action,
@@ -46,9 +48,9 @@ fn visit(
 ) {
     if !act.scope().allows(from) {
         let text = format!(
-            "action node invalid: action {} with scope {} not allowed from {}",
+            "action node invalid: action {} with scope {:?} not allowed from {}",
             act.kind(),
-            format!("{:?}", act.scope()),
+            act.scope(),
             from
         );
         stats.findings.push(text.clone());
@@ -70,15 +72,15 @@ fn visit(
         }
         return;
     }
-    if let Some(flags) = flags {
-        if act.required_flags() & !flags != 0 {
-            let text = format!("action kind {} not activated", act.kind());
-            stats.findings.push(text.clone());
-            if let Some(index) = top_index {
-                stats.action_notes.push((index, text));
-            }
-            return;
+    if let Some(flags) = flags
+        && act.required_flags() & !flags != 0
+    {
+        let text = format!("action kind {} not activated", act.kind());
+        stats.findings.push(text.clone());
+        if let Some(index) = top_index {
+            stats.action_notes.push((index, text));
         }
+        return;
     }
     if from == ExecFrom::Top {
         stats.top_count += 1;
@@ -269,9 +271,7 @@ pub fn precheck_tx_actions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::action::{
-        EnvHeight, TexCell, TexCellExecute, TexCellRepeat, TransferHacTo,
-    };
+    use crate::codec::action::{EnvHeight, TexCell, TexCellExecute, TexCellRepeat, TransferHacTo};
     use base::ActionCodec;
     use field::{Address, Amount, Encode, Uint2};
     use std::any::Any;
@@ -529,11 +529,12 @@ mod tests {
         assert!(findings(&[tex_cell(), required_signers()]).is_empty());
         let second = findings(&[transfer(), tex_cell(), transfer(), tex_cell()]);
         assert!(
-            second.iter().any(|f| f.contains("index 3") && f.contains("second segment")),
+            second
+                .iter()
+                .any(|f| f.contains("index 3") && f.contains("second segment")),
             "{second:?}"
         );
     }
-
 
     fn tex_execute() -> ActionRef {
         Arc::new(TexCellExecute {
@@ -575,7 +576,10 @@ mod tests {
         let actions = vec![tex_repeat(), transfer(), tex_execute()];
         let facts = topology_facts(3, &actions, None, 6);
         assert!(
-            facts.findings.iter().any(|f| f.contains("contiguous segment")),
+            facts
+                .findings
+                .iter()
+                .any(|f| f.contains("contiguous segment")),
             "{:?}",
             facts.findings
         );

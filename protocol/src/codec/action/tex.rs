@@ -2,10 +2,10 @@
 
 use field::Hash;
 use field::{
-    json_decode_value, json_split_object, AddrOrPtr, Address, AssetAmt, BlockHeight, Decode,
-    DiamondNameListMax200, DiamondNumber, Encode, Fold64, FromJSON, ListW1, Sign, Uint2, Uint4,
+    AddrOrPtr, Address, AssetAmt, BlockHeight, Decode, DiamondNameListMax200, DiamondNumber,
+    Encode, Fold64, FromJSON, ListW1, Sign, Uint2, Uint4, json_decode_value, json_split_object,
 };
-use sys::{Account, errf, Ret};
+use sys::{Account, Ret, errf};
 
 macro_rules! define_tex_cells {
     ($( $variant:ident = $id:literal { $( $field:ident : $ty:ty ),+ $(,)? } asset=$asset:literal ),+ $(,)?) => {
@@ -382,7 +382,9 @@ pub(crate) fn tex_bundle_sign_stuff(addr: &Address, cells: &ListW1<TexCell>) -> 
 pub(crate) fn validate_repeat_bundle(action: &TexCellRepeat) -> Ret<()> {
     let times = action.times.uint() as usize;
     if times < 2 {
-        return errf!("TexCellRepeat times must be at least 2 (use kind 22 for one-shot execution)");
+        return errf!(
+            "TexCellRepeat times must be at least 2 (use kind 22 for one-shot execution)"
+        );
     }
     for cell in action.cells.as_list() {
         if matches!(
@@ -449,6 +451,7 @@ base::action_simple! { TexCellRepeat, 23, 3, TOP, {
 }}
 
 impl TexCellRepeat {
+    #[allow(dead_code)] // execute-feature callers only: dead in the wasm execute-off graph
     pub(crate) fn has_asset_transfer_cell(&self) -> bool {
         self.cells.iter().any(|c| c.is_asset_transfer())
     }
@@ -748,8 +751,7 @@ mod tests {
                 cell.is_asset_transfer(),
                 matches!(
                     &cell,
-                    TexCell::DirectedAssetPay { .. }
-                        | TexCell::DirectedAssetGet { .. }
+                    TexCell::DirectedAssetPay { .. } | TexCell::DirectedAssetGet { .. }
                 ),
                 "{}",
                 cell.describe()
@@ -775,7 +777,10 @@ mod tests {
         };
         assert_eq!(
             pay.to_json(),
-            format!("{{\"cellid\":29,\"to\":{},\"haczhu\":1000}}", target.to_json())
+            format!(
+                "{{\"cellid\":29,\"to\":{},\"haczhu\":1000}}",
+                target.to_json()
+            )
         );
         let get = TexCell::DirectedZhuGet {
             from: AddrOrPtr::Ptr(0),
@@ -788,18 +793,26 @@ mod tests {
     fn directed_cells_json_rejects_unknown_missing_and_duplicate_fields() {
         let addr_json = Address::from([0u8; 21]).to_json();
         let mut cell = TexCell::default();
-        assert!(cell
-            .from_json(&format!(
+        assert!(
+            cell.from_json(&format!(
                 "{{\"cellid\":29,\"to\":{addr_json},\"haczhu\":1,\"surprise\":2}}"
             ))
-            .is_err());
-        assert!(cell
-            .from_json(&format!("{{\"cellid\":29,\"to\":{addr_json}}}"))
-            .is_err());
-        assert!(cell
-            .from_json(&format!("{{\"cellid\":29,\"to\":{addr_json},\"haczhu\":1,\"haczhu\":2}}"))
-            .is_err());
-        assert!(cell.from_json("{\"cellid\":40,\"to\":0,\"haczhu\":1}").is_err());
+            .is_err()
+        );
+        assert!(
+            cell.from_json(&format!("{{\"cellid\":29,\"to\":{addr_json}}}"))
+                .is_err()
+        );
+        assert!(
+            cell.from_json(&format!(
+                "{{\"cellid\":29,\"to\":{addr_json},\"haczhu\":1,\"haczhu\":2}}"
+            ))
+            .is_err()
+        );
+        assert!(
+            cell.from_json("{\"cellid\":40,\"to\":0,\"haczhu\":1}")
+                .is_err()
+        );
     }
 
     #[test]

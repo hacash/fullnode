@@ -44,6 +44,8 @@ pub(crate) trait VmMachine {
         compute: i64,
         resource: i64,
     ) -> VmrtErr;
+    // P1 exception (clippy::too_many_arguments): VM machine-layer interface (consensus-facing); keeps call sites unchanged
+    #[allow(clippy::too_many_arguments)]
     fn call_ntctl(
         &mut self,
         exec: crate::rt::ExecCtx,

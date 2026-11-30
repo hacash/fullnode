@@ -1,4 +1,4 @@
-/// Stream decode + form-1 (raw) print/assemble. Codec-safe.
+// Stream decode + form-1 (raw) print/assemble. Codec-safe.
 
 /// Form 2 instruction indent. Two spaces so wallet / popup viewers stay readable
 /// in a narrow column.
@@ -169,11 +169,10 @@ pub fn looks_like_asm_text(text: &str) -> bool {
         if line.starts_with(ASM_INDENT) {
             return true;
         }
-        if let Some(id) = s.split_whitespace().next() {
-            if Bytecode::parse_intro(id).is_some() && Bytecode::parse(id).is_none() {
+        if let Some(id) = s.split_whitespace().next()
+            && Bytecode::parse_intro(id).is_some() && Bytecode::parse(id).is_none() {
                 return true;
             }
-        }
     }
     false
 }

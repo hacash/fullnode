@@ -1,7 +1,6 @@
 use super::super::*;
 
 impl<'a> Lower<'a> {
-
     /* ---- T13: CTO relaxed casts + the address value model ---- */
 
     /// Whether a bytes literal decodes as an address — exactly the

@@ -33,8 +33,7 @@ const _: () = assert!(GAS_SETTLEMENT_UNIT >= FEE_PRICING_UNIT);
 
 /// `10^(GAS_SETTLEMENT_UNIT − FEE_PRICING_UNIT)` = 1_000_000: one u238 equals
 /// this many u232 pricing sub-units.
-pub const SETTLEMENT_SCALE: u128 =
-    10u128.pow((GAS_SETTLEMENT_UNIT - FEE_PRICING_UNIT) as u32);
+pub const SETTLEMENT_SCALE: u128 = 10u128.pow((GAS_SETTLEMENT_UNIT - FEE_PRICING_UNIT) as u32);
 
 /// Ceil a pricing-unit (u232) count up to a whole number of settlement units
 /// (u238): `ceil(v / SETTLEMENT_SCALE)`.
@@ -448,8 +447,8 @@ impl ContractStorageFeeParams {
         }
         self.supplement_schedule
             .iter()
-            .filter(|(h, _)| *h <= height)
-            .last()
+            .rev()
+            .find(|(h, _)| *h <= height)
             .copied()
             .or_else(|| self.supplement_schedule.first().copied())
     }
@@ -493,8 +492,9 @@ impl ContractStorageFeeParams {
         max_periods: u64,
     ) -> Ret<u64> {
         if capacity_bytes == 0 {
-            return Err(sys::Error::abort("contract storage capacity is zero")
-                .with_code("core_failed"));
+            return Err(
+                sys::Error::abort("contract storage capacity is zero").with_code("core_failed")
+            );
         }
         let remaining = remaining_bytes.min(capacity_bytes);
         let used = capacity_bytes - remaining;
@@ -550,7 +550,7 @@ impl ContractStorageFeeParams {
                 self.period_floor
             );
         }
-        if u64::from(self.period_floor).checked_mul(self.curve_steps) != Some(max_periods) {
+        if self.period_floor.checked_mul(self.curve_steps) != Some(max_periods) {
             return sys::errf!(
                 "contract storage period_floor {} × curve_steps {} must equal P_max {}",
                 self.period_floor,
@@ -561,7 +561,10 @@ impl ContractStorageFeeParams {
         if self.target_capacity_blocks == 0 {
             return sys::errf!("contract storage target_capacity_blocks must be positive");
         }
-        if self.activation_height % self.target_capacity_blocks != 0 {
+        if !self
+            .activation_height
+            .is_multiple_of(self.target_capacity_blocks)
+        {
             return sys::errf!(
                 "contract storage activation height {} must be a multiple of T {}",
                 self.activation_height,
@@ -927,14 +930,20 @@ mod tests {
 
         let mut zero_rate = good;
         zero_rate.contract_storage_fee.supplement_schedule = &[(10_000, 0)];
-        assert!(zero_rate.validate().is_err(), "zero supplement rate is invalid");
+        assert!(
+            zero_rate.validate().is_err(),
+            "zero supplement rate is invalid"
+        );
 
         let mut oversized_capacity = good;
-        oversized_capacity.contract_storage_fee.target_capacity_blocks = u64::MAX;
+        oversized_capacity
+            .contract_storage_fee
+            .target_capacity_blocks = u64::MAX;
         oversized_capacity.contract_storage_fee.activation_height = u64::MAX;
-        oversized_capacity.contract_storage_fee.max_block_discount_bytes = u64::MAX;
-        oversized_capacity.contract_storage_fee.supplement_schedule =
-            &[(u64::MAX, u64::MAX - 1)];
+        oversized_capacity
+            .contract_storage_fee
+            .max_block_discount_bytes = u64::MAX;
+        oversized_capacity.contract_storage_fee.supplement_schedule = &[(u64::MAX, u64::MAX - 1)];
         assert!(
             oversized_capacity.validate().is_err(),
             "capacity must fit the Uint12 persisted representation"

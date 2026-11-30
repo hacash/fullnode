@@ -9,9 +9,10 @@ members = [
     "field-derive",
     "protocol",
     "vm",
-    "fitshc-cli",
+    "fitshc",
     "mint",
     "mint-core",
+    "simcore",
     "chain",
     "node",
     "server",
@@ -32,9 +33,10 @@ default-members = [
     "field-derive",
     "protocol",
     "vm",
-    "fitshc-cli",
+    "fitshc",
     "mint",
     "mint-core",
+    "simcore",
     "chain",
     "node",
     "server",
@@ -61,6 +63,7 @@ protocol   = { path = "protocol" }
 vm         = { path = "vm" }
 mint       = { path = "mint" }
 mint-core = { path = "mint-core", default-features = false }
+simcore    = { path = "simcore" }
 chain      = { path = "chain" }
 node       = { path = "node" }
 server     = { path = "server" }
@@ -69,6 +72,7 @@ app        = { path = "app" }
 sdk        = { path = "sdk" }
 db         = { path = "db", default-features = false }
 x16rs      = { path = "x16rs" }
+testkit    = { path = "testkit" }
 serde      = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 

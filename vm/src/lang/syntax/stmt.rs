@@ -42,13 +42,7 @@ impl Syntax {
                 self.cursor.next()?;
                 self.parse_require_stmt()?
             }
-            Some(Token::Keyword(KwTy::Assert)) => {
-                self.cursor.next()?;
-                self.parse_single_value_stmt(
-                    Bytecode::AST,
-                    "assert arguments must be expressions with return values",
-                )?
-            }
+            Some(Token::Keyword(KwTy::Assert)) => self.parse_assert_stmt()?,
             Some(Token::Keyword(KwTy::Throw)) => {
                 self.cursor.next()?;
                 self.parse_single_value_stmt(
@@ -58,17 +52,82 @@ impl Syntax {
             }
             Some(Token::Keyword(KwTy::Return)) => {
                 self.cursor.next()?;
+                // WP-C (§3.2.5) / WP-R6 (REFACTOR-LIST §6): inside a spliced
+                // body, `return` has no call frame.
+                // - Value-position construction (an if-else expression
+                //   branch, a block expression): the wrapped value becomes
+                //   the block's/branch's value — a transparent marker the
+                //   sequence parsers treat as a terminator (WP-C semantics,
+                //   unchanged, byte-identical).
+                // - Statement-position construction (any nesting depth:
+                //   while body, statement-if branch, hand-written block):
+                //   an early return, degraded per the splice exit patch
+                //   list (`SpliceRetMode`) — legal since WP-R6. A bare
+                //   `return` (void exit) is only valid there.
+                // The splicer's own top level handles its tail `return`
+                // before parse_item runs.
+                if self.mode.in_splice {
+                    let ctx = self
+                        .splice_ctx
+                        .clone()
+                        .expect("in_splice implies splice_ctx");
+                    if !self.mode.expect_retval {
+                        // Bare `return` (void exit): the next token closes
+                        // the block, no value follows.
+                        let bare = matches!(
+                            self.cursor.peek(),
+                            Some(Token::Partition('}' | ')' | ']'))
+                                | Some(Token::Keyword(KwTy::End))
+                        );
+                        let node = if bare {
+                            push_empty()
+                        } else {
+                            let value = self.parse_required_item()?;
+                            if !value.hasretval() {
+                                return errf!(
+                                    "return arguments must be expressions with return values"
+                                );
+                            }
+                            value
+                        };
+                        ctx.borrow_mut().early_count += 1;
+                        return Ok(Some(Box::new(crate::ir::IRNodeSpliceRet {
+                            node,
+                            ctx,
+                            early: true,
+                        })));
+                    }
+                    let value = self.parse_required_item()?;
+                    if !value.hasretval() {
+                        return errf!("return arguments must be expressions with return values");
+                    }
+                    return Ok(Some(Box::new(crate::ir::IRNodeSpliceRet {
+                        node: value,
+                        ctx,
+                        early: false,
+                    })));
+                }
                 self.parse_single_value_stmt(
                     Bytecode::RET,
                     "return arguments must be expressions with return values",
                 )?
             }
-            Some(Token::Keyword(KwTy::Abort)) => {
-                self.cursor.next()?;
-                push_inst_noret(Bytecode::ABT)
-            }
+            Some(Token::Keyword(KwTy::Abort)) => self.parse_abort_stmt()?,
             Some(Token::Keyword(KwTy::End)) => {
                 self.cursor.next()?;
+                // WP-C: `end` is the frame-less natural terminator of the
+                // splice's own top level (handled by the splicer); inside any
+                // nested block it has no expressible meaning — reject with
+                // the rewrite hint.
+                if self.mode.in_splice {
+                    return errf!(
+                        "{}'end' inside a nested block of a spliced (unit-function) \
+                         body is not supported: the splice has no call frame to \
+                         terminate; rewrite the block as a value-position if-else \
+                         expression",
+                        self.pos_here()
+                    );
+                }
                 push_inst_noret(Bytecode::END)
             }
             Some(Token::Keyword(KwTy::Break)) => {
@@ -236,6 +295,73 @@ impl Syntax {
         super::call::build_log_irnode(inst, subs)
     }
 
+    /// WP5 (C-2): the source line of the statement keyword the cursor sits
+    /// on, for the opt-in `assert_lines` rewrite. Fails loudly when the
+    /// token carries no position: a `require` with a fabricated line would
+    /// produce a silently wrong receipt.
+    fn statement_line(&self) -> Ret<u32> {
+        self.cursor
+            .span()
+            .map(|s| s.line)
+            .filter(|line| *line != 0)
+            .ok_or_else(|| {
+                "assert-lines: the statement has no source position, so it \
+                 cannot be rewritten to `require <line>`"
+                    .to_string()
+                    .into()
+            })
+    }
+
+    /// `assert <condition>` — `AST` by default; with the WP5 (C-2)
+    /// `assert_lines` switch on, `REQ <source line>, <condition>` so a
+    /// failure receipt names the contract's source line.
+    fn parse_assert_stmt(&mut self) -> Ret<Box<dyn IRNode>> {
+        // The `assert` keyword's source line — `Some` ONLY under the WP5
+        // `assert_lines` switch (loud error without spans; never fabricate a
+        // line). The unlabeled emission below stays byte-identical to the
+        // pre-assert-lines law.
+        let line = if self.assert_lines {
+            Some(self.statement_line()?)
+        } else {
+            None
+        };
+        self.cursor.next()?;
+        let expr = self.parse_required_item()?;
+        if !expr.hasretval() {
+            return errf!("assert arguments must be expressions with return values");
+        }
+        Ok(match line {
+            Some(line) => Box::new(IRNodeDouble {
+                hrtv: false,
+                inst: Bytecode::REQ,
+                subx: push_num(line as u128),
+                suby: expr,
+            }),
+            None => push_single_noret(Bytecode::AST, expr),
+        })
+    }
+
+    /// `abort` — `ABT` by default; with the WP5 (C-2) `assert_lines` switch
+    /// on, `REQ <source line>, false` (an unconditional failure that names
+    /// the source line in its receipt).
+    fn parse_abort_stmt(&mut self) -> Ret<Box<dyn IRNode>> {
+        let line = if self.assert_lines {
+            Some(self.statement_line()?)
+        } else {
+            None
+        };
+        self.cursor.next()?;
+        Ok(match line {
+            Some(line) => Box::new(IRNodeDouble {
+                hrtv: false,
+                inst: Bytecode::REQ,
+                subx: push_num(line as u128),
+                suby: push_inst(Bytecode::PFALSE),
+            }),
+            None => push_inst_noret(Bytecode::ABT),
+        })
+    }
+
     fn parse_single_value_stmt(
         &mut self,
         inst: Bytecode,
@@ -260,6 +386,10 @@ impl Syntax {
         let cond = self.parse_required_item()?;
         if !cond.hasretval() {
             return errf!("require condition must be an expression with a return value");
+        }
+        if self.require_as_assert {
+            // The size switch drops the error immediate.
+            return Ok(push_single_noret(Bytecode::AST, cond));
         }
         Ok(Box::new(IRNodeDouble {
             hrtv: false,

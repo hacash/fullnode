@@ -1,11 +1,12 @@
 use super::state::MacroDef;
-use crate::rt::{Token, TokenSpan};
 use crate::rt::Token::*;
+use crate::rt::{Token, TokenSpan};
 use std::collections::HashSet;
-use sys::{errf, Ret};
+use sys::{Ret, errf};
 
 const MAX_EXPANSIONS: usize = 256;
 
+#[allow(dead_code)]
 pub(super) fn expand_macros(
     tokens: Vec<Token>,
     macros: &[MacroDef],
@@ -49,13 +50,15 @@ pub(super) fn expand_macros_with_spans(
     while idx < tokens.len() {
         if let Some((name, args, after)) = invocation(&tokens, idx)? {
             let at = spans.get(idx).copied().unwrap_or(TokenSpan::NONE);
-            let pre = if at.known() { format!("{at}: ") } else { String::new() };
+            let pre = if at.known() {
+                format!("{at}: ")
+            } else {
+                String::new()
+            };
             let def = macros
                 .iter()
                 .find(|m| m.name == name)
-                .ok_or_else(|| {
-                    sys::Error::fault(format!("{pre}unknown macro '{name}'"))
-                })?;
+                .ok_or_else(|| sys::Error::fault(format!("{pre}unknown macro '{name}'")))?;
             if args.len() != def.params.len() {
                 return Err(sys::Error::fault(format!(
                     "{pre}macro '{name}' expects {} arguments, got {}",
@@ -84,11 +87,10 @@ pub(super) fn expand_macros_with_spans(
             let mut replacement = def.body.clone();
             hygienize_locals(&mut replacement, expansion_id, &mut occupied);
             for token in &mut replacement {
-                if let Identifier(name) = token {
-                    if let Some((_, value)) = substitutions.iter().find(|(param, _)| param == name)
-                    {
-                        *token = value.clone();
-                    }
+                if let Identifier(name) = token
+                    && let Some((_, value)) = substitutions.iter().find(|(param, _)| param == name)
+                {
+                    *token = value.clone();
                 }
             }
             expansion_id += 1;
@@ -102,7 +104,10 @@ pub(super) fn expand_macros_with_spans(
     Ok((tokens, spans))
 }
 
-fn invocation(tokens: &[Token], idx: usize) -> Ret<Option<(String, Vec<Vec<Token>>, usize)>> {
+/// Parsed `macro` invocation: name, argv token groups, next index.
+type MacroInvocation = (String, Vec<Vec<Token>>, usize);
+
+fn invocation(tokens: &[Token], idx: usize) -> Ret<Option<MacroInvocation>> {
     if !matches!(tokens.get(idx), Some(Identifier(word)) if word == "macro") {
         return Ok(None);
     }
@@ -155,12 +160,10 @@ fn hygienize_locals(tokens: &mut [Token], expansion_id: usize, occupied: &mut Ha
                     | crate::rt::KwTy::Const
                     | crate::rt::KwTy::Bind
             )
-        ) {
-            if let Identifier(name) = &tokens[idx + 1] {
-                if !name.starts_with('$') {
-                    private.push(name.clone());
-                }
-            }
+        ) && let Identifier(name) = &tokens[idx + 1]
+            && !name.starts_with('$')
+        {
+            private.push(name.clone());
         }
     }
     let mut renames = Vec::<(String, String)>::new();
@@ -189,10 +192,10 @@ fn hygienize_locals(tokens: &mut [Token], expansion_id: usize, occupied: &mut Ha
             previous_is_dot = matches!(token, Keyword(crate::rt::KwTy::Dot));
             continue;
         }
-        if let Identifier(name) = token {
-            if let Some((_, generated)) = renames.iter().find(|(original, _)| original == name) {
-                *name = generated.clone();
-            }
+        if let Identifier(name) = token
+            && let Some((_, generated)) = renames.iter().find(|(original, _)| original == name)
+        {
+            *name = generated.clone();
         }
         previous_is_dot = matches!(token, Keyword(crate::rt::KwTy::Dot));
     }

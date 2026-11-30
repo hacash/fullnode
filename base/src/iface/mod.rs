@@ -18,5 +18,7 @@ pub use block::*;
 pub use context::*;
 pub use schema::*;
 pub use state::*;
+#[cfg(feature = "execute")]
+pub use store::StoreForEach;
 pub use transaction::*;
 pub use vm::*;

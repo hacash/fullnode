@@ -335,20 +335,22 @@ intent_std_fn!(call_intent_new, |exec,
     Ok((Value::handle(IntentId(id)), NativeCtl::intent_new.gas_of()))
 });
 
-intent_std_fn!(call_intent_new_flat_kv, |exec,
-                                        bindings,
-                                        _intent_state,
-                                        intents,
-                                        argv| {
-    ctl_require_edit(exec, "intent_new_flat_kv")?;
-    let mut args = ctl_expect_tuple(argv, "intent_new_flat_kv", 2)?.into_iter();
-    let kind = ctl_expect_bytes(&args.next().unwrap(), "intent_new_flat_kv", "kind")?;
-    let pairs = ctl_expect_kv_list(args.next().unwrap(), "intent_new_flat_kv")?;
-    let owner = ctl_contract_owner(bindings, "intent_new_flat_kv")?;
-    let id = intents.create(owner, kind)?;
-    intents.put_many(&owner, id, pairs)?;
-    Ok((Value::handle(IntentId(id)), NativeCtl::intent_new_flat_kv.gas_of()))
-});
+intent_std_fn!(
+    call_intent_new_flat_kv,
+    |exec, bindings, _intent_state, intents, argv| {
+        ctl_require_edit(exec, "intent_new_flat_kv")?;
+        let mut args = ctl_expect_tuple(argv, "intent_new_flat_kv", 2)?.into_iter();
+        let kind = ctl_expect_bytes(&args.next().unwrap(), "intent_new_flat_kv", "kind")?;
+        let pairs = ctl_expect_kv_list(args.next().unwrap(), "intent_new_flat_kv")?;
+        let owner = ctl_contract_owner(bindings, "intent_new_flat_kv")?;
+        let id = intents.create(owner, kind)?;
+        intents.put_many(&owner, id, pairs)?;
+        Ok((
+            Value::handle(IntentId(id)),
+            NativeCtl::intent_new_flat_kv.gas_of(),
+        ))
+    }
+);
 
 intent_stack_fn!(call_intent_use, |exec,
                                    cap,
@@ -377,42 +379,40 @@ intent_stack_fn!(call_intent_use, |exec,
 // Resolution is exact and fail-closed: no open intent of that kind, or more than one,
 // binds nothing. Unlike `intent_use` the owner is required, because `kind` only
 // identifies an intent inside one owner's bucket.
-intent_stack_fn!(call_intent_use_kind, |exec,
-                                        cap,
-                                        bindings,
-                                        intent_state,
-                                        intents,
-                                        argv| {
-    ctl_require_edit(exec, "intent_use_kind")?;
-    let owner = ctl_contract_owner(bindings, "intent_use_kind")?;
-    if intent_state.len() >= cap.intent_bind_depth {
-        return itr_err_fmt!(
-            ItrErrCode::IntentError,
-            "intent bind depth exceeded max {}",
-            cap.intent_bind_depth
-        );
+intent_stack_fn!(
+    call_intent_use_kind,
+    |exec, cap, bindings, intent_state, intents, argv| {
+        ctl_require_edit(exec, "intent_use_kind")?;
+        let owner = ctl_contract_owner(bindings, "intent_use_kind")?;
+        if intent_state.len() >= cap.intent_bind_depth {
+            return itr_err_fmt!(
+                ItrErrCode::IntentError,
+                "intent bind depth exceeded max {}",
+                cap.intent_bind_depth
+            );
+        }
+        let kind = ctl_expect_bytes(&argv, "intent_use_kind", "kind")?;
+        let ids = intents.open_ids_by_kind(&owner, &kind)?;
+        let id = match ids.len() {
+            0 => {
+                return itr_err_fmt!(
+                    ItrErrCode::IntentError,
+                    "intent_use_kind found no open intent of this kind"
+                );
+            }
+            1 => ids[0],
+            n => {
+                return itr_err_fmt!(
+                    ItrErrCode::IntentError,
+                    "intent_use_kind kind addresses {} open intents, expected exactly 1",
+                    n
+                );
+            }
+        };
+        intent_state.push(Some(id));
+        Ok((Value::Nil, NativeCtl::intent_use_kind.gas_of()))
     }
-    let kind = ctl_expect_bytes(&argv, "intent_use_kind", "kind")?;
-    let ids = intents.open_ids_by_kind(&owner, &kind)?;
-    let id = match ids.len() {
-        0 => {
-            return itr_err_fmt!(
-                ItrErrCode::IntentError,
-                "intent_use_kind found no open intent of this kind"
-            )
-        }
-        1 => ids[0],
-        n => {
-            return itr_err_fmt!(
-                ItrErrCode::IntentError,
-                "intent_use_kind kind addresses {} open intents, expected exactly 1",
-                n
-            )
-        }
-    };
-    intent_state.push(Some(id));
-    Ok((Value::Nil, NativeCtl::intent_use_kind.gas_of()))
-});
+);
 
 // Whether the current frame is bound to an intent. Frame-local probe: it reads the
 // binding stack and touches no intent data, so it needs neither an owner nor a
@@ -420,10 +420,10 @@ intent_stack_fn!(call_intent_use_kind, |exec,
 // settlement entry from the unbound global one — the entry's parameter channel is
 // fixed by the VM, so the scope itself is the sole discriminator.
 intent_std_fn!(call_intent_bound, |exec,
-                                    _bindings,
-                                    intent_state,
-                                    _intents,
-                                    argv| {
+                                   _bindings,
+                                   intent_state,
+                                   _intents,
+                                   argv| {
     ctl_require_non_pure(exec, "intent_bound")?;
     ctl_expect_no_arg(argv, "intent_bound")?;
     Ok((
@@ -1088,7 +1088,10 @@ mod tests {
 
     fn runtimes() -> (IntentRuntime, SpaceCap) {
         let cap = cap();
-        (IntentRuntime::new(IntentRuntimeLimits::from_space_cap(&cap)), cap)
+        (
+            IntentRuntime::new(IntentRuntimeLimits::from_space_cap(&cap)),
+            cap,
+        )
     }
 
     fn bytes(v: &[u8]) -> Value {
@@ -1124,10 +1127,16 @@ mod tests {
         assert_eq!(NativeCtl::intent_bound as u8, 26);
         assert_eq!(NativeCtl::defer_current as u8, 2);
         assert_eq!(NativeCtl::intent_open_page as u8, 40);
-        assert_eq!(NativeCtl::argv_len(NativeCtl::intent_use_kind as u8), Some(1));
+        assert_eq!(
+            NativeCtl::argv_len(NativeCtl::intent_use_kind as u8),
+            Some(1)
+        );
         assert_eq!(NativeCtl::argv_len(NativeCtl::intent_bound as u8), Some(0));
         assert_eq!(NativeCtl::argv_len(NativeCtl::defer_current as u8), Some(0));
-        assert_eq!(NativeCtl::argv_len(NativeCtl::intent_open_page as u8), Some(2));
+        assert_eq!(
+            NativeCtl::argv_len(NativeCtl::intent_open_page as u8),
+            Some(2)
+        );
         assert_eq!(NativeCtl::intent_use_kind.rty_of(), ValueTy::Nil);
         assert_eq!(NativeCtl::intent_bound.rty_of(), ValueTy::Bool);
         assert_eq!(NativeCtl::defer_current.rty_of(), ValueTy::Nil);
@@ -1171,7 +1180,11 @@ mod tests {
         for (i, (delta, expect)) in cases.into_iter().enumerate() {
             let key = bytes(format!("k{i}").as_bytes());
             let got = intents.inc(&owner, id, key.clone(), delta).unwrap();
-            assert_eq!(got.ty(), expect.ty(), "first inc must mirror the delta type");
+            assert_eq!(
+                got.ty(),
+                expect.ty(),
+                "first inc must mirror the delta type"
+            );
             assert_eq!(got, expect);
             assert_eq!(intents.get(&owner, id, &key).unwrap(), expect);
         }
@@ -1185,7 +1198,9 @@ mod tests {
 
         // the existing value wins when it is wider than the delta
         let wider = bytes(b"a");
-        intents.put(&owner, id, wider.clone(), Value::U32(5)).unwrap();
+        intents
+            .put(&owner, id, wider.clone(), Value::U32(5))
+            .unwrap();
         assert_eq!(
             intents.inc(&owner, id, wider, Value::U8(3)).unwrap(),
             Value::U32(8)
@@ -1193,7 +1208,9 @@ mod tests {
 
         // the delta wins when it is wider than the existing value
         let narrow = bytes(b"b");
-        intents.put(&owner, id, narrow.clone(), Value::U8(5)).unwrap();
+        intents
+            .put(&owner, id, narrow.clone(), Value::U8(5))
+            .unwrap();
         assert_eq!(
             intents.inc(&owner, id, narrow, Value::U128(3)).unwrap(),
             Value::U128(8)
@@ -1203,7 +1220,9 @@ mod tests {
         // is already able to overflow: U8 max is 255
         let fresh = bytes(b"c");
         assert_eq!(
-            intents.inc(&owner, id, fresh.clone(), Value::U8(200)).unwrap(),
+            intents
+                .inc(&owner, id, fresh.clone(), Value::U8(200))
+                .unwrap(),
             Value::U8(200)
         );
         let err = intents
@@ -1421,8 +1440,8 @@ mod tests {
             call_intent_bound(ExecCtx::abst(), &b, &state, &mut intents, Value::Nil).unwrap();
         assert_eq!(r, Value::Bool(true));
 
-        let err = call_intent_bound(ExecCtx::pure(), &b, &state, &mut intents, Value::Nil)
-            .unwrap_err();
+        let err =
+            call_intent_bound(ExecCtx::pure(), &b, &state, &mut intents, Value::Nil).unwrap_err();
         assert_eq!(err.0, ItrErrCode::IntentError);
     }
 
@@ -1458,8 +1477,8 @@ mod tests {
         assert!(r.is_nil());
 
         // same intent through the handle form is the same registry entry
-        let err = call_defer(ExecCtx::abst(), &b, &mut intents, &mut registry, handle(id))
-            .unwrap_err();
+        let err =
+            call_defer(ExecCtx::abst(), &b, &mut intents, &mut registry, handle(id)).unwrap_err();
         assert_eq!(err.0, ItrErrCode::DeferredError);
         assert!(err.1.contains("duplicate"), "{}", err.1);
 
@@ -1710,5 +1729,4 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.0, ItrErrCode::IntentError);
     }
-
 }

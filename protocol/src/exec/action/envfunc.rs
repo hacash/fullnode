@@ -5,10 +5,11 @@ use field::{Address, AddressW1, Balance, DiamondName, DiamondNameListMax200, Enc
 use sys::{Ret, errf};
 
 use crate::codec::action::{
-    AssetMeta, BalanceAsset, BalanceCoin, BalanceFungible, BalanceFungibleBatch, BalanceTableCheck, BlockAuthorAddr,
-    CheckSignature, EnvHeight, HacdInscGet, HacdInscNum, HacdLifeGeneBatch, HacdNameList,
-    HacdNumberBatch, HacdOwnerAddrs, HacdSmelt, HacdVisualGeneBatch, SigsetAtLeast, SigsetCount, TxBlob, TxBlobNum, TxBlobSize,
-    TxMainAddr, TxMessage, TxMessageNum, TxMessageSingle,
+    AssetMeta, BalanceAsset, BalanceCoin, BalanceFungible, BalanceFungibleBatch, BalanceTableCheck,
+    BlockAuthorAddr, CheckSignature, EnvHeight, HacdInscGet, HacdInscNum, HacdLifeGeneBatch,
+    HacdNameList, HacdNumberBatch, HacdOwnerAddrs, HacdSmelt, HacdVisualGeneBatch, SigsetAtLeast,
+    SigsetCount, TxBlob, TxBlobNum, TxBlobSize, TxMainAddr, TxMessage, TxMessageNum,
+    TxMessageSingle,
 };
 
 /// Fungible serial semantics shared by `balance_fungible` and
@@ -313,7 +314,7 @@ fn sigset_validate_keys(keys: &AddressW1) -> sys::Ret<u8> {
     let list = keys.as_list();
     for (i, addr) in list.iter().enumerate() {
         addr.must_privkey()?;
-        if addr.as_ref() == &[0u8; Address::SIZE] {
+        if addr.as_ref() == [0u8; Address::SIZE] {
             return errf!("sigset address cannot be the zero address");
         }
         if addr.is_privkey_unknown() {
@@ -561,8 +562,8 @@ mod tests {
     };
     use field::{
         Amount, AssetAmt, AssetAmtW1, Balance, BlockHeight, DiamondNameListMax200, DiamondNumber,
-        DiamondNumberAuto, DiamondSmelt, Encode, Fixed8, Fold64, Hash, SatoshiAuto, Uint1, Uint2,
-        Uint8, UNIT_ZHU,
+        DiamondNumberAuto, DiamondSmelt, Encode, Fixed8, Fold64, Hash, SatoshiAuto, UNIT_ZHU,
+        Uint1, Uint2, Uint8,
     };
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
@@ -894,13 +895,19 @@ mod tests {
         assert_eq!(ret, vec![0]);
 
         let pair = keys(vec![a, b]);
+        let (_, ret) = ActionExecute::execute(&SigsetCount::new(pair.clone()), &mut ctx).unwrap();
+        assert_eq!(
+            ret,
+            vec![1],
+            "count must follow real verification, not admission"
+        );
         let (_, ret) =
-            ActionExecute::execute(&SigsetCount::new(pair.clone()), &mut ctx).unwrap();
-        assert_eq!(ret, vec![1], "count must follow real verification, not admission");
-        let (_, ret) =
-            ActionExecute::execute(&SigsetAtLeast::new(pair, Uint1::from(2u8)), &mut ctx)
-                .unwrap();
-        assert_eq!(ret, vec![0], "threshold must follow real verification, not admission");
+            ActionExecute::execute(&SigsetAtLeast::new(pair, Uint1::from(2u8)), &mut ctx).unwrap();
+        assert_eq!(
+            ret,
+            vec![0],
+            "threshold must follow real verification, not admission"
+        );
     }
 
     #[test]
@@ -931,7 +938,13 @@ mod tests {
         assert_eq!(ret, vec![0]);
     }
 
-    fn seeded_ctx(addr: &Address, hac_zhu: u64, sat: u64, diamonds: u64, assets: Vec<(u64, u64)>) -> SigsetCtx {
+    fn seeded_ctx(
+        addr: &Address,
+        hac_zhu: u64,
+        sat: u64,
+        diamonds: u64,
+        assets: Vec<(u64, u64)>,
+    ) -> SigsetCtx {
         let mut ctx = SigsetCtx::new([]);
         let balance = Balance {
             hacash: Amount::coin_u128(hac_zhu as u128, UNIT_ZHU),
@@ -970,10 +983,7 @@ mod tests {
         addr: Address,
         entries: &[(u64, u64)],
     ) -> sys::Ret<ActOut> {
-        ActionExecute::execute(
-            &BalanceTableCheck::new(addr, table(entries)),
-            ctx,
-        )
+        ActionExecute::execute(&BalanceTableCheck::new(addr, table(entries)), ctx)
     }
 
     #[test]
@@ -986,14 +996,7 @@ mod tests {
         assert_eq!(ret, vec![1]);
 
         // Every covered fungible class at once: hac / sat / hacd / asset / zero-balance asset.
-        let all = [
-            (1u64, 100u64),
-            (2, 500),
-            (3, 3),
-            (11, 7),
-            (12, 0),
-            (13, 0),
-        ];
+        let all = [(1u64, 100u64), (2, 500), (3, 3), (11, 7), (12, 0), (13, 0)];
         let (_, ret) = run_table_check(&mut ctx, addr, &all).unwrap();
         assert_eq!(ret, vec![1]);
 
@@ -1026,22 +1029,27 @@ mod tests {
 
         // The u8 count prefix bounds the table at 255 entries at construction time.
         let oversized: Vec<(u64, u64)> = (0..256).map(|i| (20 + i, 0)).collect();
-        assert!(AssetAmtW1::from(
-            oversized
-                .iter()
-                .map(|(s, v)| AssetAmt {
-                    serial: Fold64::from(*s).unwrap(),
-                    amount: Fold64::from(*v).unwrap()
-                })
-                .collect::<Vec<_>>()
-        )
-        .is_err());
+        assert!(
+            AssetAmtW1::from(
+                oversized
+                    .iter()
+                    .map(|(s, v)| AssetAmt {
+                        serial: Fold64::from(*s).unwrap(),
+                        amount: Fold64::from(*v).unwrap()
+                    })
+                    .collect::<Vec<_>>()
+            )
+            .is_err()
+        );
 
         // A wide table (40 entries) is legal wire and executes.
         let wide: Vec<(u64, u64)> = (0..40).map(|i| (20 + i, 0)).collect();
         let (gas, ret) = run_table_check(&mut ctx, addr, &wide).unwrap();
         assert_eq!(ret, vec![1]);
-        assert_eq!(gas, Encode::size(&BalanceTableCheck::new(addr, table(&wide))) as u32);
+        assert_eq!(
+            gas,
+            Encode::size(&BalanceTableCheck::new(addr, table(&wide))) as u32
+        );
     }
 
     #[test]
@@ -1158,11 +1166,14 @@ mod tests {
         assert_eq!(&numbers[8..16], &7u64.to_be_bytes());
         assert_eq!(
             &visual[0..10],
-            field::diamond_visual_gene(&a, &Hash::from({
-                let mut life = [0u8; 32];
-                life[31] = 0xAB;
-                life
-            }))
+            field::diamond_visual_gene(
+                &a,
+                &Hash::from({
+                    let mut life = [0u8; 32];
+                    life[31] = 0xAB;
+                    life
+                })
+            )
             .as_ref()
         );
         assert_eq!(life[31], 0xAB);

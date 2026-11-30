@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use base::{AddrOrPtr, Transaction};
 use field::{Amount, AssetAmtW1, BlockHeight, ChainIDList, DiamondNumber, ListW2, Satoshi, Uint2};
-use sys::{errf, Rerr, Ret};
+use sys::{Rerr, Ret, errf};
 
 use super::blob::{Blob, Message};
 use super::transfer::addr_or_ptr_readable;
@@ -245,13 +245,13 @@ impl GuardFacts {
     /// Evaluate facts against a height and chain id → `(expired_height, wrong_chain)`,
     /// using the same predicates as the execute bodies; a missing fact = check inactive.
     pub fn against_context(&self, current_height: u64, expected_chain_id: u32) -> (bool, bool) {
-        let expired = self.height_range.map_or(false, |(start, end)| {
-            !height_in_range(start, end, current_height)
-        });
+        let expired = self
+            .height_range
+            .is_some_and(|(start, end)| !height_in_range(start, end, current_height));
         let wrong = self
             .chains
             .as_ref()
-            .map_or(false, |chains| !chains.contains(&expected_chain_id));
+            .is_some_and(|chains| !chains.contains(&expected_chain_id));
         (expired, wrong)
     }
 }
@@ -344,17 +344,17 @@ pub fn guard_facts(tx: &dyn Transaction) -> GuardFacts {
                 }
             }
             RequiredSigners::KIND => {
-                if let Some(list) = action.as_any().downcast_ref::<RequiredSigners>() {
-                    if let Err(error) = list.validate_against(&tx.addrs()) {
-                        push_guard_note(&mut facts, index, error.to_string());
-                    }
+                if let Some(list) = action.as_any().downcast_ref::<RequiredSigners>()
+                    && let Err(error) = list.validate_against(&tx.addrs())
+                {
+                    push_guard_note(&mut facts, index, error.to_string());
                 }
             }
             BalanceFloor::KIND => {
-                if let Some(floor) = action.as_any().downcast_ref::<BalanceFloor>() {
-                    if let Err(error) = validate_balance_floor_struct(floor) {
-                        push_guard_note(&mut facts, index, error.to_string());
-                    }
+                if let Some(floor) = action.as_any().downcast_ref::<BalanceFloor>()
+                    && let Err(error) = validate_balance_floor_struct(floor)
+                {
+                    push_guard_note(&mut facts, index, error.to_string());
                 }
             }
             // `tx_message` / `tx_blob` share the GUARD scope because they are transaction-level
@@ -375,10 +375,10 @@ pub fn guard_facts(tx: &dyn Transaction) -> GuardFacts {
         }
     }
     // Convert the internal unlimited sentinel back to the wire's 0 form.
-    if let Some(range) = &mut facts.height_range {
-        if range.1 == u64::MAX {
-            range.1 = 0;
-        }
+    if let Some(range) = &mut facts.height_range
+        && range.1 == u64::MAX
+    {
+        range.1 = 0;
     }
     facts
 }
@@ -387,7 +387,9 @@ pub fn guard_facts(tx: &dyn Transaction) -> GuardFacts {
 mod tests {
     use super::*;
     use crate::codec::tx::StdTransaction;
-    use field::{Amount, BlockHeight, BytesW1, BytesW2, ChainIDList, DiamondNumber, Satoshi, Uint4};
+    use field::{
+        Amount, BlockHeight, BytesW1, BytesW2, ChainIDList, DiamondNumber, Satoshi, Uint4,
+    };
 
     fn main_address() -> field::Address {
         let account = sys::Account::create_by("123456").unwrap();
@@ -447,9 +449,7 @@ mod tests {
         tx.push_action_in(Arc::new(Message::new(
             BytesW1::from(b"HBD1 deposit carrier".to_vec()).unwrap(),
         )));
-        tx.push_action_in(Arc::new(Blob::new(
-            BytesW2::from(vec![0x5a; 64]).unwrap(),
-        )));
+        tx.push_action_in(Arc::new(Blob::new(BytesW2::from(vec![0x5a; 64]).unwrap())));
 
         let facts = guard_facts(&tx);
         assert!(

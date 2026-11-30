@@ -206,15 +206,13 @@ fn jopt_obj<T: SdkJsonFrom>(pairs: &[(&str, &str)], name: &str) -> sys::Ret<Opti
     }
 }
 
-fn jopt_addr_or_list(
-    pairs: &[(&str, &str)],
-    name: &str,
-) -> sys::Ret<Option<field::AddrOrList>> {
+fn jopt_addr_or_list(pairs: &[(&str, &str)], name: &str) -> sys::Ret<Option<field::AddrOrList>> {
     match jfind(pairs, name) {
         Some(raw) => {
             let mut value = field::AddrOrList::default();
-            field::FromJSON::from_json(&mut value, raw)
-                .map_err(|error| sys::Error::fault(format!("json field {name} is invalid: {error}")))?;
+            field::FromJSON::from_json(&mut value, raw).map_err(|error| {
+                sys::Error::fault(format!("json field {name} is invalid: {error}"))
+            })?;
             Ok(Some(value))
         }
         None => Ok(None),
@@ -1013,9 +1011,10 @@ mod tests {
         let decoded = InspectContext::from_json_str(&ctx.to_json_string()).unwrap();
         assert_eq!(decoded, ctx);
         // Numeric fields travel as decimal strings on the boundary.
-        assert!(ctx
-            .to_json_string()
-            .contains("\"current_height\":\"123456\""));
+        assert!(
+            ctx.to_json_string()
+                .contains("\"current_height\":\"123456\"")
+        );
 
         let built = crate::build::BuiltTransaction {
             schema: "s".to_owned(),
@@ -1101,10 +1100,12 @@ mod tests {
         // Missing required field is rejected.
         assert!(InspectContext::from_json_str("{}").is_err());
         // Duplicated keys are rejected.
-        assert!(InspectContext::from_json_str(
-            r#"{"current_height":"1","current_height":"2","expected_chain_id":"0"}"#
-        )
-        .is_err());
+        assert!(
+            InspectContext::from_json_str(
+                r#"{"current_height":"1","current_height":"2","expected_chain_id":"0"}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -47,12 +47,12 @@ impl TxGroup {
             }
             self.txs.remove(idx);
         }
-        if self.max_size > 0 && self.txs.len() >= self.max_size {
-            if let Some(tail) = self.txs.last() {
-                if self.not_better_than(&tx, tail) {
-                    return Ok(TxPoolInsertOutcome::NotStored(TxPoolInsertReject::Capacity));
-                }
-            }
+        if self.max_size > 0
+            && self.txs.len() >= self.max_size
+            && let Some(tail) = self.txs.last()
+            && self.not_better_than(&tx, tail)
+        {
+            return Ok(TxPoolInsertOutcome::NotStored(TxPoolInsertReject::Capacity));
         }
         let pos = match self.ordering {
             TxOrdering::Fifo => self.txs.len(),
@@ -73,6 +73,12 @@ impl TxGroup {
 pub struct MemTxPool {
     lowest_fee_purity: u64,
     groups: BTreeMap<TxGroupId, Mutex<TxGroup>>,
+}
+
+impl Default for MemTxPool {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MemTxPool {

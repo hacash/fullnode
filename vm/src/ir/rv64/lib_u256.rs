@@ -1,7 +1,6 @@
 use super::*;
 
 impl<'a> Lower<'a> {
-
     /* ================================================================== */
     /* ---- P1 (§3 shared prework): the u256 wide-arithmetic library ----- */
     /*                                                                    */
@@ -40,9 +39,7 @@ impl<'a> Lower<'a> {
     // the u256_lib differential tests, not yet by any opcode lowering.
     #[allow(dead_code)]
     pub(crate) fn u256_divmod_label(&mut self) -> usize {
-        *self
-            .u256div_lbl
-            .get_or_insert_with(|| self.asm.new_label())
+        *self.u256div_lbl.get_or_insert_with(|| self.asm.new_label())
     }
 
     /// Register the shared 256/129 soft-division routine label (lazily).
@@ -60,9 +57,7 @@ impl<'a> Lower<'a> {
     /// body only when a site called it; the same rule as the division
     /// routines above).
     pub(crate) fn u256_mul_wide_label(&mut self) -> usize {
-        *self
-            .u256mul_lbl
-            .get_or_insert_with(|| self.asm.new_label())
+        *self.u256mul_lbl.get_or_insert_with(|| self.asm.new_label())
     }
 
     /// `n = x * y`, 128×128 → 256 (emit twin of `mul_wide_u128`). `x` and
@@ -379,7 +374,11 @@ impl<'a> Lower<'a> {
             _ => {
                 // GT / LE: mirror the operand order, invert for LE
                 self.emit_u256_cmp(
-                    if op == Bytecode::GT { Bytecode::LT } else { Bytecode::GE },
+                    if op == Bytecode::GT {
+                        Bytecode::LT
+                    } else {
+                        Bytecode::GE
+                    },
                     d,
                     b,
                     a,
@@ -421,8 +420,8 @@ impl<'a> Lower<'a> {
             );
         }
         let mut out = [ZERO; 4];
-        for i in 0..4 {
-            out[i] = self.push_vreg();
+        for slot in out.iter_mut() {
+            *slot = self.push_vreg();
         }
         // push order n0..n3 == pool positions ascending; load each
         for (i, &r) in out.iter().enumerate() {
@@ -442,7 +441,12 @@ impl<'a> Lower<'a> {
     // P1 u256 library: consumed by the T26/T3/T4 lowering tasks and
     // the u256_lib differential tests, not yet by any opcode lowering.
     #[allow(dead_code)]
-    pub(crate) fn emit_u256_divmod_u128(&mut self, want_rem: bool, n: &[u8; 4], v: (u8, u8)) -> Ret<()> {
+    pub(crate) fn emit_u256_divmod_u128(
+        &mut self,
+        want_rem: bool,
+        n: &[u8; 4],
+        v: (u8, u8),
+    ) -> Ret<()> {
         let s = self.u256_save_off;
         if s < 0 {
             return errf!(
@@ -836,6 +840,8 @@ impl<'a> Lower<'a> {
     // P1 u256 library: consumed by the T26/T3/T4 lowering tasks and
     // the u256_lib differential tests, not yet by any opcode lowering.
     #[allow(dead_code)]
+    // P1 exception (clippy::too_many_arguments): rv64 emitter hot-path direct-call params (registers/spans/immediates); struct-ifying adds emit-time overhead and widens the change surface
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_u129_round_quot(
         &mut self,
         policy: FinRoundPolicy,
@@ -968,11 +974,17 @@ impl<'a> Lower<'a> {
         self.asm.jal_(ZERO, l_gt);
     }
 
-
     /// Three-way branch on 4-limb values: `a < b` → `l_lt`, equal →
     /// `l_eq`, `a > b` → `l_gt`. No scratch registers (the isqrt accept
     /// test and the crossmul predicates run with all 8 pool slots live).
-    pub(crate) fn emit_u256_branch3(&mut self, a: &[u8; 4], b: &[u8; 4], l_lt: usize, l_eq: usize, l_gt: usize) {
+    pub(crate) fn emit_u256_branch3(
+        &mut self,
+        a: &[u8; 4],
+        b: &[u8; 4],
+        l_lt: usize,
+        l_eq: usize,
+        l_gt: usize,
+    ) {
         let (a0, a1, a2, a3) = (a[0], a[1], a[2], a[3]);
         let (b0, b1, b2, b3) = (b[0], b[1], b[2], b[3]);
         let t1 = self.asm.new_label();
@@ -1021,7 +1033,6 @@ impl<'a> Lower<'a> {
             }
         }
     }
-
 
     /// The shared 256/128 soft-division routine: `Q = N / V`,
     /// `R = N % V` in one 128-iteration shift-subtract loop — the emit

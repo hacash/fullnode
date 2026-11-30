@@ -2,7 +2,7 @@
 //! specialized to a single 32-byte message: one padded 128-byte block, one
 //! 10-round compression. Verified against the C reference vectors.
 
-use super::shavite::{aes_rnk, AES0, AES1, AES2, AES3};
+use super::shavite::{AES0, AES1, AES2, AES3, aes_rnk};
 
 /// sphlib `AES_ROUND_LE` (keyed AES round on a 4-word column).
 #[inline(always)]
@@ -88,6 +88,9 @@ fn xtime64(v: u64) -> u64 {
 /// sphlib `MIX_COLUMN` (both 64-bit components).
 #[inline(always)]
 fn mix_column(w: &mut [[u64; 2]; 16], ia: usize, ib: usize, ic: usize, id: usize) {
+    // Column step over four matrix rows; the index is shared across rows, so
+    // an iterator form would need split borrows and hide the column pairing.
+    #[allow(clippy::needless_range_loop)]
     for n in 0..2 {
         let a = w[ia][n];
         let b = w[ib][n];

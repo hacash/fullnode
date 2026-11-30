@@ -4,7 +4,7 @@
 use field::Address;
 
 use crate::rt::{EffectMode, ExecCtx, GasExtra, ItrErr, ItrErrCode, SpaceCap, VmrtRes};
-use crate::space::{validate_volatile_kv_put, CtcKVMap, VolatileKvLimits};
+use crate::space::{CtcKVMap, VolatileKvLimits, validate_volatile_kv_put};
 use crate::value::Value;
 
 use super::NativeCtl;

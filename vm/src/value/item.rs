@@ -1,5 +1,3 @@
-use std::usize;
-
 use Value::*;
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
@@ -38,7 +36,7 @@ impl std::fmt::Display for Value {
                 _ => write!(f, "0x{}", hex::encode(b)),
             },
             Address(a) => write!(f, "{}", a.to_readable()),
-            Tuple(a) => write!(f, "{}", a.to_string()),
+            Tuple(a) => write!(f, "{}", a),
             Compo(a) => write!(f, "compo({}){}", a.len(), a.render()),
             Handle(..) => write!(f, "handle"),
         }
@@ -69,7 +67,7 @@ pub fn classify_call_args_len(len: usize) -> VmrtRes<CallArgsPack> {
 
 #[inline(always)]
 pub(crate) fn add_size_saturating(total: usize, add: usize) -> usize {
-    total.checked_add(add).unwrap_or(usize::MAX)
+    total.saturating_add(add)
 }
 
 // VM semantic equality (contract-visible comparison, NOT Rust `==`): uints by value across widths,
@@ -80,11 +78,10 @@ pub(crate) fn value_content_eq(lhs: &Value, rhs: &Value) -> VmrtRes<bool> {
     if lhs.is_uint() && rhs.is_uint() {
         return Ok(lhs.extract_u128()? == rhs.extract_u128()?);
     }
-    if let (Bytes(l), Address(r)) | (Address(r), Bytes(l)) = (lhs, rhs) {
-        if l.len() == field::Address::SIZE {
+    if let (Bytes(l), Address(r)) | (Address(r), Bytes(l)) = (lhs, rhs)
+        && l.len() == field::Address::SIZE {
             return Ok(l.as_slice() == r.as_bytes());
         }
-    }
     if lhs.ty() != rhs.ty() {
         return itr_err_fmt!(
             Arithmetic,
@@ -160,17 +157,11 @@ impl Value {
     }
 
     pub fn is_nil(&self) -> bool {
-        match self {
-            Nil => true,
-            _ => false,
-        }
+        matches!(self, Nil)
     }
     
     pub fn is_bool(&self) -> bool {
-        match self {
-            Bool(..) => true,
-            _ => false,
-        }
+        matches!(self, Bool(..))
     }
 
 
@@ -179,17 +170,11 @@ impl Value {
     }
 
     pub fn is_bytes(&self) -> bool {
-        match self {
-            Bytes(..) => true,
-            _ => false,
-        }
+        matches!(self, Bytes(..))
     }
 
     pub fn is_addr(&self) -> bool {
-        match self {
-            Address(..) => true,
-            _ => false,
-        }
+        matches!(self, Address(..))
     }
 
     pub fn match_bytes(&self) -> Option<&[u8]> {

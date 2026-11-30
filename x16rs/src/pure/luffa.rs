@@ -106,7 +106,23 @@ macro_rules! m2 {
     }};
 }
 
-/// sphlib `XOR` on eight-word rows.
+/// sphlib `XOR` on eight-word rows, in place: `d ^= s` element-wise.
+/// (`d[i] = d[i] ^ s[i]` and `d[i] = s[i] ^ d[i]` are bit-identical,
+/// so both call shapes route here.)
+macro_rules! xor8s {
+    ($d:ident, $s:ident) => {{
+        $d[0] ^= $s[0];
+        $d[1] ^= $s[1];
+        $d[2] ^= $s[2];
+        $d[3] ^= $s[3];
+        $d[4] ^= $s[4];
+        $d[5] ^= $s[5];
+        $d[6] ^= $s[6];
+        $d[7] ^= $s[7];
+    }};
+}
+
+/// sphlib `XOR` on eight-word rows (three distinct rows).
 macro_rules! xor8 {
     ($d:ident, $s1:ident, $s2:ident) => {{
         $d[0] = $s1[0] ^ $s2[0];
@@ -215,43 +231,43 @@ macro_rules! mi5 {
         $m[7] = u32::from_be_bytes([$buf[28], $buf[29], $buf[30], $buf[31]]);
         xor8!($a, $v0, $v1);
         xor8!($b, $v2, $v3);
-        xor8!($a, $a, $b);
-        xor8!($a, $a, $v4);
+        xor8s!($a, $b);
+        xor8s!($a, $v4);
         m2!($a, $a);
-        xor8!($v0, $a, $v0);
-        xor8!($v1, $a, $v1);
-        xor8!($v2, $a, $v2);
-        xor8!($v3, $a, $v3);
-        xor8!($v4, $a, $v4);
+        xor8s!($v0, $a);
+        xor8s!($v1, $a);
+        xor8s!($v2, $a);
+        xor8s!($v3, $a);
+        xor8s!($v4, $a);
         m2!($b, $v0);
-        xor8!($b, $b, $v1);
+        xor8s!($b, $v1);
         m2!($v1, $v1);
-        xor8!($v1, $v1, $v2);
+        xor8s!($v1, $v2);
         m2!($v2, $v2);
-        xor8!($v2, $v2, $v3);
+        xor8s!($v2, $v3);
         m2!($v3, $v3);
-        xor8!($v3, $v3, $v4);
+        xor8s!($v3, $v4);
         m2!($v4, $v4);
-        xor8!($v4, $v4, $v0);
+        xor8s!($v4, $v0);
         m2!($v0, $b);
-        xor8!($v0, $v0, $v4);
+        xor8s!($v0, $v4);
         m2!($v4, $v4);
-        xor8!($v4, $v4, $v3);
+        xor8s!($v4, $v3);
         m2!($v3, $v3);
-        xor8!($v3, $v3, $v2);
+        xor8s!($v3, $v2);
         m2!($v2, $v2);
-        xor8!($v2, $v2, $v1);
+        xor8s!($v2, $v1);
         m2!($v1, $v1);
-        xor8!($v1, $v1, $b);
-        xor8!($v0, $v0, $m);
+        xor8s!($v1, $b);
+        xor8s!($v0, $m);
         m2!($m, $m);
-        xor8!($v1, $v1, $m);
+        xor8s!($v1, $m);
         m2!($m, $m);
-        xor8!($v2, $v2, $m);
+        xor8s!($v2, $m);
         m2!($m, $m);
-        xor8!($v3, $v3, $m);
+        xor8s!($v3, $m);
         m2!($m, $m);
-        xor8!($v4, $v4, $m);
+        xor8s!($v4, $m);
     }};
 }
 

@@ -24,7 +24,7 @@ pub fn calculate_interest(
     let mut unit = newunit as u8;
     loop {
         let (quotient, remainder) = divmod_u64_b256(&coinnum, 10u64);
-        if unit >= 255 || remainder != 0 {
+        if unit == 255 || remainder != 0 {
             break;
         }
         coinnum = quotient;

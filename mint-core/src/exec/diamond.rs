@@ -9,7 +9,6 @@ use field::{
     DiamondVisualGene, Encode, Hash, Inscripts, Uint2,
 };
 use sys::{Rerr, Ret, errf};
-use x16rs;
 
 use crate::action::diamond::HacdMint;
 use crate::state::{MintState, with_mint_total};
@@ -36,7 +35,7 @@ fn diamond_mint(this: &HacdMint, ctx: &mut dyn Context) -> Rerr {
     let pending_height = env.block.height;
     let pending_hash = env.block.hash;
     let tx_bid_fee = env.tx.fee.clone();
-    let dianum = act.number.uint() as u32;
+    let dianum = act.number.uint();
     let name = act.diamond;
     let prev_hash = act.prev_hash;
     let nonce = act.nonce;
@@ -65,11 +64,11 @@ fn diamond_mint(this: &HacdMint, ctx: &mut dyn Context) -> Rerr {
 
     let mut state = CoreState::wrap(ctx.layer());
     if !env.chain.fast_sync {
-        if pending_hash != Hash::default() && pending_height % 5 != 0 {
+        if pending_hash != Hash::default() && !pending_height.is_multiple_of(5) {
             return errf!("diamond must be in a block height that is divisible by 5");
         }
         let latest = state.latest_diamond()?.unwrap_or_default();
-        let latestdianum = latest.number.uint() as u32;
+        let latestdianum = latest.number.uint();
         let neednextnumber = latestdianum + 1;
         if dianum != neednextnumber {
             return errf!(
@@ -208,7 +207,7 @@ fn calculate_diamond_average_bid_burn(
         return Ok(Uint2::from(10));
     }
     let bsnum = diamond_number - rules.burn_90_percent_after;
-    let avgbid = hacd_burn_238 / 1_000_000_0000 / bsnum as u128 + 1;
+    let avgbid = hacd_burn_238 / 10_000_000_000 / bsnum as u128 + 1;
     if avgbid > u16::MAX as u128 {
         return errf!("average bid burn overflow u16");
     }

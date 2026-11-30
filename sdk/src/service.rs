@@ -8,14 +8,14 @@ use crate::error::{SdkError, SdkErrorCode};
 use crate::json::{SdkJsonFrom, SdkJsonTo};
 use crate::jsonparse;
 use crate::profile::{
-    CodecProfile, RequestField, OPERATIONS, OP_ACCOUNT_ADDRESS_FROM_PUBLIC_KEY,
-    OP_ACCOUNT_VERIFY_ADDRESS, OP_ACCOUNT_VERIFY_SIGNATURE, OP_ACTION_DESCRIBE, OP_AMOUNT_FORMAT,
-    OP_AMOUNT_PARSE, OP_DIAMOND_LOOKUP, OP_MESSAGE_PREPARE_SIGNATURE, OP_MESSAGE_VERIFY,
-    OP_POLICY_EVALUATE, OP_SYSTEM_PARAMS, OP_SYSTEM_SDK_VERSION, OP_TEX_ATTACH_SIGNATURE,
-    OP_TEX_BUILD, OP_TEX_INSPECT, OP_TEX_PREPARE_SIGNATURE, OP_TEX_REPEAT, OP_TEX_VERIFY,
-    OP_TX_ATTACH_SIGNATURE, OP_TX_ATTACH_SIGNATURE_UNBOUND, OP_TX_BUILD, OP_TX_DECODE,
-    OP_TX_ENCODE, OP_TX_ESTIMATE_FEE, OP_TX_INSPECT, OP_TX_INSPECT_REPORT,
-    OP_TX_PREPARE_SIGNATURE, OP_TX_SIGNATURE_REPORT, OP_TX_VERIFY, OP_VM_CODE, OP_VM_DECODE_CALL,
+    CodecProfile, OP_ACCOUNT_ADDRESS_FROM_PUBLIC_KEY, OP_ACCOUNT_VERIFY_ADDRESS,
+    OP_ACCOUNT_VERIFY_SIGNATURE, OP_ACTION_DESCRIBE, OP_AMOUNT_FORMAT, OP_AMOUNT_PARSE,
+    OP_DIAMOND_LOOKUP, OP_MESSAGE_PREPARE_SIGNATURE, OP_MESSAGE_VERIFY, OP_POLICY_EVALUATE,
+    OP_SYSTEM_PARAMS, OP_SYSTEM_SDK_VERSION, OP_TEX_ATTACH_SIGNATURE, OP_TEX_BUILD, OP_TEX_INSPECT,
+    OP_TEX_PREPARE_SIGNATURE, OP_TEX_REPEAT, OP_TEX_VERIFY, OP_TX_ATTACH_SIGNATURE,
+    OP_TX_ATTACH_SIGNATURE_UNBOUND, OP_TX_BUILD, OP_TX_DECODE, OP_TX_ENCODE, OP_TX_ESTIMATE_FEE,
+    OP_TX_INSPECT, OP_TX_INSPECT_REPORT, OP_TX_PREPARE_SIGNATURE, OP_TX_SIGNATURE_REPORT,
+    OP_TX_VERIFY, OP_VM_CODE, OP_VM_DECODE_CALL, OPERATIONS, RequestField,
 };
 
 pub(crate) fn profile() -> &'static CodecProfile {
@@ -278,7 +278,7 @@ fn describe_options(
 ) -> Result<crate::audit::DescribeOptions, SdkError> {
     match req_field(values, "describe")?.opt_json()? {
         Some(raw) => {
-            let pairs = crate::jsonparse::object_pairs(&raw, "request field describe")?;
+            let pairs = crate::jsonparse::object_pairs(raw, "request field describe")?;
             crate::audit::DescribeOptions::from_json_pairs(&pairs)
         }
         None => Ok(crate::audit::DescribeOptions::default()),
@@ -514,8 +514,8 @@ fn route_json(operation_id: u16, payload: &str) -> Result<String, SdkError> {
             Ok(crate::vm::code(
                 req_field(&v, "codes")?.str()?,
                 req_field(&v, "code_type")?.str()?,
-                req_field(&v, "format")?.opt_str()?.as_deref(),
-                req_field(&v, "sourcemap")?.opt_json()?.as_deref(),
+                req_field(&v, "format")?.opt_str()?,
+                req_field(&v, "sourcemap")?.opt_json()?,
                 req_field(&v, "limit")?.opt_u64()?,
                 req_field(&v, "offset")?.opt_u64()?,
             )?
@@ -560,7 +560,10 @@ fn route_json(operation_id: u16, payload: &str) -> Result<String, SdkError> {
         }
         OP_TEX_REPEAT => {
             let v = parse_request_json(operation_id, payload)?;
-            crate::tex::repeat(req_field(&v, "action")?.str()?, req_field(&v, "times")?.u16()?)
+            crate::tex::repeat(
+                req_field(&v, "action")?.str()?,
+                req_field(&v, "times")?.u16()?,
+            )
         }
         _ => Err(SdkError::new(
             SdkErrorCode::UnknownOperation,
@@ -762,7 +765,10 @@ mod tests {
             OP_TEX_REPEAT,
             &format!("{{\"action\":\"{bundle_hex}\",\"times\":50}}"),
         );
-        assert!(repeat.contains("\"schema\":\"hacash.tex/repeat@1\""), "{repeat}");
+        assert!(
+            repeat.contains("\"schema\":\"hacash.tex/repeat@1\""),
+            "{repeat}"
+        );
         assert!(repeat.contains("\"times\":50"), "{repeat}");
         let wrapped = repeat
             .split("\"action\":\"0x")

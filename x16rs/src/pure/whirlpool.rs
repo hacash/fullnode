@@ -2111,179 +2111,1420 @@ const RC: [u64; 10] = [
 // addresses inside the loop (~1.5x slower); the unrolled form schedules
 // much better. BYTE(x, n) = (x >> 8n) & 0xFF; table Tn eats byte n.
 fn whirlpool_round(src: &[u8; 64], state: &mut [u64; 8]) {
-    macro_rules! rd { ($i:literal) => {
-        u64::from_le_bytes(src[$i * 8..$i * 8 + 8].try_into().unwrap())
-    }; }
-    let (sn0, sn1, sn2, sn3, sn4, sn5, sn6, sn7) =
-        (rd!(0), rd!(1), rd!(2), rd!(3), rd!(4), rd!(5), rd!(6), rd!(7));
-    let (mut ha0, mut ha1, mut ha2, mut ha3, mut ha4, mut ha5, mut ha6, mut ha7) =
-        (state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7]);
-    let mut hb0; let mut hb1; let mut hb2; let mut hb3;
-    let mut hb4; let mut hb5; let mut hb6; let mut hb7;
-    let (mut na0, mut na1, mut na2, mut na3, mut na4, mut na5, mut na6, mut na7) =
-        (sn0 ^ ha0, sn1 ^ ha1, sn2 ^ ha2, sn3 ^ ha3, sn4 ^ ha4, sn5 ^ ha5, sn6 ^ ha6, sn7 ^ ha7);
-    let mut nb0; let mut nb1; let mut nb2; let mut nb3;
-    let mut nb4; let mut nb5; let mut nb6; let mut nb7;
-        hb0 = T0[(((ha0) >> 0) & 0xFF) as usize] ^ T1[(((ha7) >> 8) & 0xFF) as usize] ^ T2[(((ha6) >> 16) & 0xFF) as usize] ^ T3[(((ha5) >> 24) & 0xFF) as usize] ^ T4[(((ha4) >> 32) & 0xFF) as usize] ^ T5[(((ha3) >> 40) & 0xFF) as usize] ^ T6[(((ha2) >> 48) & 0xFF) as usize] ^ T7[(((ha1) >> 56) & 0xFF) as usize] ^ RC[0];
-        hb1 = T0[(((ha1) >> 0) & 0xFF) as usize] ^ T1[(((ha0) >> 8) & 0xFF) as usize] ^ T2[(((ha7) >> 16) & 0xFF) as usize] ^ T3[(((ha6) >> 24) & 0xFF) as usize] ^ T4[(((ha5) >> 32) & 0xFF) as usize] ^ T5[(((ha4) >> 40) & 0xFF) as usize] ^ T6[(((ha3) >> 48) & 0xFF) as usize] ^ T7[(((ha2) >> 56) & 0xFF) as usize] ^ 0;
-        hb2 = T0[(((ha2) >> 0) & 0xFF) as usize] ^ T1[(((ha1) >> 8) & 0xFF) as usize] ^ T2[(((ha0) >> 16) & 0xFF) as usize] ^ T3[(((ha7) >> 24) & 0xFF) as usize] ^ T4[(((ha6) >> 32) & 0xFF) as usize] ^ T5[(((ha5) >> 40) & 0xFF) as usize] ^ T6[(((ha4) >> 48) & 0xFF) as usize] ^ T7[(((ha3) >> 56) & 0xFF) as usize] ^ 0;
-        hb3 = T0[(((ha3) >> 0) & 0xFF) as usize] ^ T1[(((ha2) >> 8) & 0xFF) as usize] ^ T2[(((ha1) >> 16) & 0xFF) as usize] ^ T3[(((ha0) >> 24) & 0xFF) as usize] ^ T4[(((ha7) >> 32) & 0xFF) as usize] ^ T5[(((ha6) >> 40) & 0xFF) as usize] ^ T6[(((ha5) >> 48) & 0xFF) as usize] ^ T7[(((ha4) >> 56) & 0xFF) as usize] ^ 0;
-        hb4 = T0[(((ha4) >> 0) & 0xFF) as usize] ^ T1[(((ha3) >> 8) & 0xFF) as usize] ^ T2[(((ha2) >> 16) & 0xFF) as usize] ^ T3[(((ha1) >> 24) & 0xFF) as usize] ^ T4[(((ha0) >> 32) & 0xFF) as usize] ^ T5[(((ha7) >> 40) & 0xFF) as usize] ^ T6[(((ha6) >> 48) & 0xFF) as usize] ^ T7[(((ha5) >> 56) & 0xFF) as usize] ^ 0;
-        hb5 = T0[(((ha5) >> 0) & 0xFF) as usize] ^ T1[(((ha4) >> 8) & 0xFF) as usize] ^ T2[(((ha3) >> 16) & 0xFF) as usize] ^ T3[(((ha2) >> 24) & 0xFF) as usize] ^ T4[(((ha1) >> 32) & 0xFF) as usize] ^ T5[(((ha0) >> 40) & 0xFF) as usize] ^ T6[(((ha7) >> 48) & 0xFF) as usize] ^ T7[(((ha6) >> 56) & 0xFF) as usize] ^ 0;
-        hb6 = T0[(((ha6) >> 0) & 0xFF) as usize] ^ T1[(((ha5) >> 8) & 0xFF) as usize] ^ T2[(((ha4) >> 16) & 0xFF) as usize] ^ T3[(((ha3) >> 24) & 0xFF) as usize] ^ T4[(((ha2) >> 32) & 0xFF) as usize] ^ T5[(((ha1) >> 40) & 0xFF) as usize] ^ T6[(((ha0) >> 48) & 0xFF) as usize] ^ T7[(((ha7) >> 56) & 0xFF) as usize] ^ 0;
-        hb7 = T0[(((ha7) >> 0) & 0xFF) as usize] ^ T1[(((ha6) >> 8) & 0xFF) as usize] ^ T2[(((ha5) >> 16) & 0xFF) as usize] ^ T3[(((ha4) >> 24) & 0xFF) as usize] ^ T4[(((ha3) >> 32) & 0xFF) as usize] ^ T5[(((ha2) >> 40) & 0xFF) as usize] ^ T6[(((ha1) >> 48) & 0xFF) as usize] ^ T7[(((ha0) >> 56) & 0xFF) as usize] ^ 0;
-        nb0 = T0[(((na0) >> 0) & 0xFF) as usize] ^ T1[(((na7) >> 8) & 0xFF) as usize] ^ T2[(((na6) >> 16) & 0xFF) as usize] ^ T3[(((na5) >> 24) & 0xFF) as usize] ^ T4[(((na4) >> 32) & 0xFF) as usize] ^ T5[(((na3) >> 40) & 0xFF) as usize] ^ T6[(((na2) >> 48) & 0xFF) as usize] ^ T7[(((na1) >> 56) & 0xFF) as usize] ^ hb0;
-        nb1 = T0[(((na1) >> 0) & 0xFF) as usize] ^ T1[(((na0) >> 8) & 0xFF) as usize] ^ T2[(((na7) >> 16) & 0xFF) as usize] ^ T3[(((na6) >> 24) & 0xFF) as usize] ^ T4[(((na5) >> 32) & 0xFF) as usize] ^ T5[(((na4) >> 40) & 0xFF) as usize] ^ T6[(((na3) >> 48) & 0xFF) as usize] ^ T7[(((na2) >> 56) & 0xFF) as usize] ^ hb1;
-        nb2 = T0[(((na2) >> 0) & 0xFF) as usize] ^ T1[(((na1) >> 8) & 0xFF) as usize] ^ T2[(((na0) >> 16) & 0xFF) as usize] ^ T3[(((na7) >> 24) & 0xFF) as usize] ^ T4[(((na6) >> 32) & 0xFF) as usize] ^ T5[(((na5) >> 40) & 0xFF) as usize] ^ T6[(((na4) >> 48) & 0xFF) as usize] ^ T7[(((na3) >> 56) & 0xFF) as usize] ^ hb2;
-        nb3 = T0[(((na3) >> 0) & 0xFF) as usize] ^ T1[(((na2) >> 8) & 0xFF) as usize] ^ T2[(((na1) >> 16) & 0xFF) as usize] ^ T3[(((na0) >> 24) & 0xFF) as usize] ^ T4[(((na7) >> 32) & 0xFF) as usize] ^ T5[(((na6) >> 40) & 0xFF) as usize] ^ T6[(((na5) >> 48) & 0xFF) as usize] ^ T7[(((na4) >> 56) & 0xFF) as usize] ^ hb3;
-        nb4 = T0[(((na4) >> 0) & 0xFF) as usize] ^ T1[(((na3) >> 8) & 0xFF) as usize] ^ T2[(((na2) >> 16) & 0xFF) as usize] ^ T3[(((na1) >> 24) & 0xFF) as usize] ^ T4[(((na0) >> 32) & 0xFF) as usize] ^ T5[(((na7) >> 40) & 0xFF) as usize] ^ T6[(((na6) >> 48) & 0xFF) as usize] ^ T7[(((na5) >> 56) & 0xFF) as usize] ^ hb4;
-        nb5 = T0[(((na5) >> 0) & 0xFF) as usize] ^ T1[(((na4) >> 8) & 0xFF) as usize] ^ T2[(((na3) >> 16) & 0xFF) as usize] ^ T3[(((na2) >> 24) & 0xFF) as usize] ^ T4[(((na1) >> 32) & 0xFF) as usize] ^ T5[(((na0) >> 40) & 0xFF) as usize] ^ T6[(((na7) >> 48) & 0xFF) as usize] ^ T7[(((na6) >> 56) & 0xFF) as usize] ^ hb5;
-        nb6 = T0[(((na6) >> 0) & 0xFF) as usize] ^ T1[(((na5) >> 8) & 0xFF) as usize] ^ T2[(((na4) >> 16) & 0xFF) as usize] ^ T3[(((na3) >> 24) & 0xFF) as usize] ^ T4[(((na2) >> 32) & 0xFF) as usize] ^ T5[(((na1) >> 40) & 0xFF) as usize] ^ T6[(((na0) >> 48) & 0xFF) as usize] ^ T7[(((na7) >> 56) & 0xFF) as usize] ^ hb6;
-        nb7 = T0[(((na7) >> 0) & 0xFF) as usize] ^ T1[(((na6) >> 8) & 0xFF) as usize] ^ T2[(((na5) >> 16) & 0xFF) as usize] ^ T3[(((na4) >> 24) & 0xFF) as usize] ^ T4[(((na3) >> 32) & 0xFF) as usize] ^ T5[(((na2) >> 40) & 0xFF) as usize] ^ T6[(((na1) >> 48) & 0xFF) as usize] ^ T7[(((na0) >> 56) & 0xFF) as usize] ^ hb7;
-        ha0 = T0[(((hb0) >> 0) & 0xFF) as usize] ^ T1[(((hb7) >> 8) & 0xFF) as usize] ^ T2[(((hb6) >> 16) & 0xFF) as usize] ^ T3[(((hb5) >> 24) & 0xFF) as usize] ^ T4[(((hb4) >> 32) & 0xFF) as usize] ^ T5[(((hb3) >> 40) & 0xFF) as usize] ^ T6[(((hb2) >> 48) & 0xFF) as usize] ^ T7[(((hb1) >> 56) & 0xFF) as usize] ^ RC[1];
-        ha1 = T0[(((hb1) >> 0) & 0xFF) as usize] ^ T1[(((hb0) >> 8) & 0xFF) as usize] ^ T2[(((hb7) >> 16) & 0xFF) as usize] ^ T3[(((hb6) >> 24) & 0xFF) as usize] ^ T4[(((hb5) >> 32) & 0xFF) as usize] ^ T5[(((hb4) >> 40) & 0xFF) as usize] ^ T6[(((hb3) >> 48) & 0xFF) as usize] ^ T7[(((hb2) >> 56) & 0xFF) as usize] ^ 0;
-        ha2 = T0[(((hb2) >> 0) & 0xFF) as usize] ^ T1[(((hb1) >> 8) & 0xFF) as usize] ^ T2[(((hb0) >> 16) & 0xFF) as usize] ^ T3[(((hb7) >> 24) & 0xFF) as usize] ^ T4[(((hb6) >> 32) & 0xFF) as usize] ^ T5[(((hb5) >> 40) & 0xFF) as usize] ^ T6[(((hb4) >> 48) & 0xFF) as usize] ^ T7[(((hb3) >> 56) & 0xFF) as usize] ^ 0;
-        ha3 = T0[(((hb3) >> 0) & 0xFF) as usize] ^ T1[(((hb2) >> 8) & 0xFF) as usize] ^ T2[(((hb1) >> 16) & 0xFF) as usize] ^ T3[(((hb0) >> 24) & 0xFF) as usize] ^ T4[(((hb7) >> 32) & 0xFF) as usize] ^ T5[(((hb6) >> 40) & 0xFF) as usize] ^ T6[(((hb5) >> 48) & 0xFF) as usize] ^ T7[(((hb4) >> 56) & 0xFF) as usize] ^ 0;
-        ha4 = T0[(((hb4) >> 0) & 0xFF) as usize] ^ T1[(((hb3) >> 8) & 0xFF) as usize] ^ T2[(((hb2) >> 16) & 0xFF) as usize] ^ T3[(((hb1) >> 24) & 0xFF) as usize] ^ T4[(((hb0) >> 32) & 0xFF) as usize] ^ T5[(((hb7) >> 40) & 0xFF) as usize] ^ T6[(((hb6) >> 48) & 0xFF) as usize] ^ T7[(((hb5) >> 56) & 0xFF) as usize] ^ 0;
-        ha5 = T0[(((hb5) >> 0) & 0xFF) as usize] ^ T1[(((hb4) >> 8) & 0xFF) as usize] ^ T2[(((hb3) >> 16) & 0xFF) as usize] ^ T3[(((hb2) >> 24) & 0xFF) as usize] ^ T4[(((hb1) >> 32) & 0xFF) as usize] ^ T5[(((hb0) >> 40) & 0xFF) as usize] ^ T6[(((hb7) >> 48) & 0xFF) as usize] ^ T7[(((hb6) >> 56) & 0xFF) as usize] ^ 0;
-        ha6 = T0[(((hb6) >> 0) & 0xFF) as usize] ^ T1[(((hb5) >> 8) & 0xFF) as usize] ^ T2[(((hb4) >> 16) & 0xFF) as usize] ^ T3[(((hb3) >> 24) & 0xFF) as usize] ^ T4[(((hb2) >> 32) & 0xFF) as usize] ^ T5[(((hb1) >> 40) & 0xFF) as usize] ^ T6[(((hb0) >> 48) & 0xFF) as usize] ^ T7[(((hb7) >> 56) & 0xFF) as usize] ^ 0;
-        ha7 = T0[(((hb7) >> 0) & 0xFF) as usize] ^ T1[(((hb6) >> 8) & 0xFF) as usize] ^ T2[(((hb5) >> 16) & 0xFF) as usize] ^ T3[(((hb4) >> 24) & 0xFF) as usize] ^ T4[(((hb3) >> 32) & 0xFF) as usize] ^ T5[(((hb2) >> 40) & 0xFF) as usize] ^ T6[(((hb1) >> 48) & 0xFF) as usize] ^ T7[(((hb0) >> 56) & 0xFF) as usize] ^ 0;
-        na0 = T0[(((nb0) >> 0) & 0xFF) as usize] ^ T1[(((nb7) >> 8) & 0xFF) as usize] ^ T2[(((nb6) >> 16) & 0xFF) as usize] ^ T3[(((nb5) >> 24) & 0xFF) as usize] ^ T4[(((nb4) >> 32) & 0xFF) as usize] ^ T5[(((nb3) >> 40) & 0xFF) as usize] ^ T6[(((nb2) >> 48) & 0xFF) as usize] ^ T7[(((nb1) >> 56) & 0xFF) as usize] ^ ha0;
-        na1 = T0[(((nb1) >> 0) & 0xFF) as usize] ^ T1[(((nb0) >> 8) & 0xFF) as usize] ^ T2[(((nb7) >> 16) & 0xFF) as usize] ^ T3[(((nb6) >> 24) & 0xFF) as usize] ^ T4[(((nb5) >> 32) & 0xFF) as usize] ^ T5[(((nb4) >> 40) & 0xFF) as usize] ^ T6[(((nb3) >> 48) & 0xFF) as usize] ^ T7[(((nb2) >> 56) & 0xFF) as usize] ^ ha1;
-        na2 = T0[(((nb2) >> 0) & 0xFF) as usize] ^ T1[(((nb1) >> 8) & 0xFF) as usize] ^ T2[(((nb0) >> 16) & 0xFF) as usize] ^ T3[(((nb7) >> 24) & 0xFF) as usize] ^ T4[(((nb6) >> 32) & 0xFF) as usize] ^ T5[(((nb5) >> 40) & 0xFF) as usize] ^ T6[(((nb4) >> 48) & 0xFF) as usize] ^ T7[(((nb3) >> 56) & 0xFF) as usize] ^ ha2;
-        na3 = T0[(((nb3) >> 0) & 0xFF) as usize] ^ T1[(((nb2) >> 8) & 0xFF) as usize] ^ T2[(((nb1) >> 16) & 0xFF) as usize] ^ T3[(((nb0) >> 24) & 0xFF) as usize] ^ T4[(((nb7) >> 32) & 0xFF) as usize] ^ T5[(((nb6) >> 40) & 0xFF) as usize] ^ T6[(((nb5) >> 48) & 0xFF) as usize] ^ T7[(((nb4) >> 56) & 0xFF) as usize] ^ ha3;
-        na4 = T0[(((nb4) >> 0) & 0xFF) as usize] ^ T1[(((nb3) >> 8) & 0xFF) as usize] ^ T2[(((nb2) >> 16) & 0xFF) as usize] ^ T3[(((nb1) >> 24) & 0xFF) as usize] ^ T4[(((nb0) >> 32) & 0xFF) as usize] ^ T5[(((nb7) >> 40) & 0xFF) as usize] ^ T6[(((nb6) >> 48) & 0xFF) as usize] ^ T7[(((nb5) >> 56) & 0xFF) as usize] ^ ha4;
-        na5 = T0[(((nb5) >> 0) & 0xFF) as usize] ^ T1[(((nb4) >> 8) & 0xFF) as usize] ^ T2[(((nb3) >> 16) & 0xFF) as usize] ^ T3[(((nb2) >> 24) & 0xFF) as usize] ^ T4[(((nb1) >> 32) & 0xFF) as usize] ^ T5[(((nb0) >> 40) & 0xFF) as usize] ^ T6[(((nb7) >> 48) & 0xFF) as usize] ^ T7[(((nb6) >> 56) & 0xFF) as usize] ^ ha5;
-        na6 = T0[(((nb6) >> 0) & 0xFF) as usize] ^ T1[(((nb5) >> 8) & 0xFF) as usize] ^ T2[(((nb4) >> 16) & 0xFF) as usize] ^ T3[(((nb3) >> 24) & 0xFF) as usize] ^ T4[(((nb2) >> 32) & 0xFF) as usize] ^ T5[(((nb1) >> 40) & 0xFF) as usize] ^ T6[(((nb0) >> 48) & 0xFF) as usize] ^ T7[(((nb7) >> 56) & 0xFF) as usize] ^ ha6;
-        na7 = T0[(((nb7) >> 0) & 0xFF) as usize] ^ T1[(((nb6) >> 8) & 0xFF) as usize] ^ T2[(((nb5) >> 16) & 0xFF) as usize] ^ T3[(((nb4) >> 24) & 0xFF) as usize] ^ T4[(((nb3) >> 32) & 0xFF) as usize] ^ T5[(((nb2) >> 40) & 0xFF) as usize] ^ T6[(((nb1) >> 48) & 0xFF) as usize] ^ T7[(((nb0) >> 56) & 0xFF) as usize] ^ ha7;
-        hb0 = T0[(((ha0) >> 0) & 0xFF) as usize] ^ T1[(((ha7) >> 8) & 0xFF) as usize] ^ T2[(((ha6) >> 16) & 0xFF) as usize] ^ T3[(((ha5) >> 24) & 0xFF) as usize] ^ T4[(((ha4) >> 32) & 0xFF) as usize] ^ T5[(((ha3) >> 40) & 0xFF) as usize] ^ T6[(((ha2) >> 48) & 0xFF) as usize] ^ T7[(((ha1) >> 56) & 0xFF) as usize] ^ RC[2];
-        hb1 = T0[(((ha1) >> 0) & 0xFF) as usize] ^ T1[(((ha0) >> 8) & 0xFF) as usize] ^ T2[(((ha7) >> 16) & 0xFF) as usize] ^ T3[(((ha6) >> 24) & 0xFF) as usize] ^ T4[(((ha5) >> 32) & 0xFF) as usize] ^ T5[(((ha4) >> 40) & 0xFF) as usize] ^ T6[(((ha3) >> 48) & 0xFF) as usize] ^ T7[(((ha2) >> 56) & 0xFF) as usize] ^ 0;
-        hb2 = T0[(((ha2) >> 0) & 0xFF) as usize] ^ T1[(((ha1) >> 8) & 0xFF) as usize] ^ T2[(((ha0) >> 16) & 0xFF) as usize] ^ T3[(((ha7) >> 24) & 0xFF) as usize] ^ T4[(((ha6) >> 32) & 0xFF) as usize] ^ T5[(((ha5) >> 40) & 0xFF) as usize] ^ T6[(((ha4) >> 48) & 0xFF) as usize] ^ T7[(((ha3) >> 56) & 0xFF) as usize] ^ 0;
-        hb3 = T0[(((ha3) >> 0) & 0xFF) as usize] ^ T1[(((ha2) >> 8) & 0xFF) as usize] ^ T2[(((ha1) >> 16) & 0xFF) as usize] ^ T3[(((ha0) >> 24) & 0xFF) as usize] ^ T4[(((ha7) >> 32) & 0xFF) as usize] ^ T5[(((ha6) >> 40) & 0xFF) as usize] ^ T6[(((ha5) >> 48) & 0xFF) as usize] ^ T7[(((ha4) >> 56) & 0xFF) as usize] ^ 0;
-        hb4 = T0[(((ha4) >> 0) & 0xFF) as usize] ^ T1[(((ha3) >> 8) & 0xFF) as usize] ^ T2[(((ha2) >> 16) & 0xFF) as usize] ^ T3[(((ha1) >> 24) & 0xFF) as usize] ^ T4[(((ha0) >> 32) & 0xFF) as usize] ^ T5[(((ha7) >> 40) & 0xFF) as usize] ^ T6[(((ha6) >> 48) & 0xFF) as usize] ^ T7[(((ha5) >> 56) & 0xFF) as usize] ^ 0;
-        hb5 = T0[(((ha5) >> 0) & 0xFF) as usize] ^ T1[(((ha4) >> 8) & 0xFF) as usize] ^ T2[(((ha3) >> 16) & 0xFF) as usize] ^ T3[(((ha2) >> 24) & 0xFF) as usize] ^ T4[(((ha1) >> 32) & 0xFF) as usize] ^ T5[(((ha0) >> 40) & 0xFF) as usize] ^ T6[(((ha7) >> 48) & 0xFF) as usize] ^ T7[(((ha6) >> 56) & 0xFF) as usize] ^ 0;
-        hb6 = T0[(((ha6) >> 0) & 0xFF) as usize] ^ T1[(((ha5) >> 8) & 0xFF) as usize] ^ T2[(((ha4) >> 16) & 0xFF) as usize] ^ T3[(((ha3) >> 24) & 0xFF) as usize] ^ T4[(((ha2) >> 32) & 0xFF) as usize] ^ T5[(((ha1) >> 40) & 0xFF) as usize] ^ T6[(((ha0) >> 48) & 0xFF) as usize] ^ T7[(((ha7) >> 56) & 0xFF) as usize] ^ 0;
-        hb7 = T0[(((ha7) >> 0) & 0xFF) as usize] ^ T1[(((ha6) >> 8) & 0xFF) as usize] ^ T2[(((ha5) >> 16) & 0xFF) as usize] ^ T3[(((ha4) >> 24) & 0xFF) as usize] ^ T4[(((ha3) >> 32) & 0xFF) as usize] ^ T5[(((ha2) >> 40) & 0xFF) as usize] ^ T6[(((ha1) >> 48) & 0xFF) as usize] ^ T7[(((ha0) >> 56) & 0xFF) as usize] ^ 0;
-        nb0 = T0[(((na0) >> 0) & 0xFF) as usize] ^ T1[(((na7) >> 8) & 0xFF) as usize] ^ T2[(((na6) >> 16) & 0xFF) as usize] ^ T3[(((na5) >> 24) & 0xFF) as usize] ^ T4[(((na4) >> 32) & 0xFF) as usize] ^ T5[(((na3) >> 40) & 0xFF) as usize] ^ T6[(((na2) >> 48) & 0xFF) as usize] ^ T7[(((na1) >> 56) & 0xFF) as usize] ^ hb0;
-        nb1 = T0[(((na1) >> 0) & 0xFF) as usize] ^ T1[(((na0) >> 8) & 0xFF) as usize] ^ T2[(((na7) >> 16) & 0xFF) as usize] ^ T3[(((na6) >> 24) & 0xFF) as usize] ^ T4[(((na5) >> 32) & 0xFF) as usize] ^ T5[(((na4) >> 40) & 0xFF) as usize] ^ T6[(((na3) >> 48) & 0xFF) as usize] ^ T7[(((na2) >> 56) & 0xFF) as usize] ^ hb1;
-        nb2 = T0[(((na2) >> 0) & 0xFF) as usize] ^ T1[(((na1) >> 8) & 0xFF) as usize] ^ T2[(((na0) >> 16) & 0xFF) as usize] ^ T3[(((na7) >> 24) & 0xFF) as usize] ^ T4[(((na6) >> 32) & 0xFF) as usize] ^ T5[(((na5) >> 40) & 0xFF) as usize] ^ T6[(((na4) >> 48) & 0xFF) as usize] ^ T7[(((na3) >> 56) & 0xFF) as usize] ^ hb2;
-        nb3 = T0[(((na3) >> 0) & 0xFF) as usize] ^ T1[(((na2) >> 8) & 0xFF) as usize] ^ T2[(((na1) >> 16) & 0xFF) as usize] ^ T3[(((na0) >> 24) & 0xFF) as usize] ^ T4[(((na7) >> 32) & 0xFF) as usize] ^ T5[(((na6) >> 40) & 0xFF) as usize] ^ T6[(((na5) >> 48) & 0xFF) as usize] ^ T7[(((na4) >> 56) & 0xFF) as usize] ^ hb3;
-        nb4 = T0[(((na4) >> 0) & 0xFF) as usize] ^ T1[(((na3) >> 8) & 0xFF) as usize] ^ T2[(((na2) >> 16) & 0xFF) as usize] ^ T3[(((na1) >> 24) & 0xFF) as usize] ^ T4[(((na0) >> 32) & 0xFF) as usize] ^ T5[(((na7) >> 40) & 0xFF) as usize] ^ T6[(((na6) >> 48) & 0xFF) as usize] ^ T7[(((na5) >> 56) & 0xFF) as usize] ^ hb4;
-        nb5 = T0[(((na5) >> 0) & 0xFF) as usize] ^ T1[(((na4) >> 8) & 0xFF) as usize] ^ T2[(((na3) >> 16) & 0xFF) as usize] ^ T3[(((na2) >> 24) & 0xFF) as usize] ^ T4[(((na1) >> 32) & 0xFF) as usize] ^ T5[(((na0) >> 40) & 0xFF) as usize] ^ T6[(((na7) >> 48) & 0xFF) as usize] ^ T7[(((na6) >> 56) & 0xFF) as usize] ^ hb5;
-        nb6 = T0[(((na6) >> 0) & 0xFF) as usize] ^ T1[(((na5) >> 8) & 0xFF) as usize] ^ T2[(((na4) >> 16) & 0xFF) as usize] ^ T3[(((na3) >> 24) & 0xFF) as usize] ^ T4[(((na2) >> 32) & 0xFF) as usize] ^ T5[(((na1) >> 40) & 0xFF) as usize] ^ T6[(((na0) >> 48) & 0xFF) as usize] ^ T7[(((na7) >> 56) & 0xFF) as usize] ^ hb6;
-        nb7 = T0[(((na7) >> 0) & 0xFF) as usize] ^ T1[(((na6) >> 8) & 0xFF) as usize] ^ T2[(((na5) >> 16) & 0xFF) as usize] ^ T3[(((na4) >> 24) & 0xFF) as usize] ^ T4[(((na3) >> 32) & 0xFF) as usize] ^ T5[(((na2) >> 40) & 0xFF) as usize] ^ T6[(((na1) >> 48) & 0xFF) as usize] ^ T7[(((na0) >> 56) & 0xFF) as usize] ^ hb7;
-        ha0 = T0[(((hb0) >> 0) & 0xFF) as usize] ^ T1[(((hb7) >> 8) & 0xFF) as usize] ^ T2[(((hb6) >> 16) & 0xFF) as usize] ^ T3[(((hb5) >> 24) & 0xFF) as usize] ^ T4[(((hb4) >> 32) & 0xFF) as usize] ^ T5[(((hb3) >> 40) & 0xFF) as usize] ^ T6[(((hb2) >> 48) & 0xFF) as usize] ^ T7[(((hb1) >> 56) & 0xFF) as usize] ^ RC[3];
-        ha1 = T0[(((hb1) >> 0) & 0xFF) as usize] ^ T1[(((hb0) >> 8) & 0xFF) as usize] ^ T2[(((hb7) >> 16) & 0xFF) as usize] ^ T3[(((hb6) >> 24) & 0xFF) as usize] ^ T4[(((hb5) >> 32) & 0xFF) as usize] ^ T5[(((hb4) >> 40) & 0xFF) as usize] ^ T6[(((hb3) >> 48) & 0xFF) as usize] ^ T7[(((hb2) >> 56) & 0xFF) as usize] ^ 0;
-        ha2 = T0[(((hb2) >> 0) & 0xFF) as usize] ^ T1[(((hb1) >> 8) & 0xFF) as usize] ^ T2[(((hb0) >> 16) & 0xFF) as usize] ^ T3[(((hb7) >> 24) & 0xFF) as usize] ^ T4[(((hb6) >> 32) & 0xFF) as usize] ^ T5[(((hb5) >> 40) & 0xFF) as usize] ^ T6[(((hb4) >> 48) & 0xFF) as usize] ^ T7[(((hb3) >> 56) & 0xFF) as usize] ^ 0;
-        ha3 = T0[(((hb3) >> 0) & 0xFF) as usize] ^ T1[(((hb2) >> 8) & 0xFF) as usize] ^ T2[(((hb1) >> 16) & 0xFF) as usize] ^ T3[(((hb0) >> 24) & 0xFF) as usize] ^ T4[(((hb7) >> 32) & 0xFF) as usize] ^ T5[(((hb6) >> 40) & 0xFF) as usize] ^ T6[(((hb5) >> 48) & 0xFF) as usize] ^ T7[(((hb4) >> 56) & 0xFF) as usize] ^ 0;
-        ha4 = T0[(((hb4) >> 0) & 0xFF) as usize] ^ T1[(((hb3) >> 8) & 0xFF) as usize] ^ T2[(((hb2) >> 16) & 0xFF) as usize] ^ T3[(((hb1) >> 24) & 0xFF) as usize] ^ T4[(((hb0) >> 32) & 0xFF) as usize] ^ T5[(((hb7) >> 40) & 0xFF) as usize] ^ T6[(((hb6) >> 48) & 0xFF) as usize] ^ T7[(((hb5) >> 56) & 0xFF) as usize] ^ 0;
-        ha5 = T0[(((hb5) >> 0) & 0xFF) as usize] ^ T1[(((hb4) >> 8) & 0xFF) as usize] ^ T2[(((hb3) >> 16) & 0xFF) as usize] ^ T3[(((hb2) >> 24) & 0xFF) as usize] ^ T4[(((hb1) >> 32) & 0xFF) as usize] ^ T5[(((hb0) >> 40) & 0xFF) as usize] ^ T6[(((hb7) >> 48) & 0xFF) as usize] ^ T7[(((hb6) >> 56) & 0xFF) as usize] ^ 0;
-        ha6 = T0[(((hb6) >> 0) & 0xFF) as usize] ^ T1[(((hb5) >> 8) & 0xFF) as usize] ^ T2[(((hb4) >> 16) & 0xFF) as usize] ^ T3[(((hb3) >> 24) & 0xFF) as usize] ^ T4[(((hb2) >> 32) & 0xFF) as usize] ^ T5[(((hb1) >> 40) & 0xFF) as usize] ^ T6[(((hb0) >> 48) & 0xFF) as usize] ^ T7[(((hb7) >> 56) & 0xFF) as usize] ^ 0;
-        ha7 = T0[(((hb7) >> 0) & 0xFF) as usize] ^ T1[(((hb6) >> 8) & 0xFF) as usize] ^ T2[(((hb5) >> 16) & 0xFF) as usize] ^ T3[(((hb4) >> 24) & 0xFF) as usize] ^ T4[(((hb3) >> 32) & 0xFF) as usize] ^ T5[(((hb2) >> 40) & 0xFF) as usize] ^ T6[(((hb1) >> 48) & 0xFF) as usize] ^ T7[(((hb0) >> 56) & 0xFF) as usize] ^ 0;
-        na0 = T0[(((nb0) >> 0) & 0xFF) as usize] ^ T1[(((nb7) >> 8) & 0xFF) as usize] ^ T2[(((nb6) >> 16) & 0xFF) as usize] ^ T3[(((nb5) >> 24) & 0xFF) as usize] ^ T4[(((nb4) >> 32) & 0xFF) as usize] ^ T5[(((nb3) >> 40) & 0xFF) as usize] ^ T6[(((nb2) >> 48) & 0xFF) as usize] ^ T7[(((nb1) >> 56) & 0xFF) as usize] ^ ha0;
-        na1 = T0[(((nb1) >> 0) & 0xFF) as usize] ^ T1[(((nb0) >> 8) & 0xFF) as usize] ^ T2[(((nb7) >> 16) & 0xFF) as usize] ^ T3[(((nb6) >> 24) & 0xFF) as usize] ^ T4[(((nb5) >> 32) & 0xFF) as usize] ^ T5[(((nb4) >> 40) & 0xFF) as usize] ^ T6[(((nb3) >> 48) & 0xFF) as usize] ^ T7[(((nb2) >> 56) & 0xFF) as usize] ^ ha1;
-        na2 = T0[(((nb2) >> 0) & 0xFF) as usize] ^ T1[(((nb1) >> 8) & 0xFF) as usize] ^ T2[(((nb0) >> 16) & 0xFF) as usize] ^ T3[(((nb7) >> 24) & 0xFF) as usize] ^ T4[(((nb6) >> 32) & 0xFF) as usize] ^ T5[(((nb5) >> 40) & 0xFF) as usize] ^ T6[(((nb4) >> 48) & 0xFF) as usize] ^ T7[(((nb3) >> 56) & 0xFF) as usize] ^ ha2;
-        na3 = T0[(((nb3) >> 0) & 0xFF) as usize] ^ T1[(((nb2) >> 8) & 0xFF) as usize] ^ T2[(((nb1) >> 16) & 0xFF) as usize] ^ T3[(((nb0) >> 24) & 0xFF) as usize] ^ T4[(((nb7) >> 32) & 0xFF) as usize] ^ T5[(((nb6) >> 40) & 0xFF) as usize] ^ T6[(((nb5) >> 48) & 0xFF) as usize] ^ T7[(((nb4) >> 56) & 0xFF) as usize] ^ ha3;
-        na4 = T0[(((nb4) >> 0) & 0xFF) as usize] ^ T1[(((nb3) >> 8) & 0xFF) as usize] ^ T2[(((nb2) >> 16) & 0xFF) as usize] ^ T3[(((nb1) >> 24) & 0xFF) as usize] ^ T4[(((nb0) >> 32) & 0xFF) as usize] ^ T5[(((nb7) >> 40) & 0xFF) as usize] ^ T6[(((nb6) >> 48) & 0xFF) as usize] ^ T7[(((nb5) >> 56) & 0xFF) as usize] ^ ha4;
-        na5 = T0[(((nb5) >> 0) & 0xFF) as usize] ^ T1[(((nb4) >> 8) & 0xFF) as usize] ^ T2[(((nb3) >> 16) & 0xFF) as usize] ^ T3[(((nb2) >> 24) & 0xFF) as usize] ^ T4[(((nb1) >> 32) & 0xFF) as usize] ^ T5[(((nb0) >> 40) & 0xFF) as usize] ^ T6[(((nb7) >> 48) & 0xFF) as usize] ^ T7[(((nb6) >> 56) & 0xFF) as usize] ^ ha5;
-        na6 = T0[(((nb6) >> 0) & 0xFF) as usize] ^ T1[(((nb5) >> 8) & 0xFF) as usize] ^ T2[(((nb4) >> 16) & 0xFF) as usize] ^ T3[(((nb3) >> 24) & 0xFF) as usize] ^ T4[(((nb2) >> 32) & 0xFF) as usize] ^ T5[(((nb1) >> 40) & 0xFF) as usize] ^ T6[(((nb0) >> 48) & 0xFF) as usize] ^ T7[(((nb7) >> 56) & 0xFF) as usize] ^ ha6;
-        na7 = T0[(((nb7) >> 0) & 0xFF) as usize] ^ T1[(((nb6) >> 8) & 0xFF) as usize] ^ T2[(((nb5) >> 16) & 0xFF) as usize] ^ T3[(((nb4) >> 24) & 0xFF) as usize] ^ T4[(((nb3) >> 32) & 0xFF) as usize] ^ T5[(((nb2) >> 40) & 0xFF) as usize] ^ T6[(((nb1) >> 48) & 0xFF) as usize] ^ T7[(((nb0) >> 56) & 0xFF) as usize] ^ ha7;
-        hb0 = T0[(((ha0) >> 0) & 0xFF) as usize] ^ T1[(((ha7) >> 8) & 0xFF) as usize] ^ T2[(((ha6) >> 16) & 0xFF) as usize] ^ T3[(((ha5) >> 24) & 0xFF) as usize] ^ T4[(((ha4) >> 32) & 0xFF) as usize] ^ T5[(((ha3) >> 40) & 0xFF) as usize] ^ T6[(((ha2) >> 48) & 0xFF) as usize] ^ T7[(((ha1) >> 56) & 0xFF) as usize] ^ RC[4];
-        hb1 = T0[(((ha1) >> 0) & 0xFF) as usize] ^ T1[(((ha0) >> 8) & 0xFF) as usize] ^ T2[(((ha7) >> 16) & 0xFF) as usize] ^ T3[(((ha6) >> 24) & 0xFF) as usize] ^ T4[(((ha5) >> 32) & 0xFF) as usize] ^ T5[(((ha4) >> 40) & 0xFF) as usize] ^ T6[(((ha3) >> 48) & 0xFF) as usize] ^ T7[(((ha2) >> 56) & 0xFF) as usize] ^ 0;
-        hb2 = T0[(((ha2) >> 0) & 0xFF) as usize] ^ T1[(((ha1) >> 8) & 0xFF) as usize] ^ T2[(((ha0) >> 16) & 0xFF) as usize] ^ T3[(((ha7) >> 24) & 0xFF) as usize] ^ T4[(((ha6) >> 32) & 0xFF) as usize] ^ T5[(((ha5) >> 40) & 0xFF) as usize] ^ T6[(((ha4) >> 48) & 0xFF) as usize] ^ T7[(((ha3) >> 56) & 0xFF) as usize] ^ 0;
-        hb3 = T0[(((ha3) >> 0) & 0xFF) as usize] ^ T1[(((ha2) >> 8) & 0xFF) as usize] ^ T2[(((ha1) >> 16) & 0xFF) as usize] ^ T3[(((ha0) >> 24) & 0xFF) as usize] ^ T4[(((ha7) >> 32) & 0xFF) as usize] ^ T5[(((ha6) >> 40) & 0xFF) as usize] ^ T6[(((ha5) >> 48) & 0xFF) as usize] ^ T7[(((ha4) >> 56) & 0xFF) as usize] ^ 0;
-        hb4 = T0[(((ha4) >> 0) & 0xFF) as usize] ^ T1[(((ha3) >> 8) & 0xFF) as usize] ^ T2[(((ha2) >> 16) & 0xFF) as usize] ^ T3[(((ha1) >> 24) & 0xFF) as usize] ^ T4[(((ha0) >> 32) & 0xFF) as usize] ^ T5[(((ha7) >> 40) & 0xFF) as usize] ^ T6[(((ha6) >> 48) & 0xFF) as usize] ^ T7[(((ha5) >> 56) & 0xFF) as usize] ^ 0;
-        hb5 = T0[(((ha5) >> 0) & 0xFF) as usize] ^ T1[(((ha4) >> 8) & 0xFF) as usize] ^ T2[(((ha3) >> 16) & 0xFF) as usize] ^ T3[(((ha2) >> 24) & 0xFF) as usize] ^ T4[(((ha1) >> 32) & 0xFF) as usize] ^ T5[(((ha0) >> 40) & 0xFF) as usize] ^ T6[(((ha7) >> 48) & 0xFF) as usize] ^ T7[(((ha6) >> 56) & 0xFF) as usize] ^ 0;
-        hb6 = T0[(((ha6) >> 0) & 0xFF) as usize] ^ T1[(((ha5) >> 8) & 0xFF) as usize] ^ T2[(((ha4) >> 16) & 0xFF) as usize] ^ T3[(((ha3) >> 24) & 0xFF) as usize] ^ T4[(((ha2) >> 32) & 0xFF) as usize] ^ T5[(((ha1) >> 40) & 0xFF) as usize] ^ T6[(((ha0) >> 48) & 0xFF) as usize] ^ T7[(((ha7) >> 56) & 0xFF) as usize] ^ 0;
-        hb7 = T0[(((ha7) >> 0) & 0xFF) as usize] ^ T1[(((ha6) >> 8) & 0xFF) as usize] ^ T2[(((ha5) >> 16) & 0xFF) as usize] ^ T3[(((ha4) >> 24) & 0xFF) as usize] ^ T4[(((ha3) >> 32) & 0xFF) as usize] ^ T5[(((ha2) >> 40) & 0xFF) as usize] ^ T6[(((ha1) >> 48) & 0xFF) as usize] ^ T7[(((ha0) >> 56) & 0xFF) as usize] ^ 0;
-        nb0 = T0[(((na0) >> 0) & 0xFF) as usize] ^ T1[(((na7) >> 8) & 0xFF) as usize] ^ T2[(((na6) >> 16) & 0xFF) as usize] ^ T3[(((na5) >> 24) & 0xFF) as usize] ^ T4[(((na4) >> 32) & 0xFF) as usize] ^ T5[(((na3) >> 40) & 0xFF) as usize] ^ T6[(((na2) >> 48) & 0xFF) as usize] ^ T7[(((na1) >> 56) & 0xFF) as usize] ^ hb0;
-        nb1 = T0[(((na1) >> 0) & 0xFF) as usize] ^ T1[(((na0) >> 8) & 0xFF) as usize] ^ T2[(((na7) >> 16) & 0xFF) as usize] ^ T3[(((na6) >> 24) & 0xFF) as usize] ^ T4[(((na5) >> 32) & 0xFF) as usize] ^ T5[(((na4) >> 40) & 0xFF) as usize] ^ T6[(((na3) >> 48) & 0xFF) as usize] ^ T7[(((na2) >> 56) & 0xFF) as usize] ^ hb1;
-        nb2 = T0[(((na2) >> 0) & 0xFF) as usize] ^ T1[(((na1) >> 8) & 0xFF) as usize] ^ T2[(((na0) >> 16) & 0xFF) as usize] ^ T3[(((na7) >> 24) & 0xFF) as usize] ^ T4[(((na6) >> 32) & 0xFF) as usize] ^ T5[(((na5) >> 40) & 0xFF) as usize] ^ T6[(((na4) >> 48) & 0xFF) as usize] ^ T7[(((na3) >> 56) & 0xFF) as usize] ^ hb2;
-        nb3 = T0[(((na3) >> 0) & 0xFF) as usize] ^ T1[(((na2) >> 8) & 0xFF) as usize] ^ T2[(((na1) >> 16) & 0xFF) as usize] ^ T3[(((na0) >> 24) & 0xFF) as usize] ^ T4[(((na7) >> 32) & 0xFF) as usize] ^ T5[(((na6) >> 40) & 0xFF) as usize] ^ T6[(((na5) >> 48) & 0xFF) as usize] ^ T7[(((na4) >> 56) & 0xFF) as usize] ^ hb3;
-        nb4 = T0[(((na4) >> 0) & 0xFF) as usize] ^ T1[(((na3) >> 8) & 0xFF) as usize] ^ T2[(((na2) >> 16) & 0xFF) as usize] ^ T3[(((na1) >> 24) & 0xFF) as usize] ^ T4[(((na0) >> 32) & 0xFF) as usize] ^ T5[(((na7) >> 40) & 0xFF) as usize] ^ T6[(((na6) >> 48) & 0xFF) as usize] ^ T7[(((na5) >> 56) & 0xFF) as usize] ^ hb4;
-        nb5 = T0[(((na5) >> 0) & 0xFF) as usize] ^ T1[(((na4) >> 8) & 0xFF) as usize] ^ T2[(((na3) >> 16) & 0xFF) as usize] ^ T3[(((na2) >> 24) & 0xFF) as usize] ^ T4[(((na1) >> 32) & 0xFF) as usize] ^ T5[(((na0) >> 40) & 0xFF) as usize] ^ T6[(((na7) >> 48) & 0xFF) as usize] ^ T7[(((na6) >> 56) & 0xFF) as usize] ^ hb5;
-        nb6 = T0[(((na6) >> 0) & 0xFF) as usize] ^ T1[(((na5) >> 8) & 0xFF) as usize] ^ T2[(((na4) >> 16) & 0xFF) as usize] ^ T3[(((na3) >> 24) & 0xFF) as usize] ^ T4[(((na2) >> 32) & 0xFF) as usize] ^ T5[(((na1) >> 40) & 0xFF) as usize] ^ T6[(((na0) >> 48) & 0xFF) as usize] ^ T7[(((na7) >> 56) & 0xFF) as usize] ^ hb6;
-        nb7 = T0[(((na7) >> 0) & 0xFF) as usize] ^ T1[(((na6) >> 8) & 0xFF) as usize] ^ T2[(((na5) >> 16) & 0xFF) as usize] ^ T3[(((na4) >> 24) & 0xFF) as usize] ^ T4[(((na3) >> 32) & 0xFF) as usize] ^ T5[(((na2) >> 40) & 0xFF) as usize] ^ T6[(((na1) >> 48) & 0xFF) as usize] ^ T7[(((na0) >> 56) & 0xFF) as usize] ^ hb7;
-        ha0 = T0[(((hb0) >> 0) & 0xFF) as usize] ^ T1[(((hb7) >> 8) & 0xFF) as usize] ^ T2[(((hb6) >> 16) & 0xFF) as usize] ^ T3[(((hb5) >> 24) & 0xFF) as usize] ^ T4[(((hb4) >> 32) & 0xFF) as usize] ^ T5[(((hb3) >> 40) & 0xFF) as usize] ^ T6[(((hb2) >> 48) & 0xFF) as usize] ^ T7[(((hb1) >> 56) & 0xFF) as usize] ^ RC[5];
-        ha1 = T0[(((hb1) >> 0) & 0xFF) as usize] ^ T1[(((hb0) >> 8) & 0xFF) as usize] ^ T2[(((hb7) >> 16) & 0xFF) as usize] ^ T3[(((hb6) >> 24) & 0xFF) as usize] ^ T4[(((hb5) >> 32) & 0xFF) as usize] ^ T5[(((hb4) >> 40) & 0xFF) as usize] ^ T6[(((hb3) >> 48) & 0xFF) as usize] ^ T7[(((hb2) >> 56) & 0xFF) as usize] ^ 0;
-        ha2 = T0[(((hb2) >> 0) & 0xFF) as usize] ^ T1[(((hb1) >> 8) & 0xFF) as usize] ^ T2[(((hb0) >> 16) & 0xFF) as usize] ^ T3[(((hb7) >> 24) & 0xFF) as usize] ^ T4[(((hb6) >> 32) & 0xFF) as usize] ^ T5[(((hb5) >> 40) & 0xFF) as usize] ^ T6[(((hb4) >> 48) & 0xFF) as usize] ^ T7[(((hb3) >> 56) & 0xFF) as usize] ^ 0;
-        ha3 = T0[(((hb3) >> 0) & 0xFF) as usize] ^ T1[(((hb2) >> 8) & 0xFF) as usize] ^ T2[(((hb1) >> 16) & 0xFF) as usize] ^ T3[(((hb0) >> 24) & 0xFF) as usize] ^ T4[(((hb7) >> 32) & 0xFF) as usize] ^ T5[(((hb6) >> 40) & 0xFF) as usize] ^ T6[(((hb5) >> 48) & 0xFF) as usize] ^ T7[(((hb4) >> 56) & 0xFF) as usize] ^ 0;
-        ha4 = T0[(((hb4) >> 0) & 0xFF) as usize] ^ T1[(((hb3) >> 8) & 0xFF) as usize] ^ T2[(((hb2) >> 16) & 0xFF) as usize] ^ T3[(((hb1) >> 24) & 0xFF) as usize] ^ T4[(((hb0) >> 32) & 0xFF) as usize] ^ T5[(((hb7) >> 40) & 0xFF) as usize] ^ T6[(((hb6) >> 48) & 0xFF) as usize] ^ T7[(((hb5) >> 56) & 0xFF) as usize] ^ 0;
-        ha5 = T0[(((hb5) >> 0) & 0xFF) as usize] ^ T1[(((hb4) >> 8) & 0xFF) as usize] ^ T2[(((hb3) >> 16) & 0xFF) as usize] ^ T3[(((hb2) >> 24) & 0xFF) as usize] ^ T4[(((hb1) >> 32) & 0xFF) as usize] ^ T5[(((hb0) >> 40) & 0xFF) as usize] ^ T6[(((hb7) >> 48) & 0xFF) as usize] ^ T7[(((hb6) >> 56) & 0xFF) as usize] ^ 0;
-        ha6 = T0[(((hb6) >> 0) & 0xFF) as usize] ^ T1[(((hb5) >> 8) & 0xFF) as usize] ^ T2[(((hb4) >> 16) & 0xFF) as usize] ^ T3[(((hb3) >> 24) & 0xFF) as usize] ^ T4[(((hb2) >> 32) & 0xFF) as usize] ^ T5[(((hb1) >> 40) & 0xFF) as usize] ^ T6[(((hb0) >> 48) & 0xFF) as usize] ^ T7[(((hb7) >> 56) & 0xFF) as usize] ^ 0;
-        ha7 = T0[(((hb7) >> 0) & 0xFF) as usize] ^ T1[(((hb6) >> 8) & 0xFF) as usize] ^ T2[(((hb5) >> 16) & 0xFF) as usize] ^ T3[(((hb4) >> 24) & 0xFF) as usize] ^ T4[(((hb3) >> 32) & 0xFF) as usize] ^ T5[(((hb2) >> 40) & 0xFF) as usize] ^ T6[(((hb1) >> 48) & 0xFF) as usize] ^ T7[(((hb0) >> 56) & 0xFF) as usize] ^ 0;
-        na0 = T0[(((nb0) >> 0) & 0xFF) as usize] ^ T1[(((nb7) >> 8) & 0xFF) as usize] ^ T2[(((nb6) >> 16) & 0xFF) as usize] ^ T3[(((nb5) >> 24) & 0xFF) as usize] ^ T4[(((nb4) >> 32) & 0xFF) as usize] ^ T5[(((nb3) >> 40) & 0xFF) as usize] ^ T6[(((nb2) >> 48) & 0xFF) as usize] ^ T7[(((nb1) >> 56) & 0xFF) as usize] ^ ha0;
-        na1 = T0[(((nb1) >> 0) & 0xFF) as usize] ^ T1[(((nb0) >> 8) & 0xFF) as usize] ^ T2[(((nb7) >> 16) & 0xFF) as usize] ^ T3[(((nb6) >> 24) & 0xFF) as usize] ^ T4[(((nb5) >> 32) & 0xFF) as usize] ^ T5[(((nb4) >> 40) & 0xFF) as usize] ^ T6[(((nb3) >> 48) & 0xFF) as usize] ^ T7[(((nb2) >> 56) & 0xFF) as usize] ^ ha1;
-        na2 = T0[(((nb2) >> 0) & 0xFF) as usize] ^ T1[(((nb1) >> 8) & 0xFF) as usize] ^ T2[(((nb0) >> 16) & 0xFF) as usize] ^ T3[(((nb7) >> 24) & 0xFF) as usize] ^ T4[(((nb6) >> 32) & 0xFF) as usize] ^ T5[(((nb5) >> 40) & 0xFF) as usize] ^ T6[(((nb4) >> 48) & 0xFF) as usize] ^ T7[(((nb3) >> 56) & 0xFF) as usize] ^ ha2;
-        na3 = T0[(((nb3) >> 0) & 0xFF) as usize] ^ T1[(((nb2) >> 8) & 0xFF) as usize] ^ T2[(((nb1) >> 16) & 0xFF) as usize] ^ T3[(((nb0) >> 24) & 0xFF) as usize] ^ T4[(((nb7) >> 32) & 0xFF) as usize] ^ T5[(((nb6) >> 40) & 0xFF) as usize] ^ T6[(((nb5) >> 48) & 0xFF) as usize] ^ T7[(((nb4) >> 56) & 0xFF) as usize] ^ ha3;
-        na4 = T0[(((nb4) >> 0) & 0xFF) as usize] ^ T1[(((nb3) >> 8) & 0xFF) as usize] ^ T2[(((nb2) >> 16) & 0xFF) as usize] ^ T3[(((nb1) >> 24) & 0xFF) as usize] ^ T4[(((nb0) >> 32) & 0xFF) as usize] ^ T5[(((nb7) >> 40) & 0xFF) as usize] ^ T6[(((nb6) >> 48) & 0xFF) as usize] ^ T7[(((nb5) >> 56) & 0xFF) as usize] ^ ha4;
-        na5 = T0[(((nb5) >> 0) & 0xFF) as usize] ^ T1[(((nb4) >> 8) & 0xFF) as usize] ^ T2[(((nb3) >> 16) & 0xFF) as usize] ^ T3[(((nb2) >> 24) & 0xFF) as usize] ^ T4[(((nb1) >> 32) & 0xFF) as usize] ^ T5[(((nb0) >> 40) & 0xFF) as usize] ^ T6[(((nb7) >> 48) & 0xFF) as usize] ^ T7[(((nb6) >> 56) & 0xFF) as usize] ^ ha5;
-        na6 = T0[(((nb6) >> 0) & 0xFF) as usize] ^ T1[(((nb5) >> 8) & 0xFF) as usize] ^ T2[(((nb4) >> 16) & 0xFF) as usize] ^ T3[(((nb3) >> 24) & 0xFF) as usize] ^ T4[(((nb2) >> 32) & 0xFF) as usize] ^ T5[(((nb1) >> 40) & 0xFF) as usize] ^ T6[(((nb0) >> 48) & 0xFF) as usize] ^ T7[(((nb7) >> 56) & 0xFF) as usize] ^ ha6;
-        na7 = T0[(((nb7) >> 0) & 0xFF) as usize] ^ T1[(((nb6) >> 8) & 0xFF) as usize] ^ T2[(((nb5) >> 16) & 0xFF) as usize] ^ T3[(((nb4) >> 24) & 0xFF) as usize] ^ T4[(((nb3) >> 32) & 0xFF) as usize] ^ T5[(((nb2) >> 40) & 0xFF) as usize] ^ T6[(((nb1) >> 48) & 0xFF) as usize] ^ T7[(((nb0) >> 56) & 0xFF) as usize] ^ ha7;
-        hb0 = T0[(((ha0) >> 0) & 0xFF) as usize] ^ T1[(((ha7) >> 8) & 0xFF) as usize] ^ T2[(((ha6) >> 16) & 0xFF) as usize] ^ T3[(((ha5) >> 24) & 0xFF) as usize] ^ T4[(((ha4) >> 32) & 0xFF) as usize] ^ T5[(((ha3) >> 40) & 0xFF) as usize] ^ T6[(((ha2) >> 48) & 0xFF) as usize] ^ T7[(((ha1) >> 56) & 0xFF) as usize] ^ RC[6];
-        hb1 = T0[(((ha1) >> 0) & 0xFF) as usize] ^ T1[(((ha0) >> 8) & 0xFF) as usize] ^ T2[(((ha7) >> 16) & 0xFF) as usize] ^ T3[(((ha6) >> 24) & 0xFF) as usize] ^ T4[(((ha5) >> 32) & 0xFF) as usize] ^ T5[(((ha4) >> 40) & 0xFF) as usize] ^ T6[(((ha3) >> 48) & 0xFF) as usize] ^ T7[(((ha2) >> 56) & 0xFF) as usize] ^ 0;
-        hb2 = T0[(((ha2) >> 0) & 0xFF) as usize] ^ T1[(((ha1) >> 8) & 0xFF) as usize] ^ T2[(((ha0) >> 16) & 0xFF) as usize] ^ T3[(((ha7) >> 24) & 0xFF) as usize] ^ T4[(((ha6) >> 32) & 0xFF) as usize] ^ T5[(((ha5) >> 40) & 0xFF) as usize] ^ T6[(((ha4) >> 48) & 0xFF) as usize] ^ T7[(((ha3) >> 56) & 0xFF) as usize] ^ 0;
-        hb3 = T0[(((ha3) >> 0) & 0xFF) as usize] ^ T1[(((ha2) >> 8) & 0xFF) as usize] ^ T2[(((ha1) >> 16) & 0xFF) as usize] ^ T3[(((ha0) >> 24) & 0xFF) as usize] ^ T4[(((ha7) >> 32) & 0xFF) as usize] ^ T5[(((ha6) >> 40) & 0xFF) as usize] ^ T6[(((ha5) >> 48) & 0xFF) as usize] ^ T7[(((ha4) >> 56) & 0xFF) as usize] ^ 0;
-        hb4 = T0[(((ha4) >> 0) & 0xFF) as usize] ^ T1[(((ha3) >> 8) & 0xFF) as usize] ^ T2[(((ha2) >> 16) & 0xFF) as usize] ^ T3[(((ha1) >> 24) & 0xFF) as usize] ^ T4[(((ha0) >> 32) & 0xFF) as usize] ^ T5[(((ha7) >> 40) & 0xFF) as usize] ^ T6[(((ha6) >> 48) & 0xFF) as usize] ^ T7[(((ha5) >> 56) & 0xFF) as usize] ^ 0;
-        hb5 = T0[(((ha5) >> 0) & 0xFF) as usize] ^ T1[(((ha4) >> 8) & 0xFF) as usize] ^ T2[(((ha3) >> 16) & 0xFF) as usize] ^ T3[(((ha2) >> 24) & 0xFF) as usize] ^ T4[(((ha1) >> 32) & 0xFF) as usize] ^ T5[(((ha0) >> 40) & 0xFF) as usize] ^ T6[(((ha7) >> 48) & 0xFF) as usize] ^ T7[(((ha6) >> 56) & 0xFF) as usize] ^ 0;
-        hb6 = T0[(((ha6) >> 0) & 0xFF) as usize] ^ T1[(((ha5) >> 8) & 0xFF) as usize] ^ T2[(((ha4) >> 16) & 0xFF) as usize] ^ T3[(((ha3) >> 24) & 0xFF) as usize] ^ T4[(((ha2) >> 32) & 0xFF) as usize] ^ T5[(((ha1) >> 40) & 0xFF) as usize] ^ T6[(((ha0) >> 48) & 0xFF) as usize] ^ T7[(((ha7) >> 56) & 0xFF) as usize] ^ 0;
-        hb7 = T0[(((ha7) >> 0) & 0xFF) as usize] ^ T1[(((ha6) >> 8) & 0xFF) as usize] ^ T2[(((ha5) >> 16) & 0xFF) as usize] ^ T3[(((ha4) >> 24) & 0xFF) as usize] ^ T4[(((ha3) >> 32) & 0xFF) as usize] ^ T5[(((ha2) >> 40) & 0xFF) as usize] ^ T6[(((ha1) >> 48) & 0xFF) as usize] ^ T7[(((ha0) >> 56) & 0xFF) as usize] ^ 0;
-        nb0 = T0[(((na0) >> 0) & 0xFF) as usize] ^ T1[(((na7) >> 8) & 0xFF) as usize] ^ T2[(((na6) >> 16) & 0xFF) as usize] ^ T3[(((na5) >> 24) & 0xFF) as usize] ^ T4[(((na4) >> 32) & 0xFF) as usize] ^ T5[(((na3) >> 40) & 0xFF) as usize] ^ T6[(((na2) >> 48) & 0xFF) as usize] ^ T7[(((na1) >> 56) & 0xFF) as usize] ^ hb0;
-        nb1 = T0[(((na1) >> 0) & 0xFF) as usize] ^ T1[(((na0) >> 8) & 0xFF) as usize] ^ T2[(((na7) >> 16) & 0xFF) as usize] ^ T3[(((na6) >> 24) & 0xFF) as usize] ^ T4[(((na5) >> 32) & 0xFF) as usize] ^ T5[(((na4) >> 40) & 0xFF) as usize] ^ T6[(((na3) >> 48) & 0xFF) as usize] ^ T7[(((na2) >> 56) & 0xFF) as usize] ^ hb1;
-        nb2 = T0[(((na2) >> 0) & 0xFF) as usize] ^ T1[(((na1) >> 8) & 0xFF) as usize] ^ T2[(((na0) >> 16) & 0xFF) as usize] ^ T3[(((na7) >> 24) & 0xFF) as usize] ^ T4[(((na6) >> 32) & 0xFF) as usize] ^ T5[(((na5) >> 40) & 0xFF) as usize] ^ T6[(((na4) >> 48) & 0xFF) as usize] ^ T7[(((na3) >> 56) & 0xFF) as usize] ^ hb2;
-        nb3 = T0[(((na3) >> 0) & 0xFF) as usize] ^ T1[(((na2) >> 8) & 0xFF) as usize] ^ T2[(((na1) >> 16) & 0xFF) as usize] ^ T3[(((na0) >> 24) & 0xFF) as usize] ^ T4[(((na7) >> 32) & 0xFF) as usize] ^ T5[(((na6) >> 40) & 0xFF) as usize] ^ T6[(((na5) >> 48) & 0xFF) as usize] ^ T7[(((na4) >> 56) & 0xFF) as usize] ^ hb3;
-        nb4 = T0[(((na4) >> 0) & 0xFF) as usize] ^ T1[(((na3) >> 8) & 0xFF) as usize] ^ T2[(((na2) >> 16) & 0xFF) as usize] ^ T3[(((na1) >> 24) & 0xFF) as usize] ^ T4[(((na0) >> 32) & 0xFF) as usize] ^ T5[(((na7) >> 40) & 0xFF) as usize] ^ T6[(((na6) >> 48) & 0xFF) as usize] ^ T7[(((na5) >> 56) & 0xFF) as usize] ^ hb4;
-        nb5 = T0[(((na5) >> 0) & 0xFF) as usize] ^ T1[(((na4) >> 8) & 0xFF) as usize] ^ T2[(((na3) >> 16) & 0xFF) as usize] ^ T3[(((na2) >> 24) & 0xFF) as usize] ^ T4[(((na1) >> 32) & 0xFF) as usize] ^ T5[(((na0) >> 40) & 0xFF) as usize] ^ T6[(((na7) >> 48) & 0xFF) as usize] ^ T7[(((na6) >> 56) & 0xFF) as usize] ^ hb5;
-        nb6 = T0[(((na6) >> 0) & 0xFF) as usize] ^ T1[(((na5) >> 8) & 0xFF) as usize] ^ T2[(((na4) >> 16) & 0xFF) as usize] ^ T3[(((na3) >> 24) & 0xFF) as usize] ^ T4[(((na2) >> 32) & 0xFF) as usize] ^ T5[(((na1) >> 40) & 0xFF) as usize] ^ T6[(((na0) >> 48) & 0xFF) as usize] ^ T7[(((na7) >> 56) & 0xFF) as usize] ^ hb6;
-        nb7 = T0[(((na7) >> 0) & 0xFF) as usize] ^ T1[(((na6) >> 8) & 0xFF) as usize] ^ T2[(((na5) >> 16) & 0xFF) as usize] ^ T3[(((na4) >> 24) & 0xFF) as usize] ^ T4[(((na3) >> 32) & 0xFF) as usize] ^ T5[(((na2) >> 40) & 0xFF) as usize] ^ T6[(((na1) >> 48) & 0xFF) as usize] ^ T7[(((na0) >> 56) & 0xFF) as usize] ^ hb7;
-        ha0 = T0[(((hb0) >> 0) & 0xFF) as usize] ^ T1[(((hb7) >> 8) & 0xFF) as usize] ^ T2[(((hb6) >> 16) & 0xFF) as usize] ^ T3[(((hb5) >> 24) & 0xFF) as usize] ^ T4[(((hb4) >> 32) & 0xFF) as usize] ^ T5[(((hb3) >> 40) & 0xFF) as usize] ^ T6[(((hb2) >> 48) & 0xFF) as usize] ^ T7[(((hb1) >> 56) & 0xFF) as usize] ^ RC[7];
-        ha1 = T0[(((hb1) >> 0) & 0xFF) as usize] ^ T1[(((hb0) >> 8) & 0xFF) as usize] ^ T2[(((hb7) >> 16) & 0xFF) as usize] ^ T3[(((hb6) >> 24) & 0xFF) as usize] ^ T4[(((hb5) >> 32) & 0xFF) as usize] ^ T5[(((hb4) >> 40) & 0xFF) as usize] ^ T6[(((hb3) >> 48) & 0xFF) as usize] ^ T7[(((hb2) >> 56) & 0xFF) as usize] ^ 0;
-        ha2 = T0[(((hb2) >> 0) & 0xFF) as usize] ^ T1[(((hb1) >> 8) & 0xFF) as usize] ^ T2[(((hb0) >> 16) & 0xFF) as usize] ^ T3[(((hb7) >> 24) & 0xFF) as usize] ^ T4[(((hb6) >> 32) & 0xFF) as usize] ^ T5[(((hb5) >> 40) & 0xFF) as usize] ^ T6[(((hb4) >> 48) & 0xFF) as usize] ^ T7[(((hb3) >> 56) & 0xFF) as usize] ^ 0;
-        ha3 = T0[(((hb3) >> 0) & 0xFF) as usize] ^ T1[(((hb2) >> 8) & 0xFF) as usize] ^ T2[(((hb1) >> 16) & 0xFF) as usize] ^ T3[(((hb0) >> 24) & 0xFF) as usize] ^ T4[(((hb7) >> 32) & 0xFF) as usize] ^ T5[(((hb6) >> 40) & 0xFF) as usize] ^ T6[(((hb5) >> 48) & 0xFF) as usize] ^ T7[(((hb4) >> 56) & 0xFF) as usize] ^ 0;
-        ha4 = T0[(((hb4) >> 0) & 0xFF) as usize] ^ T1[(((hb3) >> 8) & 0xFF) as usize] ^ T2[(((hb2) >> 16) & 0xFF) as usize] ^ T3[(((hb1) >> 24) & 0xFF) as usize] ^ T4[(((hb0) >> 32) & 0xFF) as usize] ^ T5[(((hb7) >> 40) & 0xFF) as usize] ^ T6[(((hb6) >> 48) & 0xFF) as usize] ^ T7[(((hb5) >> 56) & 0xFF) as usize] ^ 0;
-        ha5 = T0[(((hb5) >> 0) & 0xFF) as usize] ^ T1[(((hb4) >> 8) & 0xFF) as usize] ^ T2[(((hb3) >> 16) & 0xFF) as usize] ^ T3[(((hb2) >> 24) & 0xFF) as usize] ^ T4[(((hb1) >> 32) & 0xFF) as usize] ^ T5[(((hb0) >> 40) & 0xFF) as usize] ^ T6[(((hb7) >> 48) & 0xFF) as usize] ^ T7[(((hb6) >> 56) & 0xFF) as usize] ^ 0;
-        ha6 = T0[(((hb6) >> 0) & 0xFF) as usize] ^ T1[(((hb5) >> 8) & 0xFF) as usize] ^ T2[(((hb4) >> 16) & 0xFF) as usize] ^ T3[(((hb3) >> 24) & 0xFF) as usize] ^ T4[(((hb2) >> 32) & 0xFF) as usize] ^ T5[(((hb1) >> 40) & 0xFF) as usize] ^ T6[(((hb0) >> 48) & 0xFF) as usize] ^ T7[(((hb7) >> 56) & 0xFF) as usize] ^ 0;
-        ha7 = T0[(((hb7) >> 0) & 0xFF) as usize] ^ T1[(((hb6) >> 8) & 0xFF) as usize] ^ T2[(((hb5) >> 16) & 0xFF) as usize] ^ T3[(((hb4) >> 24) & 0xFF) as usize] ^ T4[(((hb3) >> 32) & 0xFF) as usize] ^ T5[(((hb2) >> 40) & 0xFF) as usize] ^ T6[(((hb1) >> 48) & 0xFF) as usize] ^ T7[(((hb0) >> 56) & 0xFF) as usize] ^ 0;
-        na0 = T0[(((nb0) >> 0) & 0xFF) as usize] ^ T1[(((nb7) >> 8) & 0xFF) as usize] ^ T2[(((nb6) >> 16) & 0xFF) as usize] ^ T3[(((nb5) >> 24) & 0xFF) as usize] ^ T4[(((nb4) >> 32) & 0xFF) as usize] ^ T5[(((nb3) >> 40) & 0xFF) as usize] ^ T6[(((nb2) >> 48) & 0xFF) as usize] ^ T7[(((nb1) >> 56) & 0xFF) as usize] ^ ha0;
-        na1 = T0[(((nb1) >> 0) & 0xFF) as usize] ^ T1[(((nb0) >> 8) & 0xFF) as usize] ^ T2[(((nb7) >> 16) & 0xFF) as usize] ^ T3[(((nb6) >> 24) & 0xFF) as usize] ^ T4[(((nb5) >> 32) & 0xFF) as usize] ^ T5[(((nb4) >> 40) & 0xFF) as usize] ^ T6[(((nb3) >> 48) & 0xFF) as usize] ^ T7[(((nb2) >> 56) & 0xFF) as usize] ^ ha1;
-        na2 = T0[(((nb2) >> 0) & 0xFF) as usize] ^ T1[(((nb1) >> 8) & 0xFF) as usize] ^ T2[(((nb0) >> 16) & 0xFF) as usize] ^ T3[(((nb7) >> 24) & 0xFF) as usize] ^ T4[(((nb6) >> 32) & 0xFF) as usize] ^ T5[(((nb5) >> 40) & 0xFF) as usize] ^ T6[(((nb4) >> 48) & 0xFF) as usize] ^ T7[(((nb3) >> 56) & 0xFF) as usize] ^ ha2;
-        na3 = T0[(((nb3) >> 0) & 0xFF) as usize] ^ T1[(((nb2) >> 8) & 0xFF) as usize] ^ T2[(((nb1) >> 16) & 0xFF) as usize] ^ T3[(((nb0) >> 24) & 0xFF) as usize] ^ T4[(((nb7) >> 32) & 0xFF) as usize] ^ T5[(((nb6) >> 40) & 0xFF) as usize] ^ T6[(((nb5) >> 48) & 0xFF) as usize] ^ T7[(((nb4) >> 56) & 0xFF) as usize] ^ ha3;
-        na4 = T0[(((nb4) >> 0) & 0xFF) as usize] ^ T1[(((nb3) >> 8) & 0xFF) as usize] ^ T2[(((nb2) >> 16) & 0xFF) as usize] ^ T3[(((nb1) >> 24) & 0xFF) as usize] ^ T4[(((nb0) >> 32) & 0xFF) as usize] ^ T5[(((nb7) >> 40) & 0xFF) as usize] ^ T6[(((nb6) >> 48) & 0xFF) as usize] ^ T7[(((nb5) >> 56) & 0xFF) as usize] ^ ha4;
-        na5 = T0[(((nb5) >> 0) & 0xFF) as usize] ^ T1[(((nb4) >> 8) & 0xFF) as usize] ^ T2[(((nb3) >> 16) & 0xFF) as usize] ^ T3[(((nb2) >> 24) & 0xFF) as usize] ^ T4[(((nb1) >> 32) & 0xFF) as usize] ^ T5[(((nb0) >> 40) & 0xFF) as usize] ^ T6[(((nb7) >> 48) & 0xFF) as usize] ^ T7[(((nb6) >> 56) & 0xFF) as usize] ^ ha5;
-        na6 = T0[(((nb6) >> 0) & 0xFF) as usize] ^ T1[(((nb5) >> 8) & 0xFF) as usize] ^ T2[(((nb4) >> 16) & 0xFF) as usize] ^ T3[(((nb3) >> 24) & 0xFF) as usize] ^ T4[(((nb2) >> 32) & 0xFF) as usize] ^ T5[(((nb1) >> 40) & 0xFF) as usize] ^ T6[(((nb0) >> 48) & 0xFF) as usize] ^ T7[(((nb7) >> 56) & 0xFF) as usize] ^ ha6;
-        na7 = T0[(((nb7) >> 0) & 0xFF) as usize] ^ T1[(((nb6) >> 8) & 0xFF) as usize] ^ T2[(((nb5) >> 16) & 0xFF) as usize] ^ T3[(((nb4) >> 24) & 0xFF) as usize] ^ T4[(((nb3) >> 32) & 0xFF) as usize] ^ T5[(((nb2) >> 40) & 0xFF) as usize] ^ T6[(((nb1) >> 48) & 0xFF) as usize] ^ T7[(((nb0) >> 56) & 0xFF) as usize] ^ ha7;
-        hb0 = T0[(((ha0) >> 0) & 0xFF) as usize] ^ T1[(((ha7) >> 8) & 0xFF) as usize] ^ T2[(((ha6) >> 16) & 0xFF) as usize] ^ T3[(((ha5) >> 24) & 0xFF) as usize] ^ T4[(((ha4) >> 32) & 0xFF) as usize] ^ T5[(((ha3) >> 40) & 0xFF) as usize] ^ T6[(((ha2) >> 48) & 0xFF) as usize] ^ T7[(((ha1) >> 56) & 0xFF) as usize] ^ RC[8];
-        hb1 = T0[(((ha1) >> 0) & 0xFF) as usize] ^ T1[(((ha0) >> 8) & 0xFF) as usize] ^ T2[(((ha7) >> 16) & 0xFF) as usize] ^ T3[(((ha6) >> 24) & 0xFF) as usize] ^ T4[(((ha5) >> 32) & 0xFF) as usize] ^ T5[(((ha4) >> 40) & 0xFF) as usize] ^ T6[(((ha3) >> 48) & 0xFF) as usize] ^ T7[(((ha2) >> 56) & 0xFF) as usize] ^ 0;
-        hb2 = T0[(((ha2) >> 0) & 0xFF) as usize] ^ T1[(((ha1) >> 8) & 0xFF) as usize] ^ T2[(((ha0) >> 16) & 0xFF) as usize] ^ T3[(((ha7) >> 24) & 0xFF) as usize] ^ T4[(((ha6) >> 32) & 0xFF) as usize] ^ T5[(((ha5) >> 40) & 0xFF) as usize] ^ T6[(((ha4) >> 48) & 0xFF) as usize] ^ T7[(((ha3) >> 56) & 0xFF) as usize] ^ 0;
-        hb3 = T0[(((ha3) >> 0) & 0xFF) as usize] ^ T1[(((ha2) >> 8) & 0xFF) as usize] ^ T2[(((ha1) >> 16) & 0xFF) as usize] ^ T3[(((ha0) >> 24) & 0xFF) as usize] ^ T4[(((ha7) >> 32) & 0xFF) as usize] ^ T5[(((ha6) >> 40) & 0xFF) as usize] ^ T6[(((ha5) >> 48) & 0xFF) as usize] ^ T7[(((ha4) >> 56) & 0xFF) as usize] ^ 0;
-        hb4 = T0[(((ha4) >> 0) & 0xFF) as usize] ^ T1[(((ha3) >> 8) & 0xFF) as usize] ^ T2[(((ha2) >> 16) & 0xFF) as usize] ^ T3[(((ha1) >> 24) & 0xFF) as usize] ^ T4[(((ha0) >> 32) & 0xFF) as usize] ^ T5[(((ha7) >> 40) & 0xFF) as usize] ^ T6[(((ha6) >> 48) & 0xFF) as usize] ^ T7[(((ha5) >> 56) & 0xFF) as usize] ^ 0;
-        hb5 = T0[(((ha5) >> 0) & 0xFF) as usize] ^ T1[(((ha4) >> 8) & 0xFF) as usize] ^ T2[(((ha3) >> 16) & 0xFF) as usize] ^ T3[(((ha2) >> 24) & 0xFF) as usize] ^ T4[(((ha1) >> 32) & 0xFF) as usize] ^ T5[(((ha0) >> 40) & 0xFF) as usize] ^ T6[(((ha7) >> 48) & 0xFF) as usize] ^ T7[(((ha6) >> 56) & 0xFF) as usize] ^ 0;
-        hb6 = T0[(((ha6) >> 0) & 0xFF) as usize] ^ T1[(((ha5) >> 8) & 0xFF) as usize] ^ T2[(((ha4) >> 16) & 0xFF) as usize] ^ T3[(((ha3) >> 24) & 0xFF) as usize] ^ T4[(((ha2) >> 32) & 0xFF) as usize] ^ T5[(((ha1) >> 40) & 0xFF) as usize] ^ T6[(((ha0) >> 48) & 0xFF) as usize] ^ T7[(((ha7) >> 56) & 0xFF) as usize] ^ 0;
-        hb7 = T0[(((ha7) >> 0) & 0xFF) as usize] ^ T1[(((ha6) >> 8) & 0xFF) as usize] ^ T2[(((ha5) >> 16) & 0xFF) as usize] ^ T3[(((ha4) >> 24) & 0xFF) as usize] ^ T4[(((ha3) >> 32) & 0xFF) as usize] ^ T5[(((ha2) >> 40) & 0xFF) as usize] ^ T6[(((ha1) >> 48) & 0xFF) as usize] ^ T7[(((ha0) >> 56) & 0xFF) as usize] ^ 0;
-        nb0 = T0[(((na0) >> 0) & 0xFF) as usize] ^ T1[(((na7) >> 8) & 0xFF) as usize] ^ T2[(((na6) >> 16) & 0xFF) as usize] ^ T3[(((na5) >> 24) & 0xFF) as usize] ^ T4[(((na4) >> 32) & 0xFF) as usize] ^ T5[(((na3) >> 40) & 0xFF) as usize] ^ T6[(((na2) >> 48) & 0xFF) as usize] ^ T7[(((na1) >> 56) & 0xFF) as usize] ^ hb0;
-        nb1 = T0[(((na1) >> 0) & 0xFF) as usize] ^ T1[(((na0) >> 8) & 0xFF) as usize] ^ T2[(((na7) >> 16) & 0xFF) as usize] ^ T3[(((na6) >> 24) & 0xFF) as usize] ^ T4[(((na5) >> 32) & 0xFF) as usize] ^ T5[(((na4) >> 40) & 0xFF) as usize] ^ T6[(((na3) >> 48) & 0xFF) as usize] ^ T7[(((na2) >> 56) & 0xFF) as usize] ^ hb1;
-        nb2 = T0[(((na2) >> 0) & 0xFF) as usize] ^ T1[(((na1) >> 8) & 0xFF) as usize] ^ T2[(((na0) >> 16) & 0xFF) as usize] ^ T3[(((na7) >> 24) & 0xFF) as usize] ^ T4[(((na6) >> 32) & 0xFF) as usize] ^ T5[(((na5) >> 40) & 0xFF) as usize] ^ T6[(((na4) >> 48) & 0xFF) as usize] ^ T7[(((na3) >> 56) & 0xFF) as usize] ^ hb2;
-        nb3 = T0[(((na3) >> 0) & 0xFF) as usize] ^ T1[(((na2) >> 8) & 0xFF) as usize] ^ T2[(((na1) >> 16) & 0xFF) as usize] ^ T3[(((na0) >> 24) & 0xFF) as usize] ^ T4[(((na7) >> 32) & 0xFF) as usize] ^ T5[(((na6) >> 40) & 0xFF) as usize] ^ T6[(((na5) >> 48) & 0xFF) as usize] ^ T7[(((na4) >> 56) & 0xFF) as usize] ^ hb3;
-        nb4 = T0[(((na4) >> 0) & 0xFF) as usize] ^ T1[(((na3) >> 8) & 0xFF) as usize] ^ T2[(((na2) >> 16) & 0xFF) as usize] ^ T3[(((na1) >> 24) & 0xFF) as usize] ^ T4[(((na0) >> 32) & 0xFF) as usize] ^ T5[(((na7) >> 40) & 0xFF) as usize] ^ T6[(((na6) >> 48) & 0xFF) as usize] ^ T7[(((na5) >> 56) & 0xFF) as usize] ^ hb4;
-        nb5 = T0[(((na5) >> 0) & 0xFF) as usize] ^ T1[(((na4) >> 8) & 0xFF) as usize] ^ T2[(((na3) >> 16) & 0xFF) as usize] ^ T3[(((na2) >> 24) & 0xFF) as usize] ^ T4[(((na1) >> 32) & 0xFF) as usize] ^ T5[(((na0) >> 40) & 0xFF) as usize] ^ T6[(((na7) >> 48) & 0xFF) as usize] ^ T7[(((na6) >> 56) & 0xFF) as usize] ^ hb5;
-        nb6 = T0[(((na6) >> 0) & 0xFF) as usize] ^ T1[(((na5) >> 8) & 0xFF) as usize] ^ T2[(((na4) >> 16) & 0xFF) as usize] ^ T3[(((na3) >> 24) & 0xFF) as usize] ^ T4[(((na2) >> 32) & 0xFF) as usize] ^ T5[(((na1) >> 40) & 0xFF) as usize] ^ T6[(((na0) >> 48) & 0xFF) as usize] ^ T7[(((na7) >> 56) & 0xFF) as usize] ^ hb6;
-        nb7 = T0[(((na7) >> 0) & 0xFF) as usize] ^ T1[(((na6) >> 8) & 0xFF) as usize] ^ T2[(((na5) >> 16) & 0xFF) as usize] ^ T3[(((na4) >> 24) & 0xFF) as usize] ^ T4[(((na3) >> 32) & 0xFF) as usize] ^ T5[(((na2) >> 40) & 0xFF) as usize] ^ T6[(((na1) >> 48) & 0xFF) as usize] ^ T7[(((na0) >> 56) & 0xFF) as usize] ^ hb7;
-        ha0 = T0[(((hb0) >> 0) & 0xFF) as usize] ^ T1[(((hb7) >> 8) & 0xFF) as usize] ^ T2[(((hb6) >> 16) & 0xFF) as usize] ^ T3[(((hb5) >> 24) & 0xFF) as usize] ^ T4[(((hb4) >> 32) & 0xFF) as usize] ^ T5[(((hb3) >> 40) & 0xFF) as usize] ^ T6[(((hb2) >> 48) & 0xFF) as usize] ^ T7[(((hb1) >> 56) & 0xFF) as usize] ^ RC[9];
-        ha1 = T0[(((hb1) >> 0) & 0xFF) as usize] ^ T1[(((hb0) >> 8) & 0xFF) as usize] ^ T2[(((hb7) >> 16) & 0xFF) as usize] ^ T3[(((hb6) >> 24) & 0xFF) as usize] ^ T4[(((hb5) >> 32) & 0xFF) as usize] ^ T5[(((hb4) >> 40) & 0xFF) as usize] ^ T6[(((hb3) >> 48) & 0xFF) as usize] ^ T7[(((hb2) >> 56) & 0xFF) as usize] ^ 0;
-        ha2 = T0[(((hb2) >> 0) & 0xFF) as usize] ^ T1[(((hb1) >> 8) & 0xFF) as usize] ^ T2[(((hb0) >> 16) & 0xFF) as usize] ^ T3[(((hb7) >> 24) & 0xFF) as usize] ^ T4[(((hb6) >> 32) & 0xFF) as usize] ^ T5[(((hb5) >> 40) & 0xFF) as usize] ^ T6[(((hb4) >> 48) & 0xFF) as usize] ^ T7[(((hb3) >> 56) & 0xFF) as usize] ^ 0;
-        ha3 = T0[(((hb3) >> 0) & 0xFF) as usize] ^ T1[(((hb2) >> 8) & 0xFF) as usize] ^ T2[(((hb1) >> 16) & 0xFF) as usize] ^ T3[(((hb0) >> 24) & 0xFF) as usize] ^ T4[(((hb7) >> 32) & 0xFF) as usize] ^ T5[(((hb6) >> 40) & 0xFF) as usize] ^ T6[(((hb5) >> 48) & 0xFF) as usize] ^ T7[(((hb4) >> 56) & 0xFF) as usize] ^ 0;
-        ha4 = T0[(((hb4) >> 0) & 0xFF) as usize] ^ T1[(((hb3) >> 8) & 0xFF) as usize] ^ T2[(((hb2) >> 16) & 0xFF) as usize] ^ T3[(((hb1) >> 24) & 0xFF) as usize] ^ T4[(((hb0) >> 32) & 0xFF) as usize] ^ T5[(((hb7) >> 40) & 0xFF) as usize] ^ T6[(((hb6) >> 48) & 0xFF) as usize] ^ T7[(((hb5) >> 56) & 0xFF) as usize] ^ 0;
-        ha5 = T0[(((hb5) >> 0) & 0xFF) as usize] ^ T1[(((hb4) >> 8) & 0xFF) as usize] ^ T2[(((hb3) >> 16) & 0xFF) as usize] ^ T3[(((hb2) >> 24) & 0xFF) as usize] ^ T4[(((hb1) >> 32) & 0xFF) as usize] ^ T5[(((hb0) >> 40) & 0xFF) as usize] ^ T6[(((hb7) >> 48) & 0xFF) as usize] ^ T7[(((hb6) >> 56) & 0xFF) as usize] ^ 0;
-        ha6 = T0[(((hb6) >> 0) & 0xFF) as usize] ^ T1[(((hb5) >> 8) & 0xFF) as usize] ^ T2[(((hb4) >> 16) & 0xFF) as usize] ^ T3[(((hb3) >> 24) & 0xFF) as usize] ^ T4[(((hb2) >> 32) & 0xFF) as usize] ^ T5[(((hb1) >> 40) & 0xFF) as usize] ^ T6[(((hb0) >> 48) & 0xFF) as usize] ^ T7[(((hb7) >> 56) & 0xFF) as usize] ^ 0;
-        ha7 = T0[(((hb7) >> 0) & 0xFF) as usize] ^ T1[(((hb6) >> 8) & 0xFF) as usize] ^ T2[(((hb5) >> 16) & 0xFF) as usize] ^ T3[(((hb4) >> 24) & 0xFF) as usize] ^ T4[(((hb3) >> 32) & 0xFF) as usize] ^ T5[(((hb2) >> 40) & 0xFF) as usize] ^ T6[(((hb1) >> 48) & 0xFF) as usize] ^ T7[(((hb0) >> 56) & 0xFF) as usize] ^ 0;
-        na0 = T0[(((nb0) >> 0) & 0xFF) as usize] ^ T1[(((nb7) >> 8) & 0xFF) as usize] ^ T2[(((nb6) >> 16) & 0xFF) as usize] ^ T3[(((nb5) >> 24) & 0xFF) as usize] ^ T4[(((nb4) >> 32) & 0xFF) as usize] ^ T5[(((nb3) >> 40) & 0xFF) as usize] ^ T6[(((nb2) >> 48) & 0xFF) as usize] ^ T7[(((nb1) >> 56) & 0xFF) as usize] ^ ha0;
-        na1 = T0[(((nb1) >> 0) & 0xFF) as usize] ^ T1[(((nb0) >> 8) & 0xFF) as usize] ^ T2[(((nb7) >> 16) & 0xFF) as usize] ^ T3[(((nb6) >> 24) & 0xFF) as usize] ^ T4[(((nb5) >> 32) & 0xFF) as usize] ^ T5[(((nb4) >> 40) & 0xFF) as usize] ^ T6[(((nb3) >> 48) & 0xFF) as usize] ^ T7[(((nb2) >> 56) & 0xFF) as usize] ^ ha1;
-        na2 = T0[(((nb2) >> 0) & 0xFF) as usize] ^ T1[(((nb1) >> 8) & 0xFF) as usize] ^ T2[(((nb0) >> 16) & 0xFF) as usize] ^ T3[(((nb7) >> 24) & 0xFF) as usize] ^ T4[(((nb6) >> 32) & 0xFF) as usize] ^ T5[(((nb5) >> 40) & 0xFF) as usize] ^ T6[(((nb4) >> 48) & 0xFF) as usize] ^ T7[(((nb3) >> 56) & 0xFF) as usize] ^ ha2;
-        na3 = T0[(((nb3) >> 0) & 0xFF) as usize] ^ T1[(((nb2) >> 8) & 0xFF) as usize] ^ T2[(((nb1) >> 16) & 0xFF) as usize] ^ T3[(((nb0) >> 24) & 0xFF) as usize] ^ T4[(((nb7) >> 32) & 0xFF) as usize] ^ T5[(((nb6) >> 40) & 0xFF) as usize] ^ T6[(((nb5) >> 48) & 0xFF) as usize] ^ T7[(((nb4) >> 56) & 0xFF) as usize] ^ ha3;
-        na4 = T0[(((nb4) >> 0) & 0xFF) as usize] ^ T1[(((nb3) >> 8) & 0xFF) as usize] ^ T2[(((nb2) >> 16) & 0xFF) as usize] ^ T3[(((nb1) >> 24) & 0xFF) as usize] ^ T4[(((nb0) >> 32) & 0xFF) as usize] ^ T5[(((nb7) >> 40) & 0xFF) as usize] ^ T6[(((nb6) >> 48) & 0xFF) as usize] ^ T7[(((nb5) >> 56) & 0xFF) as usize] ^ ha4;
-        na5 = T0[(((nb5) >> 0) & 0xFF) as usize] ^ T1[(((nb4) >> 8) & 0xFF) as usize] ^ T2[(((nb3) >> 16) & 0xFF) as usize] ^ T3[(((nb2) >> 24) & 0xFF) as usize] ^ T4[(((nb1) >> 32) & 0xFF) as usize] ^ T5[(((nb0) >> 40) & 0xFF) as usize] ^ T6[(((nb7) >> 48) & 0xFF) as usize] ^ T7[(((nb6) >> 56) & 0xFF) as usize] ^ ha5;
-        na6 = T0[(((nb6) >> 0) & 0xFF) as usize] ^ T1[(((nb5) >> 8) & 0xFF) as usize] ^ T2[(((nb4) >> 16) & 0xFF) as usize] ^ T3[(((nb3) >> 24) & 0xFF) as usize] ^ T4[(((nb2) >> 32) & 0xFF) as usize] ^ T5[(((nb1) >> 40) & 0xFF) as usize] ^ T6[(((nb0) >> 48) & 0xFF) as usize] ^ T7[(((nb7) >> 56) & 0xFF) as usize] ^ ha6;
-        na7 = T0[(((nb7) >> 0) & 0xFF) as usize] ^ T1[(((nb6) >> 8) & 0xFF) as usize] ^ T2[(((nb5) >> 16) & 0xFF) as usize] ^ T3[(((nb4) >> 24) & 0xFF) as usize] ^ T4[(((nb3) >> 32) & 0xFF) as usize] ^ T5[(((nb2) >> 40) & 0xFF) as usize] ^ T6[(((nb1) >> 48) & 0xFF) as usize] ^ T7[(((nb0) >> 56) & 0xFF) as usize] ^ ha7;
+    macro_rules! rd {
+        ($i:literal) => {
+            u64::from_le_bytes(src[$i * 8..$i * 8 + 8].try_into().unwrap())
+        };
+    }
+    let (sn0, sn1, sn2, sn3, sn4, sn5, sn6, sn7) = (
+        rd!(0),
+        rd!(1),
+        rd!(2),
+        rd!(3),
+        rd!(4),
+        rd!(5),
+        rd!(6),
+        rd!(7),
+    );
+    let (mut ha0, mut ha1, mut ha2, mut ha3, mut ha4, mut ha5, mut ha6, mut ha7) = (
+        state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7],
+    );
+    let mut hb0;
+    let mut hb1;
+    let mut hb2;
+    let mut hb3;
+    let mut hb4;
+    let mut hb5;
+    let mut hb6;
+    let mut hb7;
+    let (mut na0, mut na1, mut na2, mut na3, mut na4, mut na5, mut na6, mut na7) = (
+        sn0 ^ ha0,
+        sn1 ^ ha1,
+        sn2 ^ ha2,
+        sn3 ^ ha3,
+        sn4 ^ ha4,
+        sn5 ^ ha5,
+        sn6 ^ ha6,
+        sn7 ^ ha7,
+    );
+    let mut nb0;
+    let mut nb1;
+    let mut nb2;
+    let mut nb3;
+    let mut nb4;
+    let mut nb5;
+    let mut nb6;
+    let mut nb7;
+    hb0 = T0[((ha0) & 0xFF) as usize]
+        ^ T1[(((ha7) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha6) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha5) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha4) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha3) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha2) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha1) >> 56) & 0xFF) as usize]
+        ^ RC[0];
+    hb1 = T0[((ha1) & 0xFF) as usize]
+        ^ T1[(((ha0) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha7) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha6) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha5) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha4) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha3) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha2) >> 56) & 0xFF) as usize];
+    hb2 = T0[((ha2) & 0xFF) as usize]
+        ^ T1[(((ha1) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha0) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha7) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha6) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha5) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha4) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha3) >> 56) & 0xFF) as usize];
+    hb3 = T0[((ha3) & 0xFF) as usize]
+        ^ T1[(((ha2) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha1) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha0) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha7) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha6) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha5) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha4) >> 56) & 0xFF) as usize];
+    hb4 = T0[((ha4) & 0xFF) as usize]
+        ^ T1[(((ha3) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha2) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha1) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha0) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha7) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha6) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha5) >> 56) & 0xFF) as usize];
+    hb5 = T0[((ha5) & 0xFF) as usize]
+        ^ T1[(((ha4) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha3) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha2) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha1) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha0) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha7) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha6) >> 56) & 0xFF) as usize];
+    hb6 = T0[((ha6) & 0xFF) as usize]
+        ^ T1[(((ha5) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha4) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha3) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha2) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha1) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha0) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha7) >> 56) & 0xFF) as usize];
+    hb7 = T0[((ha7) & 0xFF) as usize]
+        ^ T1[(((ha6) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha5) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha4) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha3) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha2) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha1) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha0) >> 56) & 0xFF) as usize];
+    nb0 = T0[((na0) & 0xFF) as usize]
+        ^ T1[(((na7) >> 8) & 0xFF) as usize]
+        ^ T2[(((na6) >> 16) & 0xFF) as usize]
+        ^ T3[(((na5) >> 24) & 0xFF) as usize]
+        ^ T4[(((na4) >> 32) & 0xFF) as usize]
+        ^ T5[(((na3) >> 40) & 0xFF) as usize]
+        ^ T6[(((na2) >> 48) & 0xFF) as usize]
+        ^ T7[(((na1) >> 56) & 0xFF) as usize]
+        ^ hb0;
+    nb1 = T0[((na1) & 0xFF) as usize]
+        ^ T1[(((na0) >> 8) & 0xFF) as usize]
+        ^ T2[(((na7) >> 16) & 0xFF) as usize]
+        ^ T3[(((na6) >> 24) & 0xFF) as usize]
+        ^ T4[(((na5) >> 32) & 0xFF) as usize]
+        ^ T5[(((na4) >> 40) & 0xFF) as usize]
+        ^ T6[(((na3) >> 48) & 0xFF) as usize]
+        ^ T7[(((na2) >> 56) & 0xFF) as usize]
+        ^ hb1;
+    nb2 = T0[((na2) & 0xFF) as usize]
+        ^ T1[(((na1) >> 8) & 0xFF) as usize]
+        ^ T2[(((na0) >> 16) & 0xFF) as usize]
+        ^ T3[(((na7) >> 24) & 0xFF) as usize]
+        ^ T4[(((na6) >> 32) & 0xFF) as usize]
+        ^ T5[(((na5) >> 40) & 0xFF) as usize]
+        ^ T6[(((na4) >> 48) & 0xFF) as usize]
+        ^ T7[(((na3) >> 56) & 0xFF) as usize]
+        ^ hb2;
+    nb3 = T0[((na3) & 0xFF) as usize]
+        ^ T1[(((na2) >> 8) & 0xFF) as usize]
+        ^ T2[(((na1) >> 16) & 0xFF) as usize]
+        ^ T3[(((na0) >> 24) & 0xFF) as usize]
+        ^ T4[(((na7) >> 32) & 0xFF) as usize]
+        ^ T5[(((na6) >> 40) & 0xFF) as usize]
+        ^ T6[(((na5) >> 48) & 0xFF) as usize]
+        ^ T7[(((na4) >> 56) & 0xFF) as usize]
+        ^ hb3;
+    nb4 = T0[((na4) & 0xFF) as usize]
+        ^ T1[(((na3) >> 8) & 0xFF) as usize]
+        ^ T2[(((na2) >> 16) & 0xFF) as usize]
+        ^ T3[(((na1) >> 24) & 0xFF) as usize]
+        ^ T4[(((na0) >> 32) & 0xFF) as usize]
+        ^ T5[(((na7) >> 40) & 0xFF) as usize]
+        ^ T6[(((na6) >> 48) & 0xFF) as usize]
+        ^ T7[(((na5) >> 56) & 0xFF) as usize]
+        ^ hb4;
+    nb5 = T0[((na5) & 0xFF) as usize]
+        ^ T1[(((na4) >> 8) & 0xFF) as usize]
+        ^ T2[(((na3) >> 16) & 0xFF) as usize]
+        ^ T3[(((na2) >> 24) & 0xFF) as usize]
+        ^ T4[(((na1) >> 32) & 0xFF) as usize]
+        ^ T5[(((na0) >> 40) & 0xFF) as usize]
+        ^ T6[(((na7) >> 48) & 0xFF) as usize]
+        ^ T7[(((na6) >> 56) & 0xFF) as usize]
+        ^ hb5;
+    nb6 = T0[((na6) & 0xFF) as usize]
+        ^ T1[(((na5) >> 8) & 0xFF) as usize]
+        ^ T2[(((na4) >> 16) & 0xFF) as usize]
+        ^ T3[(((na3) >> 24) & 0xFF) as usize]
+        ^ T4[(((na2) >> 32) & 0xFF) as usize]
+        ^ T5[(((na1) >> 40) & 0xFF) as usize]
+        ^ T6[(((na0) >> 48) & 0xFF) as usize]
+        ^ T7[(((na7) >> 56) & 0xFF) as usize]
+        ^ hb6;
+    nb7 = T0[((na7) & 0xFF) as usize]
+        ^ T1[(((na6) >> 8) & 0xFF) as usize]
+        ^ T2[(((na5) >> 16) & 0xFF) as usize]
+        ^ T3[(((na4) >> 24) & 0xFF) as usize]
+        ^ T4[(((na3) >> 32) & 0xFF) as usize]
+        ^ T5[(((na2) >> 40) & 0xFF) as usize]
+        ^ T6[(((na1) >> 48) & 0xFF) as usize]
+        ^ T7[(((na0) >> 56) & 0xFF) as usize]
+        ^ hb7;
+    ha0 = T0[((hb0) & 0xFF) as usize]
+        ^ T1[(((hb7) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb6) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb5) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb4) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb3) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb2) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb1) >> 56) & 0xFF) as usize]
+        ^ RC[1];
+    ha1 = T0[((hb1) & 0xFF) as usize]
+        ^ T1[(((hb0) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb7) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb6) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb5) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb4) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb3) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb2) >> 56) & 0xFF) as usize];
+    ha2 = T0[((hb2) & 0xFF) as usize]
+        ^ T1[(((hb1) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb0) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb7) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb6) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb5) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb4) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb3) >> 56) & 0xFF) as usize];
+    ha3 = T0[((hb3) & 0xFF) as usize]
+        ^ T1[(((hb2) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb1) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb0) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb7) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb6) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb5) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb4) >> 56) & 0xFF) as usize];
+    ha4 = T0[((hb4) & 0xFF) as usize]
+        ^ T1[(((hb3) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb2) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb1) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb0) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb7) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb6) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb5) >> 56) & 0xFF) as usize];
+    ha5 = T0[((hb5) & 0xFF) as usize]
+        ^ T1[(((hb4) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb3) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb2) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb1) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb0) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb7) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb6) >> 56) & 0xFF) as usize];
+    ha6 = T0[((hb6) & 0xFF) as usize]
+        ^ T1[(((hb5) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb4) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb3) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb2) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb1) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb0) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb7) >> 56) & 0xFF) as usize];
+    ha7 = T0[((hb7) & 0xFF) as usize]
+        ^ T1[(((hb6) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb5) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb4) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb3) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb2) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb1) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb0) >> 56) & 0xFF) as usize];
+    na0 = T0[((nb0) & 0xFF) as usize]
+        ^ T1[(((nb7) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb6) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb5) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb4) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb3) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb2) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb1) >> 56) & 0xFF) as usize]
+        ^ ha0;
+    na1 = T0[((nb1) & 0xFF) as usize]
+        ^ T1[(((nb0) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb7) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb6) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb5) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb4) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb3) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb2) >> 56) & 0xFF) as usize]
+        ^ ha1;
+    na2 = T0[((nb2) & 0xFF) as usize]
+        ^ T1[(((nb1) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb0) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb7) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb6) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb5) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb4) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb3) >> 56) & 0xFF) as usize]
+        ^ ha2;
+    na3 = T0[((nb3) & 0xFF) as usize]
+        ^ T1[(((nb2) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb1) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb0) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb7) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb6) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb5) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb4) >> 56) & 0xFF) as usize]
+        ^ ha3;
+    na4 = T0[((nb4) & 0xFF) as usize]
+        ^ T1[(((nb3) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb2) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb1) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb0) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb7) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb6) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb5) >> 56) & 0xFF) as usize]
+        ^ ha4;
+    na5 = T0[((nb5) & 0xFF) as usize]
+        ^ T1[(((nb4) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb3) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb2) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb1) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb0) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb7) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb6) >> 56) & 0xFF) as usize]
+        ^ ha5;
+    na6 = T0[((nb6) & 0xFF) as usize]
+        ^ T1[(((nb5) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb4) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb3) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb2) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb1) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb0) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb7) >> 56) & 0xFF) as usize]
+        ^ ha6;
+    na7 = T0[((nb7) & 0xFF) as usize]
+        ^ T1[(((nb6) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb5) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb4) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb3) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb2) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb1) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb0) >> 56) & 0xFF) as usize]
+        ^ ha7;
+    hb0 = T0[((ha0) & 0xFF) as usize]
+        ^ T1[(((ha7) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha6) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha5) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha4) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha3) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha2) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha1) >> 56) & 0xFF) as usize]
+        ^ RC[2];
+    hb1 = T0[((ha1) & 0xFF) as usize]
+        ^ T1[(((ha0) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha7) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha6) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha5) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha4) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha3) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha2) >> 56) & 0xFF) as usize];
+    hb2 = T0[((ha2) & 0xFF) as usize]
+        ^ T1[(((ha1) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha0) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha7) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha6) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha5) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha4) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha3) >> 56) & 0xFF) as usize];
+    hb3 = T0[((ha3) & 0xFF) as usize]
+        ^ T1[(((ha2) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha1) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha0) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha7) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha6) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha5) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha4) >> 56) & 0xFF) as usize];
+    hb4 = T0[((ha4) & 0xFF) as usize]
+        ^ T1[(((ha3) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha2) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha1) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha0) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha7) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha6) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha5) >> 56) & 0xFF) as usize];
+    hb5 = T0[((ha5) & 0xFF) as usize]
+        ^ T1[(((ha4) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha3) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha2) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha1) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha0) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha7) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha6) >> 56) & 0xFF) as usize];
+    hb6 = T0[((ha6) & 0xFF) as usize]
+        ^ T1[(((ha5) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha4) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha3) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha2) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha1) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha0) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha7) >> 56) & 0xFF) as usize];
+    hb7 = T0[((ha7) & 0xFF) as usize]
+        ^ T1[(((ha6) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha5) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha4) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha3) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha2) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha1) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha0) >> 56) & 0xFF) as usize];
+    nb0 = T0[((na0) & 0xFF) as usize]
+        ^ T1[(((na7) >> 8) & 0xFF) as usize]
+        ^ T2[(((na6) >> 16) & 0xFF) as usize]
+        ^ T3[(((na5) >> 24) & 0xFF) as usize]
+        ^ T4[(((na4) >> 32) & 0xFF) as usize]
+        ^ T5[(((na3) >> 40) & 0xFF) as usize]
+        ^ T6[(((na2) >> 48) & 0xFF) as usize]
+        ^ T7[(((na1) >> 56) & 0xFF) as usize]
+        ^ hb0;
+    nb1 = T0[((na1) & 0xFF) as usize]
+        ^ T1[(((na0) >> 8) & 0xFF) as usize]
+        ^ T2[(((na7) >> 16) & 0xFF) as usize]
+        ^ T3[(((na6) >> 24) & 0xFF) as usize]
+        ^ T4[(((na5) >> 32) & 0xFF) as usize]
+        ^ T5[(((na4) >> 40) & 0xFF) as usize]
+        ^ T6[(((na3) >> 48) & 0xFF) as usize]
+        ^ T7[(((na2) >> 56) & 0xFF) as usize]
+        ^ hb1;
+    nb2 = T0[((na2) & 0xFF) as usize]
+        ^ T1[(((na1) >> 8) & 0xFF) as usize]
+        ^ T2[(((na0) >> 16) & 0xFF) as usize]
+        ^ T3[(((na7) >> 24) & 0xFF) as usize]
+        ^ T4[(((na6) >> 32) & 0xFF) as usize]
+        ^ T5[(((na5) >> 40) & 0xFF) as usize]
+        ^ T6[(((na4) >> 48) & 0xFF) as usize]
+        ^ T7[(((na3) >> 56) & 0xFF) as usize]
+        ^ hb2;
+    nb3 = T0[((na3) & 0xFF) as usize]
+        ^ T1[(((na2) >> 8) & 0xFF) as usize]
+        ^ T2[(((na1) >> 16) & 0xFF) as usize]
+        ^ T3[(((na0) >> 24) & 0xFF) as usize]
+        ^ T4[(((na7) >> 32) & 0xFF) as usize]
+        ^ T5[(((na6) >> 40) & 0xFF) as usize]
+        ^ T6[(((na5) >> 48) & 0xFF) as usize]
+        ^ T7[(((na4) >> 56) & 0xFF) as usize]
+        ^ hb3;
+    nb4 = T0[((na4) & 0xFF) as usize]
+        ^ T1[(((na3) >> 8) & 0xFF) as usize]
+        ^ T2[(((na2) >> 16) & 0xFF) as usize]
+        ^ T3[(((na1) >> 24) & 0xFF) as usize]
+        ^ T4[(((na0) >> 32) & 0xFF) as usize]
+        ^ T5[(((na7) >> 40) & 0xFF) as usize]
+        ^ T6[(((na6) >> 48) & 0xFF) as usize]
+        ^ T7[(((na5) >> 56) & 0xFF) as usize]
+        ^ hb4;
+    nb5 = T0[((na5) & 0xFF) as usize]
+        ^ T1[(((na4) >> 8) & 0xFF) as usize]
+        ^ T2[(((na3) >> 16) & 0xFF) as usize]
+        ^ T3[(((na2) >> 24) & 0xFF) as usize]
+        ^ T4[(((na1) >> 32) & 0xFF) as usize]
+        ^ T5[(((na0) >> 40) & 0xFF) as usize]
+        ^ T6[(((na7) >> 48) & 0xFF) as usize]
+        ^ T7[(((na6) >> 56) & 0xFF) as usize]
+        ^ hb5;
+    nb6 = T0[((na6) & 0xFF) as usize]
+        ^ T1[(((na5) >> 8) & 0xFF) as usize]
+        ^ T2[(((na4) >> 16) & 0xFF) as usize]
+        ^ T3[(((na3) >> 24) & 0xFF) as usize]
+        ^ T4[(((na2) >> 32) & 0xFF) as usize]
+        ^ T5[(((na1) >> 40) & 0xFF) as usize]
+        ^ T6[(((na0) >> 48) & 0xFF) as usize]
+        ^ T7[(((na7) >> 56) & 0xFF) as usize]
+        ^ hb6;
+    nb7 = T0[((na7) & 0xFF) as usize]
+        ^ T1[(((na6) >> 8) & 0xFF) as usize]
+        ^ T2[(((na5) >> 16) & 0xFF) as usize]
+        ^ T3[(((na4) >> 24) & 0xFF) as usize]
+        ^ T4[(((na3) >> 32) & 0xFF) as usize]
+        ^ T5[(((na2) >> 40) & 0xFF) as usize]
+        ^ T6[(((na1) >> 48) & 0xFF) as usize]
+        ^ T7[(((na0) >> 56) & 0xFF) as usize]
+        ^ hb7;
+    ha0 = T0[((hb0) & 0xFF) as usize]
+        ^ T1[(((hb7) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb6) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb5) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb4) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb3) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb2) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb1) >> 56) & 0xFF) as usize]
+        ^ RC[3];
+    ha1 = T0[((hb1) & 0xFF) as usize]
+        ^ T1[(((hb0) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb7) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb6) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb5) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb4) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb3) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb2) >> 56) & 0xFF) as usize];
+    ha2 = T0[((hb2) & 0xFF) as usize]
+        ^ T1[(((hb1) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb0) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb7) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb6) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb5) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb4) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb3) >> 56) & 0xFF) as usize];
+    ha3 = T0[((hb3) & 0xFF) as usize]
+        ^ T1[(((hb2) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb1) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb0) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb7) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb6) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb5) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb4) >> 56) & 0xFF) as usize];
+    ha4 = T0[((hb4) & 0xFF) as usize]
+        ^ T1[(((hb3) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb2) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb1) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb0) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb7) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb6) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb5) >> 56) & 0xFF) as usize];
+    ha5 = T0[((hb5) & 0xFF) as usize]
+        ^ T1[(((hb4) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb3) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb2) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb1) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb0) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb7) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb6) >> 56) & 0xFF) as usize];
+    ha6 = T0[((hb6) & 0xFF) as usize]
+        ^ T1[(((hb5) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb4) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb3) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb2) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb1) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb0) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb7) >> 56) & 0xFF) as usize];
+    ha7 = T0[((hb7) & 0xFF) as usize]
+        ^ T1[(((hb6) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb5) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb4) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb3) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb2) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb1) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb0) >> 56) & 0xFF) as usize];
+    na0 = T0[((nb0) & 0xFF) as usize]
+        ^ T1[(((nb7) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb6) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb5) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb4) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb3) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb2) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb1) >> 56) & 0xFF) as usize]
+        ^ ha0;
+    na1 = T0[((nb1) & 0xFF) as usize]
+        ^ T1[(((nb0) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb7) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb6) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb5) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb4) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb3) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb2) >> 56) & 0xFF) as usize]
+        ^ ha1;
+    na2 = T0[((nb2) & 0xFF) as usize]
+        ^ T1[(((nb1) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb0) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb7) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb6) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb5) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb4) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb3) >> 56) & 0xFF) as usize]
+        ^ ha2;
+    na3 = T0[((nb3) & 0xFF) as usize]
+        ^ T1[(((nb2) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb1) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb0) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb7) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb6) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb5) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb4) >> 56) & 0xFF) as usize]
+        ^ ha3;
+    na4 = T0[((nb4) & 0xFF) as usize]
+        ^ T1[(((nb3) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb2) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb1) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb0) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb7) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb6) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb5) >> 56) & 0xFF) as usize]
+        ^ ha4;
+    na5 = T0[((nb5) & 0xFF) as usize]
+        ^ T1[(((nb4) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb3) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb2) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb1) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb0) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb7) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb6) >> 56) & 0xFF) as usize]
+        ^ ha5;
+    na6 = T0[((nb6) & 0xFF) as usize]
+        ^ T1[(((nb5) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb4) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb3) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb2) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb1) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb0) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb7) >> 56) & 0xFF) as usize]
+        ^ ha6;
+    na7 = T0[((nb7) & 0xFF) as usize]
+        ^ T1[(((nb6) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb5) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb4) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb3) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb2) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb1) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb0) >> 56) & 0xFF) as usize]
+        ^ ha7;
+    hb0 = T0[((ha0) & 0xFF) as usize]
+        ^ T1[(((ha7) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha6) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha5) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha4) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha3) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha2) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha1) >> 56) & 0xFF) as usize]
+        ^ RC[4];
+    hb1 = T0[((ha1) & 0xFF) as usize]
+        ^ T1[(((ha0) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha7) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha6) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha5) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha4) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha3) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha2) >> 56) & 0xFF) as usize];
+    hb2 = T0[((ha2) & 0xFF) as usize]
+        ^ T1[(((ha1) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha0) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha7) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha6) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha5) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha4) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha3) >> 56) & 0xFF) as usize];
+    hb3 = T0[((ha3) & 0xFF) as usize]
+        ^ T1[(((ha2) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha1) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha0) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha7) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha6) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha5) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha4) >> 56) & 0xFF) as usize];
+    hb4 = T0[((ha4) & 0xFF) as usize]
+        ^ T1[(((ha3) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha2) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha1) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha0) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha7) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha6) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha5) >> 56) & 0xFF) as usize];
+    hb5 = T0[((ha5) & 0xFF) as usize]
+        ^ T1[(((ha4) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha3) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha2) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha1) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha0) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha7) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha6) >> 56) & 0xFF) as usize];
+    hb6 = T0[((ha6) & 0xFF) as usize]
+        ^ T1[(((ha5) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha4) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha3) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha2) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha1) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha0) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha7) >> 56) & 0xFF) as usize];
+    hb7 = T0[((ha7) & 0xFF) as usize]
+        ^ T1[(((ha6) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha5) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha4) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha3) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha2) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha1) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha0) >> 56) & 0xFF) as usize];
+    nb0 = T0[((na0) & 0xFF) as usize]
+        ^ T1[(((na7) >> 8) & 0xFF) as usize]
+        ^ T2[(((na6) >> 16) & 0xFF) as usize]
+        ^ T3[(((na5) >> 24) & 0xFF) as usize]
+        ^ T4[(((na4) >> 32) & 0xFF) as usize]
+        ^ T5[(((na3) >> 40) & 0xFF) as usize]
+        ^ T6[(((na2) >> 48) & 0xFF) as usize]
+        ^ T7[(((na1) >> 56) & 0xFF) as usize]
+        ^ hb0;
+    nb1 = T0[((na1) & 0xFF) as usize]
+        ^ T1[(((na0) >> 8) & 0xFF) as usize]
+        ^ T2[(((na7) >> 16) & 0xFF) as usize]
+        ^ T3[(((na6) >> 24) & 0xFF) as usize]
+        ^ T4[(((na5) >> 32) & 0xFF) as usize]
+        ^ T5[(((na4) >> 40) & 0xFF) as usize]
+        ^ T6[(((na3) >> 48) & 0xFF) as usize]
+        ^ T7[(((na2) >> 56) & 0xFF) as usize]
+        ^ hb1;
+    nb2 = T0[((na2) & 0xFF) as usize]
+        ^ T1[(((na1) >> 8) & 0xFF) as usize]
+        ^ T2[(((na0) >> 16) & 0xFF) as usize]
+        ^ T3[(((na7) >> 24) & 0xFF) as usize]
+        ^ T4[(((na6) >> 32) & 0xFF) as usize]
+        ^ T5[(((na5) >> 40) & 0xFF) as usize]
+        ^ T6[(((na4) >> 48) & 0xFF) as usize]
+        ^ T7[(((na3) >> 56) & 0xFF) as usize]
+        ^ hb2;
+    nb3 = T0[((na3) & 0xFF) as usize]
+        ^ T1[(((na2) >> 8) & 0xFF) as usize]
+        ^ T2[(((na1) >> 16) & 0xFF) as usize]
+        ^ T3[(((na0) >> 24) & 0xFF) as usize]
+        ^ T4[(((na7) >> 32) & 0xFF) as usize]
+        ^ T5[(((na6) >> 40) & 0xFF) as usize]
+        ^ T6[(((na5) >> 48) & 0xFF) as usize]
+        ^ T7[(((na4) >> 56) & 0xFF) as usize]
+        ^ hb3;
+    nb4 = T0[((na4) & 0xFF) as usize]
+        ^ T1[(((na3) >> 8) & 0xFF) as usize]
+        ^ T2[(((na2) >> 16) & 0xFF) as usize]
+        ^ T3[(((na1) >> 24) & 0xFF) as usize]
+        ^ T4[(((na0) >> 32) & 0xFF) as usize]
+        ^ T5[(((na7) >> 40) & 0xFF) as usize]
+        ^ T6[(((na6) >> 48) & 0xFF) as usize]
+        ^ T7[(((na5) >> 56) & 0xFF) as usize]
+        ^ hb4;
+    nb5 = T0[((na5) & 0xFF) as usize]
+        ^ T1[(((na4) >> 8) & 0xFF) as usize]
+        ^ T2[(((na3) >> 16) & 0xFF) as usize]
+        ^ T3[(((na2) >> 24) & 0xFF) as usize]
+        ^ T4[(((na1) >> 32) & 0xFF) as usize]
+        ^ T5[(((na0) >> 40) & 0xFF) as usize]
+        ^ T6[(((na7) >> 48) & 0xFF) as usize]
+        ^ T7[(((na6) >> 56) & 0xFF) as usize]
+        ^ hb5;
+    nb6 = T0[((na6) & 0xFF) as usize]
+        ^ T1[(((na5) >> 8) & 0xFF) as usize]
+        ^ T2[(((na4) >> 16) & 0xFF) as usize]
+        ^ T3[(((na3) >> 24) & 0xFF) as usize]
+        ^ T4[(((na2) >> 32) & 0xFF) as usize]
+        ^ T5[(((na1) >> 40) & 0xFF) as usize]
+        ^ T6[(((na0) >> 48) & 0xFF) as usize]
+        ^ T7[(((na7) >> 56) & 0xFF) as usize]
+        ^ hb6;
+    nb7 = T0[((na7) & 0xFF) as usize]
+        ^ T1[(((na6) >> 8) & 0xFF) as usize]
+        ^ T2[(((na5) >> 16) & 0xFF) as usize]
+        ^ T3[(((na4) >> 24) & 0xFF) as usize]
+        ^ T4[(((na3) >> 32) & 0xFF) as usize]
+        ^ T5[(((na2) >> 40) & 0xFF) as usize]
+        ^ T6[(((na1) >> 48) & 0xFF) as usize]
+        ^ T7[(((na0) >> 56) & 0xFF) as usize]
+        ^ hb7;
+    ha0 = T0[((hb0) & 0xFF) as usize]
+        ^ T1[(((hb7) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb6) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb5) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb4) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb3) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb2) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb1) >> 56) & 0xFF) as usize]
+        ^ RC[5];
+    ha1 = T0[((hb1) & 0xFF) as usize]
+        ^ T1[(((hb0) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb7) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb6) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb5) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb4) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb3) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb2) >> 56) & 0xFF) as usize];
+    ha2 = T0[((hb2) & 0xFF) as usize]
+        ^ T1[(((hb1) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb0) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb7) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb6) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb5) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb4) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb3) >> 56) & 0xFF) as usize];
+    ha3 = T0[((hb3) & 0xFF) as usize]
+        ^ T1[(((hb2) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb1) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb0) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb7) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb6) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb5) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb4) >> 56) & 0xFF) as usize];
+    ha4 = T0[((hb4) & 0xFF) as usize]
+        ^ T1[(((hb3) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb2) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb1) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb0) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb7) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb6) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb5) >> 56) & 0xFF) as usize];
+    ha5 = T0[((hb5) & 0xFF) as usize]
+        ^ T1[(((hb4) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb3) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb2) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb1) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb0) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb7) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb6) >> 56) & 0xFF) as usize];
+    ha6 = T0[((hb6) & 0xFF) as usize]
+        ^ T1[(((hb5) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb4) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb3) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb2) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb1) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb0) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb7) >> 56) & 0xFF) as usize];
+    ha7 = T0[((hb7) & 0xFF) as usize]
+        ^ T1[(((hb6) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb5) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb4) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb3) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb2) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb1) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb0) >> 56) & 0xFF) as usize];
+    na0 = T0[((nb0) & 0xFF) as usize]
+        ^ T1[(((nb7) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb6) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb5) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb4) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb3) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb2) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb1) >> 56) & 0xFF) as usize]
+        ^ ha0;
+    na1 = T0[((nb1) & 0xFF) as usize]
+        ^ T1[(((nb0) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb7) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb6) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb5) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb4) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb3) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb2) >> 56) & 0xFF) as usize]
+        ^ ha1;
+    na2 = T0[((nb2) & 0xFF) as usize]
+        ^ T1[(((nb1) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb0) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb7) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb6) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb5) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb4) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb3) >> 56) & 0xFF) as usize]
+        ^ ha2;
+    na3 = T0[((nb3) & 0xFF) as usize]
+        ^ T1[(((nb2) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb1) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb0) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb7) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb6) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb5) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb4) >> 56) & 0xFF) as usize]
+        ^ ha3;
+    na4 = T0[((nb4) & 0xFF) as usize]
+        ^ T1[(((nb3) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb2) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb1) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb0) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb7) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb6) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb5) >> 56) & 0xFF) as usize]
+        ^ ha4;
+    na5 = T0[((nb5) & 0xFF) as usize]
+        ^ T1[(((nb4) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb3) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb2) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb1) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb0) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb7) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb6) >> 56) & 0xFF) as usize]
+        ^ ha5;
+    na6 = T0[((nb6) & 0xFF) as usize]
+        ^ T1[(((nb5) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb4) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb3) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb2) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb1) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb0) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb7) >> 56) & 0xFF) as usize]
+        ^ ha6;
+    na7 = T0[((nb7) & 0xFF) as usize]
+        ^ T1[(((nb6) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb5) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb4) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb3) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb2) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb1) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb0) >> 56) & 0xFF) as usize]
+        ^ ha7;
+    hb0 = T0[((ha0) & 0xFF) as usize]
+        ^ T1[(((ha7) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha6) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha5) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha4) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha3) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha2) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha1) >> 56) & 0xFF) as usize]
+        ^ RC[6];
+    hb1 = T0[((ha1) & 0xFF) as usize]
+        ^ T1[(((ha0) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha7) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha6) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha5) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha4) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha3) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha2) >> 56) & 0xFF) as usize];
+    hb2 = T0[((ha2) & 0xFF) as usize]
+        ^ T1[(((ha1) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha0) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha7) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha6) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha5) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha4) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha3) >> 56) & 0xFF) as usize];
+    hb3 = T0[((ha3) & 0xFF) as usize]
+        ^ T1[(((ha2) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha1) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha0) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha7) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha6) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha5) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha4) >> 56) & 0xFF) as usize];
+    hb4 = T0[((ha4) & 0xFF) as usize]
+        ^ T1[(((ha3) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha2) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha1) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha0) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha7) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha6) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha5) >> 56) & 0xFF) as usize];
+    hb5 = T0[((ha5) & 0xFF) as usize]
+        ^ T1[(((ha4) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha3) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha2) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha1) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha0) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha7) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha6) >> 56) & 0xFF) as usize];
+    hb6 = T0[((ha6) & 0xFF) as usize]
+        ^ T1[(((ha5) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha4) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha3) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha2) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha1) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha0) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha7) >> 56) & 0xFF) as usize];
+    hb7 = T0[((ha7) & 0xFF) as usize]
+        ^ T1[(((ha6) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha5) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha4) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha3) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha2) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha1) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha0) >> 56) & 0xFF) as usize];
+    nb0 = T0[((na0) & 0xFF) as usize]
+        ^ T1[(((na7) >> 8) & 0xFF) as usize]
+        ^ T2[(((na6) >> 16) & 0xFF) as usize]
+        ^ T3[(((na5) >> 24) & 0xFF) as usize]
+        ^ T4[(((na4) >> 32) & 0xFF) as usize]
+        ^ T5[(((na3) >> 40) & 0xFF) as usize]
+        ^ T6[(((na2) >> 48) & 0xFF) as usize]
+        ^ T7[(((na1) >> 56) & 0xFF) as usize]
+        ^ hb0;
+    nb1 = T0[((na1) & 0xFF) as usize]
+        ^ T1[(((na0) >> 8) & 0xFF) as usize]
+        ^ T2[(((na7) >> 16) & 0xFF) as usize]
+        ^ T3[(((na6) >> 24) & 0xFF) as usize]
+        ^ T4[(((na5) >> 32) & 0xFF) as usize]
+        ^ T5[(((na4) >> 40) & 0xFF) as usize]
+        ^ T6[(((na3) >> 48) & 0xFF) as usize]
+        ^ T7[(((na2) >> 56) & 0xFF) as usize]
+        ^ hb1;
+    nb2 = T0[((na2) & 0xFF) as usize]
+        ^ T1[(((na1) >> 8) & 0xFF) as usize]
+        ^ T2[(((na0) >> 16) & 0xFF) as usize]
+        ^ T3[(((na7) >> 24) & 0xFF) as usize]
+        ^ T4[(((na6) >> 32) & 0xFF) as usize]
+        ^ T5[(((na5) >> 40) & 0xFF) as usize]
+        ^ T6[(((na4) >> 48) & 0xFF) as usize]
+        ^ T7[(((na3) >> 56) & 0xFF) as usize]
+        ^ hb2;
+    nb3 = T0[((na3) & 0xFF) as usize]
+        ^ T1[(((na2) >> 8) & 0xFF) as usize]
+        ^ T2[(((na1) >> 16) & 0xFF) as usize]
+        ^ T3[(((na0) >> 24) & 0xFF) as usize]
+        ^ T4[(((na7) >> 32) & 0xFF) as usize]
+        ^ T5[(((na6) >> 40) & 0xFF) as usize]
+        ^ T6[(((na5) >> 48) & 0xFF) as usize]
+        ^ T7[(((na4) >> 56) & 0xFF) as usize]
+        ^ hb3;
+    nb4 = T0[((na4) & 0xFF) as usize]
+        ^ T1[(((na3) >> 8) & 0xFF) as usize]
+        ^ T2[(((na2) >> 16) & 0xFF) as usize]
+        ^ T3[(((na1) >> 24) & 0xFF) as usize]
+        ^ T4[(((na0) >> 32) & 0xFF) as usize]
+        ^ T5[(((na7) >> 40) & 0xFF) as usize]
+        ^ T6[(((na6) >> 48) & 0xFF) as usize]
+        ^ T7[(((na5) >> 56) & 0xFF) as usize]
+        ^ hb4;
+    nb5 = T0[((na5) & 0xFF) as usize]
+        ^ T1[(((na4) >> 8) & 0xFF) as usize]
+        ^ T2[(((na3) >> 16) & 0xFF) as usize]
+        ^ T3[(((na2) >> 24) & 0xFF) as usize]
+        ^ T4[(((na1) >> 32) & 0xFF) as usize]
+        ^ T5[(((na0) >> 40) & 0xFF) as usize]
+        ^ T6[(((na7) >> 48) & 0xFF) as usize]
+        ^ T7[(((na6) >> 56) & 0xFF) as usize]
+        ^ hb5;
+    nb6 = T0[((na6) & 0xFF) as usize]
+        ^ T1[(((na5) >> 8) & 0xFF) as usize]
+        ^ T2[(((na4) >> 16) & 0xFF) as usize]
+        ^ T3[(((na3) >> 24) & 0xFF) as usize]
+        ^ T4[(((na2) >> 32) & 0xFF) as usize]
+        ^ T5[(((na1) >> 40) & 0xFF) as usize]
+        ^ T6[(((na0) >> 48) & 0xFF) as usize]
+        ^ T7[(((na7) >> 56) & 0xFF) as usize]
+        ^ hb6;
+    nb7 = T0[((na7) & 0xFF) as usize]
+        ^ T1[(((na6) >> 8) & 0xFF) as usize]
+        ^ T2[(((na5) >> 16) & 0xFF) as usize]
+        ^ T3[(((na4) >> 24) & 0xFF) as usize]
+        ^ T4[(((na3) >> 32) & 0xFF) as usize]
+        ^ T5[(((na2) >> 40) & 0xFF) as usize]
+        ^ T6[(((na1) >> 48) & 0xFF) as usize]
+        ^ T7[(((na0) >> 56) & 0xFF) as usize]
+        ^ hb7;
+    ha0 = T0[((hb0) & 0xFF) as usize]
+        ^ T1[(((hb7) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb6) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb5) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb4) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb3) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb2) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb1) >> 56) & 0xFF) as usize]
+        ^ RC[7];
+    ha1 = T0[((hb1) & 0xFF) as usize]
+        ^ T1[(((hb0) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb7) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb6) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb5) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb4) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb3) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb2) >> 56) & 0xFF) as usize];
+    ha2 = T0[((hb2) & 0xFF) as usize]
+        ^ T1[(((hb1) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb0) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb7) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb6) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb5) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb4) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb3) >> 56) & 0xFF) as usize];
+    ha3 = T0[((hb3) & 0xFF) as usize]
+        ^ T1[(((hb2) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb1) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb0) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb7) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb6) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb5) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb4) >> 56) & 0xFF) as usize];
+    ha4 = T0[((hb4) & 0xFF) as usize]
+        ^ T1[(((hb3) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb2) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb1) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb0) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb7) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb6) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb5) >> 56) & 0xFF) as usize];
+    ha5 = T0[((hb5) & 0xFF) as usize]
+        ^ T1[(((hb4) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb3) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb2) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb1) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb0) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb7) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb6) >> 56) & 0xFF) as usize];
+    ha6 = T0[((hb6) & 0xFF) as usize]
+        ^ T1[(((hb5) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb4) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb3) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb2) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb1) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb0) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb7) >> 56) & 0xFF) as usize];
+    ha7 = T0[((hb7) & 0xFF) as usize]
+        ^ T1[(((hb6) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb5) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb4) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb3) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb2) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb1) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb0) >> 56) & 0xFF) as usize];
+    na0 = T0[((nb0) & 0xFF) as usize]
+        ^ T1[(((nb7) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb6) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb5) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb4) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb3) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb2) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb1) >> 56) & 0xFF) as usize]
+        ^ ha0;
+    na1 = T0[((nb1) & 0xFF) as usize]
+        ^ T1[(((nb0) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb7) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb6) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb5) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb4) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb3) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb2) >> 56) & 0xFF) as usize]
+        ^ ha1;
+    na2 = T0[((nb2) & 0xFF) as usize]
+        ^ T1[(((nb1) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb0) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb7) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb6) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb5) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb4) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb3) >> 56) & 0xFF) as usize]
+        ^ ha2;
+    na3 = T0[((nb3) & 0xFF) as usize]
+        ^ T1[(((nb2) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb1) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb0) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb7) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb6) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb5) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb4) >> 56) & 0xFF) as usize]
+        ^ ha3;
+    na4 = T0[((nb4) & 0xFF) as usize]
+        ^ T1[(((nb3) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb2) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb1) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb0) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb7) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb6) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb5) >> 56) & 0xFF) as usize]
+        ^ ha4;
+    na5 = T0[((nb5) & 0xFF) as usize]
+        ^ T1[(((nb4) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb3) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb2) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb1) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb0) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb7) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb6) >> 56) & 0xFF) as usize]
+        ^ ha5;
+    na6 = T0[((nb6) & 0xFF) as usize]
+        ^ T1[(((nb5) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb4) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb3) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb2) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb1) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb0) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb7) >> 56) & 0xFF) as usize]
+        ^ ha6;
+    na7 = T0[((nb7) & 0xFF) as usize]
+        ^ T1[(((nb6) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb5) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb4) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb3) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb2) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb1) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb0) >> 56) & 0xFF) as usize]
+        ^ ha7;
+    hb0 = T0[((ha0) & 0xFF) as usize]
+        ^ T1[(((ha7) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha6) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha5) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha4) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha3) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha2) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha1) >> 56) & 0xFF) as usize]
+        ^ RC[8];
+    hb1 = T0[((ha1) & 0xFF) as usize]
+        ^ T1[(((ha0) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha7) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha6) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha5) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha4) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha3) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha2) >> 56) & 0xFF) as usize];
+    hb2 = T0[((ha2) & 0xFF) as usize]
+        ^ T1[(((ha1) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha0) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha7) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha6) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha5) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha4) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha3) >> 56) & 0xFF) as usize];
+    hb3 = T0[((ha3) & 0xFF) as usize]
+        ^ T1[(((ha2) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha1) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha0) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha7) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha6) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha5) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha4) >> 56) & 0xFF) as usize];
+    hb4 = T0[((ha4) & 0xFF) as usize]
+        ^ T1[(((ha3) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha2) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha1) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha0) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha7) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha6) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha5) >> 56) & 0xFF) as usize];
+    hb5 = T0[((ha5) & 0xFF) as usize]
+        ^ T1[(((ha4) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha3) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha2) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha1) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha0) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha7) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha6) >> 56) & 0xFF) as usize];
+    hb6 = T0[((ha6) & 0xFF) as usize]
+        ^ T1[(((ha5) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha4) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha3) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha2) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha1) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha0) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha7) >> 56) & 0xFF) as usize];
+    hb7 = T0[((ha7) & 0xFF) as usize]
+        ^ T1[(((ha6) >> 8) & 0xFF) as usize]
+        ^ T2[(((ha5) >> 16) & 0xFF) as usize]
+        ^ T3[(((ha4) >> 24) & 0xFF) as usize]
+        ^ T4[(((ha3) >> 32) & 0xFF) as usize]
+        ^ T5[(((ha2) >> 40) & 0xFF) as usize]
+        ^ T6[(((ha1) >> 48) & 0xFF) as usize]
+        ^ T7[(((ha0) >> 56) & 0xFF) as usize];
+    nb0 = T0[((na0) & 0xFF) as usize]
+        ^ T1[(((na7) >> 8) & 0xFF) as usize]
+        ^ T2[(((na6) >> 16) & 0xFF) as usize]
+        ^ T3[(((na5) >> 24) & 0xFF) as usize]
+        ^ T4[(((na4) >> 32) & 0xFF) as usize]
+        ^ T5[(((na3) >> 40) & 0xFF) as usize]
+        ^ T6[(((na2) >> 48) & 0xFF) as usize]
+        ^ T7[(((na1) >> 56) & 0xFF) as usize]
+        ^ hb0;
+    nb1 = T0[((na1) & 0xFF) as usize]
+        ^ T1[(((na0) >> 8) & 0xFF) as usize]
+        ^ T2[(((na7) >> 16) & 0xFF) as usize]
+        ^ T3[(((na6) >> 24) & 0xFF) as usize]
+        ^ T4[(((na5) >> 32) & 0xFF) as usize]
+        ^ T5[(((na4) >> 40) & 0xFF) as usize]
+        ^ T6[(((na3) >> 48) & 0xFF) as usize]
+        ^ T7[(((na2) >> 56) & 0xFF) as usize]
+        ^ hb1;
+    nb2 = T0[((na2) & 0xFF) as usize]
+        ^ T1[(((na1) >> 8) & 0xFF) as usize]
+        ^ T2[(((na0) >> 16) & 0xFF) as usize]
+        ^ T3[(((na7) >> 24) & 0xFF) as usize]
+        ^ T4[(((na6) >> 32) & 0xFF) as usize]
+        ^ T5[(((na5) >> 40) & 0xFF) as usize]
+        ^ T6[(((na4) >> 48) & 0xFF) as usize]
+        ^ T7[(((na3) >> 56) & 0xFF) as usize]
+        ^ hb2;
+    nb3 = T0[((na3) & 0xFF) as usize]
+        ^ T1[(((na2) >> 8) & 0xFF) as usize]
+        ^ T2[(((na1) >> 16) & 0xFF) as usize]
+        ^ T3[(((na0) >> 24) & 0xFF) as usize]
+        ^ T4[(((na7) >> 32) & 0xFF) as usize]
+        ^ T5[(((na6) >> 40) & 0xFF) as usize]
+        ^ T6[(((na5) >> 48) & 0xFF) as usize]
+        ^ T7[(((na4) >> 56) & 0xFF) as usize]
+        ^ hb3;
+    nb4 = T0[((na4) & 0xFF) as usize]
+        ^ T1[(((na3) >> 8) & 0xFF) as usize]
+        ^ T2[(((na2) >> 16) & 0xFF) as usize]
+        ^ T3[(((na1) >> 24) & 0xFF) as usize]
+        ^ T4[(((na0) >> 32) & 0xFF) as usize]
+        ^ T5[(((na7) >> 40) & 0xFF) as usize]
+        ^ T6[(((na6) >> 48) & 0xFF) as usize]
+        ^ T7[(((na5) >> 56) & 0xFF) as usize]
+        ^ hb4;
+    nb5 = T0[((na5) & 0xFF) as usize]
+        ^ T1[(((na4) >> 8) & 0xFF) as usize]
+        ^ T2[(((na3) >> 16) & 0xFF) as usize]
+        ^ T3[(((na2) >> 24) & 0xFF) as usize]
+        ^ T4[(((na1) >> 32) & 0xFF) as usize]
+        ^ T5[(((na0) >> 40) & 0xFF) as usize]
+        ^ T6[(((na7) >> 48) & 0xFF) as usize]
+        ^ T7[(((na6) >> 56) & 0xFF) as usize]
+        ^ hb5;
+    nb6 = T0[((na6) & 0xFF) as usize]
+        ^ T1[(((na5) >> 8) & 0xFF) as usize]
+        ^ T2[(((na4) >> 16) & 0xFF) as usize]
+        ^ T3[(((na3) >> 24) & 0xFF) as usize]
+        ^ T4[(((na2) >> 32) & 0xFF) as usize]
+        ^ T5[(((na1) >> 40) & 0xFF) as usize]
+        ^ T6[(((na0) >> 48) & 0xFF) as usize]
+        ^ T7[(((na7) >> 56) & 0xFF) as usize]
+        ^ hb6;
+    nb7 = T0[((na7) & 0xFF) as usize]
+        ^ T1[(((na6) >> 8) & 0xFF) as usize]
+        ^ T2[(((na5) >> 16) & 0xFF) as usize]
+        ^ T3[(((na4) >> 24) & 0xFF) as usize]
+        ^ T4[(((na3) >> 32) & 0xFF) as usize]
+        ^ T5[(((na2) >> 40) & 0xFF) as usize]
+        ^ T6[(((na1) >> 48) & 0xFF) as usize]
+        ^ T7[(((na0) >> 56) & 0xFF) as usize]
+        ^ hb7;
+    ha0 = T0[((hb0) & 0xFF) as usize]
+        ^ T1[(((hb7) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb6) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb5) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb4) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb3) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb2) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb1) >> 56) & 0xFF) as usize]
+        ^ RC[9];
+    ha1 = T0[((hb1) & 0xFF) as usize]
+        ^ T1[(((hb0) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb7) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb6) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb5) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb4) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb3) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb2) >> 56) & 0xFF) as usize];
+    ha2 = T0[((hb2) & 0xFF) as usize]
+        ^ T1[(((hb1) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb0) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb7) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb6) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb5) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb4) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb3) >> 56) & 0xFF) as usize];
+    ha3 = T0[((hb3) & 0xFF) as usize]
+        ^ T1[(((hb2) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb1) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb0) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb7) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb6) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb5) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb4) >> 56) & 0xFF) as usize];
+    ha4 = T0[((hb4) & 0xFF) as usize]
+        ^ T1[(((hb3) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb2) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb1) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb0) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb7) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb6) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb5) >> 56) & 0xFF) as usize];
+    ha5 = T0[((hb5) & 0xFF) as usize]
+        ^ T1[(((hb4) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb3) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb2) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb1) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb0) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb7) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb6) >> 56) & 0xFF) as usize];
+    ha6 = T0[((hb6) & 0xFF) as usize]
+        ^ T1[(((hb5) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb4) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb3) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb2) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb1) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb0) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb7) >> 56) & 0xFF) as usize];
+    ha7 = T0[((hb7) & 0xFF) as usize]
+        ^ T1[(((hb6) >> 8) & 0xFF) as usize]
+        ^ T2[(((hb5) >> 16) & 0xFF) as usize]
+        ^ T3[(((hb4) >> 24) & 0xFF) as usize]
+        ^ T4[(((hb3) >> 32) & 0xFF) as usize]
+        ^ T5[(((hb2) >> 40) & 0xFF) as usize]
+        ^ T6[(((hb1) >> 48) & 0xFF) as usize]
+        ^ T7[(((hb0) >> 56) & 0xFF) as usize];
+    na0 = T0[((nb0) & 0xFF) as usize]
+        ^ T1[(((nb7) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb6) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb5) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb4) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb3) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb2) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb1) >> 56) & 0xFF) as usize]
+        ^ ha0;
+    na1 = T0[((nb1) & 0xFF) as usize]
+        ^ T1[(((nb0) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb7) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb6) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb5) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb4) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb3) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb2) >> 56) & 0xFF) as usize]
+        ^ ha1;
+    na2 = T0[((nb2) & 0xFF) as usize]
+        ^ T1[(((nb1) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb0) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb7) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb6) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb5) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb4) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb3) >> 56) & 0xFF) as usize]
+        ^ ha2;
+    na3 = T0[((nb3) & 0xFF) as usize]
+        ^ T1[(((nb2) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb1) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb0) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb7) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb6) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb5) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb4) >> 56) & 0xFF) as usize]
+        ^ ha3;
+    na4 = T0[((nb4) & 0xFF) as usize]
+        ^ T1[(((nb3) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb2) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb1) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb0) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb7) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb6) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb5) >> 56) & 0xFF) as usize]
+        ^ ha4;
+    na5 = T0[((nb5) & 0xFF) as usize]
+        ^ T1[(((nb4) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb3) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb2) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb1) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb0) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb7) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb6) >> 56) & 0xFF) as usize]
+        ^ ha5;
+    na6 = T0[((nb6) & 0xFF) as usize]
+        ^ T1[(((nb5) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb4) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb3) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb2) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb1) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb0) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb7) >> 56) & 0xFF) as usize]
+        ^ ha6;
+    na7 = T0[((nb7) & 0xFF) as usize]
+        ^ T1[(((nb6) >> 8) & 0xFF) as usize]
+        ^ T2[(((nb5) >> 16) & 0xFF) as usize]
+        ^ T3[(((nb4) >> 24) & 0xFF) as usize]
+        ^ T4[(((nb3) >> 32) & 0xFF) as usize]
+        ^ T5[(((nb2) >> 40) & 0xFF) as usize]
+        ^ T6[(((nb1) >> 48) & 0xFF) as usize]
+        ^ T7[(((nb0) >> 56) & 0xFF) as usize]
+        ^ ha7;
     // UPDATE_STATE: the last round pair (i=9) leaves the key schedule in ha
     // and the final n in na.
     state[0] ^= na0 ^ sn0;
@@ -2318,6 +3559,3 @@ pub fn hash64(msg: &[u8; 32]) -> [u8; 64] {
     }
     dst
 }
-
-
-

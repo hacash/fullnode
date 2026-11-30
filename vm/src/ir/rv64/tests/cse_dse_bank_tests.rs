@@ -6,8 +6,8 @@
 //!        live inside `store_is_dead`), the bank write's shadow/flag/mv
 //!        attachments — and the fault-free literal materializations —
 //!        die with it, while every fault-bearing expression evaluates in
-//!        full (survey/encoding-regalloc.md §E7: flag 读面全经 GET/XOP/
-//!        XLG 记入时间线, dyn_w shadow 读面前置 GET 同为 Read 事件).
+//!        full (survey/encoding-regalloc.md §E7: flag reads all enter the timeline via GET/XOP/
+//!        XLG, and the GET preceding a dyn_w shadow read is likewise a Read event).
 //! C12 — bytes-literal descriptor CSE (survey/eval-stmt-list.md §C12): a
 //!        repeat materialization of the same pool label into exactly the
 //!        still-live register pair re-issues the descriptor as Refs
@@ -25,8 +25,8 @@
 //! DSE/fresh-materialization faces, so the length relations hold in
 //! every mode unless stated otherwise.
 
-use super::helpers::{compile_with_input, run_input_mode};
 use super::super::*;
+use super::helpers::{compile_with_input, run_input_mode};
 
 const MODES: [Rv64Mode; 3] = [Rv64Mode::Im, Rv64Mode::Imc, Rv64Mode::ImcRemap];
 
@@ -39,15 +39,15 @@ const LIT_Z: &str = "k_9876543210xyz";
 
 fn code_len_mode(body: &str, mode: Rv64Mode) -> usize {
     let (ir, _) = compile_with_input(body);
-    let lo = lower_body_mode(&ir, true, mode)
-        .unwrap_or_else(|e| panic!("lower failed ({mode:?}): {e}"));
+    let lo =
+        lower_body_mode(&ir, true, mode).unwrap_or_else(|e| panic!("lower failed ({mode:?}): {e}"));
     lo.code.len()
 }
 
 fn pool_len_mode(body: &str, mode: Rv64Mode) -> usize {
     let (ir, _) = compile_with_input(body);
-    let lo = lower_body_mode(&ir, true, mode)
-        .unwrap_or_else(|e| panic!("lower failed ({mode:?}): {e}"));
+    let lo =
+        lower_body_mode(&ir, true, mode).unwrap_or_else(|e| panic!("lower failed ({mode:?}): {e}"));
     lo.pool.len()
 }
 
@@ -103,8 +103,7 @@ fn eq(a: usize, b: usize) -> bool {
 /// the store decision — so only the bank mode pins the zero.
 #[test]
 fn c13_loop_tail_dead_bind_emits_zero_bytes() {
-    let body =
-        "var i = 0u64\nvar n = 3u64\nwhile n > 0u64 { i = i + 1u64; n = n - 1u64 }\ni = 9\nreturn 7u64 as bytes";
+    let body = "var i = 0u64\nvar n = 3u64\nwhile n > 0u64 { i = i + 1u64; n = n - 1u64 }\ni = 9\nreturn 7u64 as bytes";
     let (ir, _) = compile_with_input(body);
     let (_, dbg) = lower_body_mode_arena_dbg(&ir, true, Rv64Mode::ImcRemap, ARENA_SIZE_MAX)
         .unwrap_or_else(|e| panic!("lower failed: {e}"));
@@ -141,11 +140,15 @@ fn c13_live_tail_costs_more_than_dead_tail() {
 /// shorter (bind fully elided).
 #[test]
 fn c13_backedge_cond_read_keeps_body_bind() {
-    let exempt =
-        "var c = 0u64\nvar n = 3u64\nwhile c == 0u64 && n > 0u64 { c = 1u64; n = n - 1u64 }\nreturn 7u64 as bytes";
-    let dead =
-        "var c = 0u64\nvar n = 3u64\nwhile n > 0u64 { c = 1u64; n = n - 1u64 }\nreturn 7u64 as bytes";
-    assert_len_rel(exempt, dead, gt, ">", "cond-read bind kept, unread bind elided");
+    let exempt = "var c = 0u64\nvar n = 3u64\nwhile c == 0u64 && n > 0u64 { c = 1u64; n = n - 1u64 }\nreturn 7u64 as bytes";
+    let dead = "var c = 0u64\nvar n = 3u64\nwhile n > 0u64 { c = 1u64; n = n - 1u64 }\nreturn 7u64 as bytes";
+    assert_len_rel(
+        exempt,
+        dead,
+        gt,
+        ">",
+        "cond-read bind kept, unread bind elided",
+    );
     // Termination IS the behavioral face: had the exempt body's bind been
     // elided, `c` would stay 0 and the loop would never exit.
     assert_ok_u64(exempt, 7, "exempt body terminates (store fired)");
@@ -173,7 +176,13 @@ fn c13_xop_dead_write_sheds_shadow_grow() {
 fn c13_maxmin_dead_write_sheds_shadow_grow() {
     let dead = "var a = 2u8\nif a < 5u32 { a = 5u32 }\nreturn 7u64 as bytes";
     let live = "var a = 2u8\nif a < 5u32 { a = 5u32 }\nreturn (a + 7u64) as bytes";
-    assert_len_rel(dead, live, lt, "<", "dead max/min cheaper than live max/min");
+    assert_len_rel(
+        dead,
+        live,
+        lt,
+        "<",
+        "dead max/min cheaper than live max/min",
+    );
     assert_ok_u64(dead, 7, "dead max/min result");
     assert_ok_u64(live, 12, "live max/min result (max(2, 5) + 7)");
 }
@@ -189,13 +198,15 @@ fn c13_maxmin_dead_write_sheds_shadow_grow() {
 /// distinct literal) is the pre-existing face C12 builds on.
 #[test]
 fn c12_rebind_same_label_hits() {
-    let hit = format!(
-        "var a = \"{LIT_X}\"\na = \"{LIT_X}\"\nreturn size(a) as bytes"
+    let hit = format!("var a = \"{LIT_X}\"\na = \"{LIT_X}\"\nreturn size(a) as bytes");
+    let diff = format!("var a = \"{LIT_X}\"\na = \"{LIT_Z}\"\nreturn size(a) as bytes");
+    assert_len_rel(
+        &hit,
+        &diff,
+        lt,
+        "<",
+        "rebind hit cheaper than fresh literal",
     );
-    let diff = format!(
-        "var a = \"{LIT_X}\"\na = \"{LIT_Z}\"\nreturn size(a) as bytes"
-    );
-    assert_len_rel(&hit, &diff, lt, "<", "rebind hit cheaper than fresh literal");
     assert_ok_u16(&hit, 15, "rebind hit result");
     assert_ok_u16(&diff, 15, "rebind diff result");
     // pool: the hit body dedups both binds onto ONE entry.
@@ -219,7 +230,13 @@ fn c12_bank_path_rebind_hits_under_loop_carried() {
     let diff = format!(
         "var a = \"{LIT_X}\"\nvar n = 3u64\nwhile size(a) == 15u64 && n > 0u64 {{ a = \"{LIT_X}\"; a = \"{LIT_Z}\"; n = n - 1u64 }}\nreturn size(a) as bytes"
     );
-    assert_len_rel(&hit, &diff, lt, "<", "bank rebind hit cheaper than fresh literal");
+    assert_len_rel(
+        &hit,
+        &diff,
+        lt,
+        "<",
+        "bank rebind hit cheaper than fresh literal",
+    );
     assert_ok_u16(&hit, 15, "bank rebind hit result");
     assert_ok_u16(&diff, 15, "bank rebind diff result");
 }
@@ -232,12 +249,10 @@ fn c12_bank_path_rebind_hits_under_loop_carried() {
 /// twin); pinning that asymmetry pins the hit rule (same pair only).
 #[test]
 fn c12_multi_site_frame_hit_bank_miss() {
-    let hit = format!(
-        "var a = \"{LIT_X}\"\nvar b = \"{LIT_X}\"\nreturn (size(a) + size(b)) as bytes"
-    );
-    let diff = format!(
-        "var a = \"{LIT_X}\"\nvar b = \"{LIT_Z}\"\nreturn (size(a) + size(b)) as bytes"
-    );
+    let hit =
+        format!("var a = \"{LIT_X}\"\nvar b = \"{LIT_X}\"\nreturn (size(a) + size(b)) as bytes");
+    let diff =
+        format!("var a = \"{LIT_X}\"\nvar b = \"{LIT_Z}\"\nreturn (size(a) + size(b)) as bytes");
     // Im / Imc: frame eval path, same depth 0 → hit.
     for mode in [Rv64Mode::Im, Rv64Mode::Imc] {
         let (lh, ld) = (code_len_mode(&hit, mode), code_len_mode(&diff, mode));

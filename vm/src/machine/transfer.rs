@@ -18,6 +18,8 @@ struct TransferCall {
 }
 
 impl NativeVm {
+    // P1 exception (clippy::too_many_arguments): VM machine-layer interface (consensus-facing); keeps call sites unchanged
+    #[allow(clippy::too_many_arguments)]
     fn p2sh_call_raw(
         &mut self,
         ctx: &mut dyn Context,
@@ -76,7 +78,7 @@ impl NativeVm {
             vm.p2sh_call_raw(
                 ctx,
                 code_conf.code_type(),
-                codes.into(),
+                codes,
                 context_addr,
                 libs.into(),
                 intent_scope,
@@ -276,14 +278,13 @@ fn verify_p2sh_entry_inputs(
 ) -> Ret<()> {
     let hei = ctx.env().block.height;
     let (gst, cap) = peek_vm_runtime_limits(ctx, hei);
-    let witness = BytesW2::from(extract_p2sh_witness(param)?).map_err(sys::Error::from)?;
+    let witness = BytesW2::from(extract_p2sh_witness(param)?)?;
     let lib_list = ContractAddrListW1::from(
         libs.iter()
             .map(|addr| ContractAddress::from_addr(*addr))
             .collect::<Ret<Vec<_>>>()?,
-    )
-    .map_err(sys::Error::from)?;
-    let lockbox = BytesW2::from(codes.to_vec()).map_err(sys::Error::from)?;
+    )?;
+    let lockbox = BytesW2::from(codes.to_vec())?;
     P2SHScriptProve::verify_unlock_inputs(
         hei,
         &gst,

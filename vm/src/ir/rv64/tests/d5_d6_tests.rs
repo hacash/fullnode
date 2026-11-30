@@ -28,8 +28,14 @@ fn lower_heap(body: &str, mode: Rv64Mode) -> Rv64Lowered {
     // the default arena (12 KiB) fits the 64 KiB pack envelope with the
     // run_e2e io ceilings; the heap block itself lives in the S0 frame
     // window, not the arena
-    lower_body_mode_arena_heap(&ir, false, mode, ARENA_SIZE, SpaceCap::new(0).heap_grow_segment)
-        .unwrap_or_else(|e| panic!("rv64 lowering failed (mode {mode:?}): {e}\nbody:\n{body}"))
+    lower_body_mode_arena_heap(
+        &ir,
+        false,
+        mode,
+        ARENA_SIZE,
+        SpaceCap::new(0).heap_grow_segment,
+    )
+    .unwrap_or_else(|e| panic!("rv64 lowering failed (mode {mode:?}): {e}\nbody:\n{body}"))
 }
 
 /// Run a heap body through the packed-container consensus interpreter.
@@ -38,11 +44,24 @@ fn run_heap_mode(body: &str, mode: Rv64Mode) -> Vec<u8> {
     let cap = SpaceCap::new(0);
     let container = match mode {
         Rv64Mode::Im => lo.pack_segments(&cap, 64, 5120, 1280),
-        _ => lo.pack_segments_profile(&cap, 64, 5120, 1280, crate::calc::container::CALC_PROFILE_RV64IMC),
+        _ => lo.pack_segments_profile(
+            &cap,
+            64,
+            5120,
+            1280,
+            crate::calc::container::CALC_PROFILE_RV64IMC,
+        ),
     }
     .unwrap_or_else(|e| panic!("pack failed (mode {mode:?}): {e}"));
     let fno = CalcFnObj::build_v1(container).unwrap();
-    let exec = fno.run(&[], CalcRunLimits { cycles: 50_000_000, resource: -1, deadline: None });
+    let exec = fno.run(
+        &[],
+        CalcRunLimits {
+            cycles: 50_000_000,
+            resource: -1,
+            deadline: None,
+        },
+    );
     match exec.result {
         Ok(out) => out,
         Err(e) => panic!("kernel aborted: {e:?} exit={}", exec.exit_code),
@@ -99,7 +118,11 @@ fn d5_heap_zeroed_block_reads_back_golden() {
             let end = seg as usize * 256;
             let body = format!("heap_grow({seg})\nreturn heap_read({}, 8)", end - 8);
             let out = run_heap_mode(&body, mode);
-            assert_eq!(out, vec![0u8; 8], "mode {mode:?} seg {seg}: zero-fill far end");
+            assert_eq!(
+                out,
+                vec![0u8; 8],
+                "mode {mode:?} seg {seg}: zero-fill far end"
+            );
         }
         // a U8 write just before the far end, read back across the word
         // boundary: 4 zero bytes, the written byte, 3 more zeros
@@ -144,7 +167,11 @@ fn d6_continue_tail_is_byte_identical_to_normal_tail() {
         let out = run_e2e_mode(normal, &[], mode);
         assert_eq!(out, 3u64.to_be_bytes(), "mode {mode:?}: normal form result");
         let out = run_e2e_mode(cont, &[], mode);
-        assert_eq!(out, 3u64.to_be_bytes(), "mode {mode:?}: continue form result");
+        assert_eq!(
+            out,
+            3u64.to_be_bytes(),
+            "mode {mode:?}: continue form result"
+        );
     }
 }
 
@@ -198,7 +225,11 @@ fn d6_return_tail_drops_the_dead_backedge() {
         let out = run_e2e_mode(ret, &[], mode);
         assert_eq!(out, 1u64.to_be_bytes(), "mode {mode:?}: return-tail result");
         let out = run_e2e_mode(guarded, &[], mode);
-        assert_eq!(out, 1u64.to_be_bytes(), "mode {mode:?}: guarded-return result");
+        assert_eq!(
+            out,
+            1u64.to_be_bytes(),
+            "mode {mode:?}: guarded-return result"
+        );
     }
 }
 
@@ -209,10 +240,22 @@ fn d6_unreachable_backedge_predicate_four_tails() {
     // verdict on the four tail shapes straight on the compiled IR.
     let cases: [(&str, bool); 5] = [
         ("var i = 0u64\nwhile i < 3u64 {\n    i += 1u64\n}", false),
-        ("var i = 0u64\nwhile i < 3u64 {\n    i += 1u64\n    break\n}", true),
-        ("var i = 0u64\nwhile i < 3u64 {\n    i += 1u64\n    continue\n}", true),
-        ("var i = 0u64\nwhile i < 3u64 {\n    i += 1u64\n    return i as bytes\n}", true),
-        ("var i = 0u64\nwhile i < 3u64 {\n    i += 1u64\n    throw 7u64\n}", true),
+        (
+            "var i = 0u64\nwhile i < 3u64 {\n    i += 1u64\n    break\n}",
+            true,
+        ),
+        (
+            "var i = 0u64\nwhile i < 3u64 {\n    i += 1u64\n    continue\n}",
+            true,
+        ),
+        (
+            "var i = 0u64\nwhile i < 3u64 {\n    i += 1u64\n    return i as bytes\n}",
+            true,
+        ),
+        (
+            "var i = 0u64\nwhile i < 3u64 {\n    i += 1u64\n    throw 7u64\n}",
+            true,
+        ),
     ];
     for (src, want) in cases {
         let (ir, _) = compile(src);

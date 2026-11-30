@@ -73,13 +73,13 @@ pub fn open_state(eng: &ChainEngine, status: StateStatus) -> sys::Rerr {
             .consensus
             .genesis_state_needs_rebuild(state.as_ref(), root_height)?;
     let tip = resolve_available_cursor(eng)?;
-    if let StateStatus::Ready(status) = &status {
-        if status.latest_height > tip {
-            return Err(validate_fault(format!(
-                "state root height {} is above the block available cursor {}",
-                status.latest_height, tip
-            )));
-        }
+    if let StateStatus::Ready(status) = &status
+        && status.latest_height > tip
+    {
+        return Err(validate_fault(format!(
+            "state root height {} is above the block available cursor {}",
+            status.latest_height, tip
+        )));
     }
     if rebuild {
         init_genesis_state(eng).map_err(|e| {
@@ -170,9 +170,11 @@ fn replay(eng: &ChainEngine, from: u64, to: u64, origin: PkgOrigin) -> sys::Rerr
         from,
         to,
     ));
-    let mut opts = PipelineOptions::default();
-    opts.origin = origin;
-    opts.progress_sink = Some(Arc::new(ReplayProgress::new(origin, from, to)));
+    let opts = PipelineOptions {
+        origin,
+        progress_sink: Some(Arc::new(ReplayProgress::new(origin, from, to))),
+        ..Default::default()
+    };
     crate::sync::run_replay_locked(eng, source, from, to, opts)
         .map_err(|e| replay_fault(format!("canonical replay [{}..{}]: {}", from, to, e)))?;
 
@@ -287,9 +289,9 @@ fn replay_side(eng: &ChainEngine, hashes: &[Hash]) -> sys::Ret<()> {
         let Some((_, _, fork_choice)) = crate::apply::resolve_fork_choice(eng, &pkg)? else {
             return errf!("block {:?}: parent is not in the recovered tree", hash);
         };
-        let Some((chunk, _parent, _root_pin)) = eng
-            .tree
-            .begin_block_execution_pinned(&prev_hash, pkg.block_ref(), fork_choice)?
+        let Some((chunk, _parent, _root_pin)) =
+            eng.tree
+                .begin_block_execution_pinned(&prev_hash, pkg.block_ref(), fork_choice)?
         else {
             return errf!("block {:?}: parent is not in the recovered tree", hash);
         };

@@ -214,15 +214,14 @@ impl Value {
 
     pub fn check_func_argv(&self) -> VmrtErr {
         check_func_boundary(self, CastBeFnArgvFail)?;
-        if let Tuple(tuple) = self {
-            if tuple.len() > crate::MAX_FUNC_PARAM_LEN {
+        if let Tuple(tuple) = self
+            && tuple.len() > crate::MAX_FUNC_PARAM_LEN {
                 return itr_err_fmt!(
                     CastBeFnArgvFail,
                     "func argv length cannot more than {}",
                     crate::MAX_FUNC_PARAM_LEN
                 );
             }
-        }
         Ok(())
     }
 
@@ -232,15 +231,14 @@ impl Value {
 
     pub fn check_vm_boundary_argv(&self) -> VmrtErr {
         check_vm_boundary(self, CastBeFnArgvFail)?;
-        if let Tuple(tuple) = self {
-            if tuple.len() > crate::MAX_FUNC_PARAM_LEN {
+        if let Tuple(tuple) = self
+            && tuple.len() > crate::MAX_FUNC_PARAM_LEN {
                 return itr_err_fmt!(
                     CastBeFnArgvFail,
                     "func argv length cannot more than {}",
                     crate::MAX_FUNC_PARAM_LEN
                 );
             }
-        }
         Ok(())
     }
 

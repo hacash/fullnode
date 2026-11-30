@@ -90,7 +90,9 @@ impl TxRejectReason {
             }
             TxRejectReason::FeeTooLow { got, min } => format!(
                 "The transaction fee purity {} (unit {}) is too low, the node minimum configuration is {}.",
-                got, crate::FEE_PRICING_UNIT, min
+                got,
+                crate::FEE_PRICING_UNIT,
+                min
             ),
             TxRejectReason::MempoolForbidden => {
                 "transaction type is forbidden in mempool".to_owned()

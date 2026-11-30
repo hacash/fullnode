@@ -25,7 +25,7 @@ macro_rules! define_func_codes {
 
         pub fn irnode(self, irnodes: crate::IRNodeArray) -> Ret<Self> {
             // Store raw block content (without IRBLOCK/IRBLOCKR wrapper)
-            let ircodes = drop_irblock_wrap(irnodes.serialize())?;
+            let ircodes = drop_irblock_wrap(irnodes.serialize()?)?;
             self.ircode(ircodes)
         }
 
@@ -55,8 +55,10 @@ pub struct Abst {
 #[allow(dead_code)]
 impl Abst {
     pub fn new(fnsg: AbstCall) -> Self {
-        let mut func = ContractAbstCall::default();
-        func.sign = Fixed1::from([fnsg.uint()]);
+        let func = ContractAbstCall {
+            sign: Fixed1::from([fnsg.uint()]),
+            ..Default::default()
+        };
         Self { func }
     }
 
@@ -77,8 +79,10 @@ impl Func {
         if c0.is_ascii_uppercase() {
             return errf!("userfunc name '{}' cannot start with uppercase", fname);
         }
-        let mut func = ContractUserFunc::default();
-        func.sign = Fixed4::from(calc_func_sign(fname));
+        let func = ContractUserFunc {
+            sign: Fixed4::from(calc_func_sign(fname)),
+            ..Default::default()
+        };
         Ok(Self { func })
     }
 
@@ -93,6 +97,18 @@ impl Func {
     pub fn types(mut self, ret: Option<ValueTy>, params: Vec<ValueTy>) -> Self {
         self.func.pmdf = FuncArgvTypes::from_types(ret, params).unwrap();
         self
+    }
+
+    pub fn lockbox_bytes(&self) -> Vec<u8> {
+        self.func.code_stuff.data.to_vec()
+    }
+
+    pub fn codeconf_raw(&self) -> u8 {
+        self.func.code_stuff.conf.uint()
+    }
+
+    pub fn into_inner(self) -> ContractUserFunc {
+        self.func
     }
 
     /// Attach a packed calc container, admitted against the L1 default
@@ -145,20 +161,27 @@ impl Func {
 
     /// Pack a bare-metal RISC-V ELF into a calc container, admitted against
     /// the L1 default `SpaceCap`.
-    pub fn rv64im_elf(self, elf: &[u8], mem_kib: u32, input_max: u16, output_max: u16) -> Ret<Self> {
-        self.rv64im_elf_with_cap(elf, mem_kib, input_max, output_max, &crate::rt::SpaceCap::new(0))
+    pub fn rv64im_elf(
+        self,
+        elf: &[u8],
+        mem_kib: u32,
+        input_max: u16,
+        output_max: u16,
+    ) -> Ret<Self> {
+        self.rv64im_elf_with_cap(
+            elf,
+            mem_kib,
+            input_max,
+            output_max,
+            &crate::rt::SpaceCap::new(0),
+        )
     }
 
     /// [`Self::rv64im_elf`] with the smallest `mem_kib` that fits the
     /// image, the guard, the minimum stack and the declared IO regions. Pack
     /// tools use this so callers are not charged for memory the kernel never
     /// touches.
-    pub fn rv64im_elf_min_mem(
-        self,
-        elf: &[u8],
-        input_max: u16,
-        output_max: u16,
-    ) -> Ret<Self> {
+    pub fn rv64im_elf_min_mem(self, elf: &[u8], input_max: u16, output_max: u16) -> Ret<Self> {
         self.rv64im_elf_min_mem_with_cap(elf, input_max, output_max, &crate::rt::SpaceCap::new(0))
     }
 
@@ -208,6 +231,12 @@ impl Func {
 pub struct Contract {
     argv: BytesW2,
     ctrt: ContractSto,
+}
+
+impl Default for Contract {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Contract {

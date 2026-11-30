@@ -157,7 +157,7 @@ pub fn verify_review(
             "review does not match this transaction body",
             crate::json::obj(vec![
                 crate::json::kv("expected", crate::json::q(&review.unsigned_body_hash)),
-                crate::json::kv("actual", crate::json::q(&unsigned_body_hash)),
+                crate::json::kv("actual", crate::json::q(unsigned_body_hash)),
             ]),
         ));
     }
@@ -171,19 +171,18 @@ pub fn verify_review(
             ]),
         ));
     }
-    if let Some(signer) = signer {
-        if let Some(bound_signer) = &review.signer_address {
-            if bound_signer != &signer.to_readable() {
-                return Err(SdkError::with_detail(
-                    SdkErrorCode::ReviewBindingMismatch,
-                    "review was bound to a different signer",
-                    crate::json::obj(vec![
-                        crate::json::kv("expected", crate::json::q(&bound_signer)),
-                        crate::json::kv("actual", crate::json::q(&signer.to_readable())),
-                    ]),
-                ));
-            }
-        }
+    if let Some(signer) = signer
+        && let Some(bound_signer) = &review.signer_address
+        && bound_signer != &signer.to_readable()
+    {
+        return Err(SdkError::with_detail(
+            SdkErrorCode::ReviewBindingMismatch,
+            "review was bound to a different signer",
+            crate::json::obj(vec![
+                crate::json::kv("expected", crate::json::q(bound_signer)),
+                crate::json::kv("actual", crate::json::q(&signer.to_readable())),
+            ]),
+        ));
     }
     let binding = crate::inspect::review_binding_of(review, unsigned_body_hash, tx, profile);
     if binding != review.review_binding {
@@ -323,7 +322,7 @@ fn verify_attach_context(
                     "expected",
                     crate::json::q(request.body_hash.as_deref().unwrap_or("")),
                 ),
-                crate::json::kv("actual", crate::json::q(&unsigned_body_hash)),
+                crate::json::kv("actual", crate::json::q(unsigned_body_hash)),
             ]),
         ));
     }
@@ -438,7 +437,7 @@ fn attach_signature_inner(
     // Mechanical insert via `insert_attached_sign` (same-key replacement, no digest check);
     // crypto / type-3 D-set acceptance is reported via signature_report / tx.verify.
     let signed = protocol::tx_std::insert_attached_sign(tx.as_ref(), sign.clone())
-        .map_err(|error| SdkError::from(error))?;
+        .map_err(SdkError::from)?;
     Ok(attach_result(signed.as_ref()))
 }
 

@@ -18,8 +18,8 @@
 /* r > limit → CastFail 71, to_u128(Nil) = 0; list extract_u32:         */
 /* Nil → 72, ≥ 2³² → 72, then idx ≥ len → 85).                          */
 
-use super::helpers::{compile_with_input, run_input_mode};
 use super::super::*;
+use super::helpers::{compile_with_input, run_input_mode};
 use crate::calc::{CalcFnObj, CalcRunLimits};
 
 const MODES: [Rv64Mode; 3] = [Rv64Mode::Im, Rv64Mode::Imc, Rv64Mode::ImcRemap];
@@ -28,8 +28,8 @@ const MODES: [Rv64Mode; 3] = [Rv64Mode::Im, Rv64Mode::Imc, Rv64Mode::ImcRemap];
 /// faces assert on the guest exit code, the subset_tests pattern).
 fn exec_input(body: &str, input: &[u8], mode: Rv64Mode) -> crate::calc::CalcExec {
     let (ir, _) = compile_with_input(body);
-    let lo = lower_body_mode(&ir, true, mode)
-        .unwrap_or_else(|e| panic!("lower failed ({mode:?}): {e}"));
+    let lo =
+        lower_body_mode(&ir, true, mode).unwrap_or_else(|e| panic!("lower failed ({mode:?}): {e}"));
     let cap = SpaceCap::new(0);
     let container = match mode {
         Rv64Mode::Im => lo.pack_segments(&cap, 64, 5120, 1280),
@@ -43,7 +43,14 @@ fn exec_input(body: &str, input: &[u8], mode: Rv64Mode) -> crate::calc::CalcExec
     }
     .unwrap_or_else(|e| panic!("pack failed: {e}"));
     let fno = CalcFnObj::build_v1(container).unwrap();
-    fno.run(input, CalcRunLimits { cycles: 50_000_000, resource: -1, deadline: None })
+    fno.run(
+        input,
+        CalcRunLimits {
+            cycles: 50_000_000,
+            resource: -1,
+            deadline: None,
+        },
+    )
 }
 
 fn assert_ok(body: &str, input: &[u8], want: u64, tag: &str) {
@@ -116,7 +123,8 @@ fn c1_may_nil_slot_narrowing() {
     let body = "var x = byte(data, 0)\nif byte(data, 1) == 1u64 { x = nil }\nvar r = ((x as u8) as u64) * 10u64 + (x as u32) as u64\nreturn r as bytes";
     assert_ok(body, &[7, 0], 77, "may-nil narrow assigned");
     assert_ok(body, &[7, 1], 0, "may-nil narrow Nil->0");
-    let b64 = "var x = 300u64\nif byte(data, 0) == 1u64 { x = nil }\nreturn ((x as u8) as u64) as bytes";
+    let b64 =
+        "var x = 300u64\nif byte(data, 0) == 1u64 { x = nil }\nreturn ((x as u8) as u64) as bytes";
     assert_ok(b64, &[1], 0, "may-nil u64 Nil->0");
     assert_exit(b64, &[0], 71, "may-nil u64 300 keeps 71");
 }
@@ -140,7 +148,8 @@ fn c2_itemget_u8_index() {
 fn c2_itemget_u16_u32_u64_index() {
     let b16 = "var l = [10u64, 20u64, 30u64]\nvar i = size(data)\nvar r = l[i]\nreturn (r as u64) as bytes";
     assert_ok(b16, &[0xab, 0xcd], 30, "u16 idx 2");
-    let b32 = "var l = [10u64, 20u64, 30u64]\nvar i = 2 as u32\nvar r = l[i]\nreturn (r as u64) as bytes";
+    let b32 =
+        "var l = [10u64, 20u64, 30u64]\nvar i = 2 as u32\nvar r = l[i]\nreturn (r as u64) as bytes";
     assert_ok(b32, &[], 30, "u32 idx 2");
     let b32o = "var l = [10u64, 20u64, 30u64]\nvar i = 100 as u32\nvar r = l[i]\nreturn (r as u64) as bytes";
     assert_exit(b32o, &[], 85, "u32 idx 100 -> 85 (not 72)");
@@ -221,7 +230,11 @@ fn c1_c2_guard_removal_shrinks_code() {
     let b = insts_of("var x = byte(data, 0) as u64\nvar y = (x as u32) as u64\nreturn y as bytes");
     assert!(b - a >= 3, "C1 u8->CU32 delta {b}-{a} < 3");
     // C2 u8 index: skips li(1<<32)+bgeu
-    let a = insts_of("var l = [10u64, 20u64, 30u64]\nvar i = byte(data, 0)\nvar r = l[i]\nreturn (r as u64) as bytes");
-    let b = insts_of("var l = [10u64, 20u64, 30u64]\nvar i = byte(data, 0) as u64\nvar r = l[i]\nreturn (r as u64) as bytes");
+    let a = insts_of(
+        "var l = [10u64, 20u64, 30u64]\nvar i = byte(data, 0)\nvar r = l[i]\nreturn (r as u64) as bytes",
+    );
+    let b = insts_of(
+        "var l = [10u64, 20u64, 30u64]\nvar i = byte(data, 0) as u64\nvar r = l[i]\nreturn (r as u64) as bytes",
+    );
     assert!(b - a >= 3, "C2 u8 idx delta {b}-{a} < 3");
 }

@@ -1,7 +1,6 @@
 use super::*;
 
 impl<'a> Lower<'a> {
-
     /* ================================================================== */
     /* ---- T26: the FIN* family lowering -------------------------------- */
     /*                                                                    */
@@ -186,7 +185,6 @@ impl<'a> Lower<'a> {
         }
     }
 
-
     /// `floor = isqrt(n)` of the 4-limb value parked at `slot` (4
     /// consecutive u64 limbs, low first) — the emit twin of
     /// `isqrt_u256_floor`'s digit-by-digit loop (bit from 1<<127 down).
@@ -244,13 +242,7 @@ impl<'a> Lower<'a> {
         self.asm.ld(t6, S0, s + slot + 16);
         self.asm.ld(t7, S0, s + slot + 24);
         let l_eq = self.asm.new_label();
-        self.emit_u256_branch3(
-            &[t0, t1, t4, t5],
-            &[t2, t3, t6, t7],
-            l_accept,
-            l_eq,
-            l_skip,
-        );
+        self.emit_u256_branch3(&[t0, t1, t4, t5], &[t2, t3, t6, t7], l_accept, l_eq, l_skip);
         // sq < n -> accept; sq == n -> accept (the interpreter's <=)
         self.place(l_eq);
         self.place(l_accept);
@@ -357,7 +349,13 @@ impl<'a> Lower<'a> {
                 } else {
                     let l_up = self.asm.new_label();
                     let l_tie = self.asm.new_label();
-                    self.emit_u129v_branch3((rh, r_lo.1, r_lo.0), (t2, t1, t0), l_up, l_tie, l_done);
+                    self.emit_u129v_branch3(
+                        (rh, r_lo.1, r_lo.0),
+                        (t2, t1, t0),
+                        l_up,
+                        l_tie,
+                        l_done,
+                    );
                     self.place(l_tie);
                     // tie → against the FINAL result's parity:
                     // (quo & 1) != (base & 1) → up. The divisor registers

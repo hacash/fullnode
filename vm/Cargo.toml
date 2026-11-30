@@ -37,27 +37,10 @@ calc-aot = ["dep:libc"]
 # Test-only calc config: `testkit` (both host knobs on, memory cap above
 # the v1 64 KiB, hard-capped at 16 MiB) and the test/testkit-gated
 # `CalcFnObj::build` helpers. Absent from production builds.
-# Integration tests pick it up from the dev-dependency below.
-# Arch-test: cargo test -p vm --features calc-testkit --test calc_archtest
+# Integration tests pick it up from a dev-dependency. The vm integration
+# suite lives in the corpus repository now (fullnodetest/vm-tests), which
+# enables this feature on its vm dependency.
 calc-testkit = []
-
-[[test]]
-name = "calc_archtest"
-required-features = ["calc-testkit"]
-[dev-dependencies]
-# Enables `calc-testkit` for this package's own tests (integration tests do
-# not see `cfg(test)` on the library). Not a normal dependency.
-vm = { path = ".", default-features = false, features = ["calc-testkit"] }
-# Differential-testing oracles for the calc interpreter (never runtime deps).
-# ckb-vm: full-program differential engine (memory ops, MULH family; see
-#   tests/calc_differential.rs).
-ckb-vm = "=0.24.13"
-# softcore-rv64: instruction-level golden oracle, automated Rust translation of
-#   the official Sail RISC-V executable spec. Instruction-subset only: MULH/
-#   MULHU/MULHSU panic on a prelude 128-bit bug, LOAD/STORE are todo!().
-#   Version is hard-pinned: the oracle itself is part of the pinning-test
-#   fixture set.
-softcore-rv64 = "=0.6.0"
 
 [dependencies]
 libc = { version = "0.2", optional = true }

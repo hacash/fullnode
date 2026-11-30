@@ -29,7 +29,9 @@ pub(crate) fn buf_u16(_: NativeFnEnv<'_>, argv: Value) -> VmrtRes<Value> {
     let a = args(argv, cty)?;
     let b = func_bytes(&a[0], cty, "buf")?;
     let off = func_u64(&a[1], cty, "offset")?;
-    Ok(Value::U16(u16::from_be_bytes(read(&b, off, 2, cty.name())?.try_into().unwrap())))
+    Ok(Value::U16(u16::from_be_bytes(
+        read(&b, off, 2, cty.name())?.try_into().unwrap(),
+    )))
 }
 
 pub(crate) fn buf_u32(_: NativeFnEnv<'_>, argv: Value) -> VmrtRes<Value> {
@@ -37,7 +39,9 @@ pub(crate) fn buf_u32(_: NativeFnEnv<'_>, argv: Value) -> VmrtRes<Value> {
     let a = args(argv, cty)?;
     let b = func_bytes(&a[0], cty, "buf")?;
     let off = func_u64(&a[1], cty, "offset")?;
-    Ok(Value::U32(u32::from_be_bytes(read(&b, off, 4, cty.name())?.try_into().unwrap())))
+    Ok(Value::U32(u32::from_be_bytes(
+        read(&b, off, 4, cty.name())?.try_into().unwrap(),
+    )))
 }
 
 pub(crate) fn buf_u64(_: NativeFnEnv<'_>, argv: Value) -> VmrtRes<Value> {
@@ -45,7 +49,9 @@ pub(crate) fn buf_u64(_: NativeFnEnv<'_>, argv: Value) -> VmrtRes<Value> {
     let a = args(argv, cty)?;
     let b = func_bytes(&a[0], cty, "buf")?;
     let off = func_u64(&a[1], cty, "offset")?;
-    Ok(Value::U64(u64::from_be_bytes(read(&b, off, 8, cty.name())?.try_into().unwrap())))
+    Ok(Value::U64(u64::from_be_bytes(
+        read(&b, off, 8, cty.name())?.try_into().unwrap(),
+    )))
 }
 
 pub(crate) fn buf_address(_: NativeFnEnv<'_>, argv: Value) -> VmrtRes<Value> {
@@ -53,7 +59,9 @@ pub(crate) fn buf_address(_: NativeFnEnv<'_>, argv: Value) -> VmrtRes<Value> {
     let a = args(argv, cty)?;
     let b = func_bytes(&a[0], cty, "buf")?;
     let off = func_u64(&a[1], cty, "offset")?;
-    let raw: [u8; Address::SIZE] = read(&b, off, Address::SIZE, cty.name())?.try_into().unwrap();
+    let raw: [u8; Address::SIZE] = read(&b, off, Address::SIZE, cty.name())?
+        .try_into()
+        .unwrap();
     let (address, _) = Address::decode(&raw).map_ire(NativeFuncError)?;
     Ok(Value::Address(address))
 }
@@ -62,7 +70,11 @@ pub(crate) fn asset_meta_fields(_: NativeFnEnv<'_>, argv: Value) -> VmrtRes<Valu
     let cty = NativeFunc::asset_meta_fields;
     let raw = func_bytes(&args(argv, cty)?[0], cty, "metadata")?;
     if raw.len() != 30 {
-        return itr_err_fmt!(NativeFuncError, "asset metadata length {} is not 30", raw.len());
+        return itr_err_fmt!(
+            NativeFuncError,
+            "asset metadata length {} is not 30",
+            raw.len()
+        );
     }
     let (issuer, _) = Address::decode(&raw[9..30]).map_ire(NativeFuncError)?;
     Ok(Value::Tuple(TupleItem::new(vec![
@@ -76,16 +88,26 @@ pub(crate) fn asset_meta_require(_: NativeFnEnv<'_>, argv: Value) -> VmrtRes<Val
     let cty = NativeFunc::asset_meta_require;
     let a = args(argv, cty)?;
     let raw = func_bytes(&a[0], cty, "metadata")?;
-    let decimal = a[1].extract_u8().map_err(|_| crate::rt::ItrErr::new(NativeFuncError, "decimal must fit u8"))?;
+    let decimal = a[1]
+        .extract_u8()
+        .map_err(|_| crate::rt::ItrErr::new(NativeFuncError, "decimal must fit u8"))?;
     let supply = func_u64(&a[2], cty, "supply")?;
-    let issuer = a[3].extract_address().map_err(|_| crate::rt::ItrErr::new(NativeFuncError, "issuer must be address"))?;
+    let issuer = a[3]
+        .extract_address()
+        .map_err(|_| crate::rt::ItrErr::new(NativeFuncError, "issuer must be address"))?;
     if raw.len() != 30 {
-        return itr_err_fmt!(NativeFuncError, "asset metadata length {} is not 30", raw.len());
+        return itr_err_fmt!(
+            NativeFuncError,
+            "asset metadata length {} is not 30",
+            raw.len()
+        );
     }
     let (actual_issuer, _) = Address::decode(&raw[9..30]).map_ire(NativeFuncError)?;
-    Ok(Value::Bool(raw[0] == decimal
-        && u64::from_be_bytes(raw[1..9].try_into().unwrap()) == supply
-        && actual_issuer == issuer))
+    Ok(Value::Bool(
+        raw[0] == decimal
+            && u64::from_be_bytes(raw[1..9].try_into().unwrap()) == supply
+            && actual_issuer == issuer,
+    ))
 }
 
 pub(crate) fn pack_fungible_amount(_: NativeFnEnv<'_>, argv: Value) -> VmrtRes<Value> {
@@ -106,19 +128,26 @@ pub(crate) fn pack_fungible_amount(_: NativeFnEnv<'_>, argv: Value) -> VmrtRes<V
         _ => AssetAmt {
             serial: Fold64::from(serial).map_ire(NativeFuncError)?,
             amount: Fold64::from(amount).map_ire(NativeFuncError)?,
-        }.checked().map_ire(NativeFuncError)?.encode(),
+        }
+        .checked()
+        .map_ire(NativeFuncError)?
+        .encode(),
     };
     Ok(Value::bytes(packed))
 }
 
 pub(crate) fn sha2_prefix_u32(_: NativeFnEnv<'_>, buf: &[u8]) -> VmrtRes<Value> {
     let digest = Sha256::digest(buf);
-    Ok(Value::U32(u32::from_be_bytes(digest[..4].try_into().unwrap())))
+    Ok(Value::U32(u32::from_be_bytes(
+        digest[..4].try_into().unwrap(),
+    )))
 }
 
 pub(crate) fn sha2_prefix_u64(_: NativeFnEnv<'_>, buf: &[u8]) -> VmrtRes<Value> {
     let digest = Sha256::digest(buf);
-    Ok(Value::U64(u64::from_be_bytes(digest[..8].try_into().unwrap())))
+    Ok(Value::U64(u64::from_be_bytes(
+        digest[..8].try_into().unwrap(),
+    )))
 }
 
 pub(crate) fn sha2_prefix_u160(_: NativeFnEnv<'_>, buf: &[u8]) -> VmrtRes<Value> {
@@ -132,8 +161,9 @@ pub(crate) fn fee_add_bps_ceil(_: NativeFnEnv<'_>, argv: Value) -> VmrtRes<Value
     let amount = func_u64(&a[0], cty, "amount")?;
     let bps = func_u64(&a[1], cty, "bps")?;
     let fee = ((amount as u128 * bps as u128) / 10_000)
-        + u128::from((amount as u128 * bps as u128) % 10_000 != 0);
-    let repay = (amount as u128).checked_add(fee)
+        + u128::from(!(amount as u128 * bps as u128).is_multiple_of(10_000));
+    let repay = (amount as u128)
+        .checked_add(fee)
         .and_then(|n| u64::try_from(n).ok())
         .ok_or_else(|| crate::rt::ItrErr::new(NativeFuncError, "repayment exceeds u64"))?;
     Ok(Value::U64(repay))
@@ -195,5 +225,8 @@ pub(crate) fn buf_scan_u32(_: NativeFnEnv<'_>, argv: Value) -> VmrtRes<Value> {
         Some(at) => (at, true),
         None => (0, false),
     };
-    Ok(Value::Tuple(TupleItem::new(vec![Value::U64(offset), Value::Bool(ok)])?))
+    Ok(Value::Tuple(TupleItem::new(vec![
+        Value::U64(offset),
+        Value::Bool(ok),
+    ])?))
 }

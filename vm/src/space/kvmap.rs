@@ -191,7 +191,7 @@ impl CtcKVMap {
         Self::check_addr(addr)?;
         Ok(self
             .datas
-            .entry(addr.clone())
+            .entry(*addr)
             .or_insert_with(|| MKVMap::with_key_max(self.limit, self.key_max)))
     }
 

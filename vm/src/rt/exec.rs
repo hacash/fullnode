@@ -112,7 +112,7 @@ impl FrameBindings {
         } else {
             Self {
                 code_contract: Some(code_contract),
-                this_contract: self.this_contract.clone(),
+                this_contract: self.this_contract,
                 context_addr: self.context_addr,
                 intent_scope: self.intent_scope,
                 lib_table,

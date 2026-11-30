@@ -811,8 +811,7 @@ impl base::TransactionExecute for BudgetUseTx {
             *services.vm_params()?
         };
         let height = ctx.env().block.height;
-        let Some(snap) =
-            base::read_block_contract_storage_snapshot(ctx.layer(), &vp, height)?
+        let Some(snap) = base::read_block_contract_storage_snapshot(ctx.layer(), &vp, height)?
         else {
             return errf!("budget inactive at this height");
         };
@@ -935,9 +934,16 @@ fn budget_rolls_back_with_failed_block() {
         hash: Hash::from([0x66; 32]),
     });
     let pkg = pkg_with_budget_use(4, prev_hash, 104, tx);
-    assert!(eng.discover_block(pkg).is_err(), "failing block must be rejected");
+    assert!(
+        eng.discover_block(pkg).is_err(),
+        "failing block must be rejected"
+    );
     assert_eq!(eng.latest_height(), 3, "no block must attach on failure");
-    assert_eq!(head_remaining_budget(&eng), Some(9_000), "budget must not leak");
+    assert_eq!(
+        head_remaining_budget(&eng),
+        Some(9_000),
+        "budget must not leak"
+    );
 }
 
 /// Pending admission paths must classify against the same budget snapshot:
@@ -956,13 +962,17 @@ fn pending_tx_admission_uses_the_same_budget_rules() {
         fail_after_use: false,
         hash: Hash::from([0x77; 32]),
     });
-    eng.try_execute_tx(ok_tx).expect("1 KB fits the pending block quota");
+    eng.try_execute_tx(ok_tx)
+        .expect("1 KB fits the pending block quota");
     let big_tx: TxRef = Arc::new(BudgetUseTx {
         discount_bytes: 10_000, // exceeds quota min(9000, K_max)
         fail_after_use: false,
         hash: Hash::from([0x78; 32]),
     });
-    assert!(eng.try_execute_tx(big_tx).is_err(), "oversized discount must be rejected");
+    assert!(
+        eng.try_execute_tx(big_tx).is_err(),
+        "oversized discount must be rejected"
+    );
     // batch admission shares the draft snapshot across txs: the full quota
     // 9,000 is drained by 5,000 + 4,000, so the trailing 1,000 fails
     let small: TxRef = Arc::new(BudgetUseTx {
@@ -981,8 +991,14 @@ fn pending_tx_admission_uses_the_same_budget_rules() {
         fail_after_use: false,
         hash: too_much_hash,
     });
-    let failed = eng.try_execute_batch(vec![small, fits, too_much], 4).unwrap();
-    assert_eq!(failed, vec![too_much_hash], "only the quota-exceeding tx fails");
+    let failed = eng
+        .try_execute_batch(vec![small, fits, too_much], 4)
+        .unwrap();
+    assert_eq!(
+        failed,
+        vec![too_much_hash],
+        "only the quota-exceeding tx fails"
+    );
     // the pending runs never touch persisted budget state
     assert_eq!(head_remaining_budget(&eng), Some(9_000));
 }
@@ -1072,7 +1088,10 @@ fn strict_and_fast_sync_converge_on_the_same_budget_state() {
     // identical logical state roots (all keys, all values)
     let state_s = flatten_head_state(&eng_s);
     let state_f = flatten_head_state(&eng_f);
-    assert_eq!(state_s, state_f, "strict and fast-sync must converge to one state root");
+    assert_eq!(
+        state_s, state_f,
+        "strict and fast-sync must converge to one state root"
+    );
 }
 
 /// Single-prelude block with an explicit block hash (used to give the reorging
@@ -1119,7 +1138,9 @@ impl ForkChoice for ForkedConsensus {
         _parent_key: &base::ForkChoiceKey,
         _history: &dyn base::BlockHistory,
     ) -> sys::Ret<base::ForkChoiceKey> {
-        Ok(base::ForkChoiceKey::new(block.block().hash().as_bytes().to_vec()))
+        Ok(base::ForkChoiceKey::new(
+            block.block().hash().as_bytes().to_vec(),
+        ))
     }
 }
 impl TxPolicy for ForkedConsensus {}
@@ -1177,7 +1198,11 @@ fn fork_reorg_rolls_the_discount_budget_back_with_the_losing_branch() {
     });
     let pkg_h0 = pkg_with_budget_use_at(3, prev2, Hash::from([0x05; 32]), 105, tx_h0);
     discover_linear(&eng, &pkg_h0);
-    assert_eq!(head_remaining_budget(&eng), Some(9_000 - 6_000 + 3_000), "H0 spend leaves the cap");
+    assert_eq!(
+        head_remaining_budget(&eng),
+        Some(9_000 - 6_000 + 3_000),
+        "H0 spend leaves the cap"
+    );
 
     // Branch A (low hash): height 4 with a 1,000-byte discount tx → would settle
     // to 8,000 if canonical. Branch B (high hash): height 4 idle → settles to 9,000.
@@ -1189,7 +1214,11 @@ fn fork_reorg_rolls_the_discount_budget_back_with_the_losing_branch() {
     });
     let pkg_a = pkg_with_budget_use_at(4, prev3, Hash::from([0x10; 32]), 106, tx_a);
     discover_linear(&eng, &pkg_a);
-    assert_eq!(head_remaining_budget(&eng), Some(6_000 - 1_000 + 3_000), "A is head first");
+    assert_eq!(
+        head_remaining_budget(&eng),
+        Some(6_000 - 1_000 + 3_000),
+        "A is head first"
+    );
     assert_eq!(eng.latest_height(), 4);
 
     // Branch B: same parent, idle, with a block hash above A's → deterministic reorg.

@@ -1,7 +1,6 @@
 use super::super::*;
 
 impl<'a> Lower<'a> {
-
     /* ---- top level ---- */
 
     /// Prologue + body + fallthrough exit. (Thunks + trap epilogue are
@@ -24,13 +23,13 @@ impl<'a> Lower<'a> {
                 );
             }
             // GT-c: actionable hint (doc 66 §1.4 rated "medium": said "should suggest
-                    // reducing locals / compacting" — say how)
-                    return errf!(
-                        "rv64 lower: locals frame {}B exceeds the addi range; hint: fewer \
+            // reducing locals / compacting" — say how)
+            return errf!(
+                "rv64 lower: locals frame {}B exceeds the addi range; hint: fewer \
                          simultaneously-live locals shrink the frame — reuse one name for \
                          values with disjoint lifetimes",
-                        self.frame_bytes
-                    );
+                self.frame_bytes
+            );
         }
         // prologue: capture the ABI registers, init the arena and frame base.
         self.asm.mv(S2, 12); // a2 output_base
@@ -66,12 +65,16 @@ impl<'a> Lower<'a> {
                 }
             })
             .sum::<usize>();
-            // task 7 / D5: the heap region no longer joins this count —
-            // its zeroing is a counted loop whose single sd encodes 4B
-            // with either zero source, so a MakeCompressible register can
-            // never pay for its (8+seg·256)/8 words. Only the SLOT stores
-            // above decide zreg; a heap-only body skips the dead `li 0`.
-        let zreg = if zero_stores >= 2 { Some(self.vregs[0]) } else { None };
+        // task 7 / D5: the heap region no longer joins this count —
+        // its zeroing is a counted loop whose single sd encodes 4B
+        // with either zero source, so a MakeCompressible register can
+        // never pay for its (8+seg·256)/8 words. Only the SLOT stores
+        // above decide zreg; a heap-only body skips the dead `li 0`.
+        let zreg = if zero_stores >= 2 {
+            Some(self.vregs[0])
+        } else {
+            None
+        };
         if let Some(r) = zreg {
             self.asm.addi(r, ZERO, 0);
         }
@@ -84,16 +87,16 @@ impl<'a> Lower<'a> {
                 // web segment is an init segment (first touch is a read or
                 // a conditional write); a write-first slot re-defines its
                 // value before any read, so the zero would be dead bytes
-                if self.plan.init_zero.get(i).copied().unwrap_or(false) {
-                    if let Some(regs) = self.plan.home_at(i, 0, true) {
-                        match self.plan.banked[i] {
-                            BankKind::Int => self.asm.addi(regs[0], ZERO, 0),
-                            BankKind::Bytes => {
-                                self.asm.addi(regs[0], ZERO, 0);
-                                self.asm.addi(regs[1], ZERO, 0);
-                            }
-                            BankKind::None => unreachable!(),
+                if self.plan.init_zero.get(i).copied().unwrap_or(false)
+                    && let Some(regs) = self.plan.home_at(i, 0, true)
+                {
+                    match self.plan.banked[i] {
+                        BankKind::Int => self.asm.addi(regs[0], ZERO, 0),
+                        BankKind::Bytes => {
+                            self.asm.addi(regs[0], ZERO, 0);
+                            self.asm.addi(regs[1], ZERO, 0);
                         }
+                        BankKind::None => unreachable!(),
                     }
                 }
                 continue;
@@ -116,13 +119,12 @@ impl<'a> Lower<'a> {
         // never-assigned slot reads as the u64 zero on both engines; the
         // first assignment re-stores the shadow with its own width)
         for i in 0..self.slot.len() {
-            if self.dyn_w_flag(i as u8) {
-                if let Some(&off) = self.dyn_w_off.get(i) {
-                    if off >= 0 {
-                        self.asm.addi(self.asm.sc1, ZERO, 8);
-                        self.asm.sb(self.asm.sc1, S0, off);
-                    }
-                }
+            if self.dyn_w_flag(i as u8)
+                && let Some(&off) = self.dyn_w_off.get(i)
+                && off >= 0
+            {
+                self.asm.addi(self.asm.sc1, ZERO, 8);
+                self.asm.sb(self.asm.sc1, S0, off);
             }
         }
         // BUG-012: Nil-init flags start CLEARED (every tracked slot reads
@@ -254,15 +256,15 @@ impl<'a> Lower<'a> {
             let w0 = self.web_idx;
             let o0 = self.asm.buf.len();
             let r = self.stmt_one_inner(node, keep);
-            if r.is_ok() {
-                if let Some(v) = self.stmt_trace.as_mut() {
-                    v.push(StmtRangeDbg {
-                        w_lo: w0 + 1,
-                        w_hi: self.web_idx,
-                        off_start: o0,
-                        off_end: self.asm.buf.len(),
-                    });
-                }
+            if r.is_ok()
+                && let Some(v) = self.stmt_trace.as_mut()
+            {
+                v.push(StmtRangeDbg {
+                    w_lo: w0 + 1,
+                    w_hi: self.web_idx,
+                    off_start: o0,
+                    off_end: self.asm.buf.len(),
+                });
             }
             return r;
         }
@@ -302,7 +304,7 @@ impl<'a> Lower<'a> {
         let is_compound = node
             .as_any()
             .downcast_ref::<IRNodeArray>()
-            .map(|a| a.inst == Bytecode::IRLIST && compound_assign_parts(&*a).is_some())
+            .map(|a| a.inst == Bytecode::IRLIST && compound_assign_parts(a).is_some())
             .unwrap_or(false);
         if is_compound {
             if keep {
@@ -324,7 +326,7 @@ impl<'a> Lower<'a> {
         if node
             .as_any()
             .downcast_ref::<IRNodeArray>()
-            .map(|a| a.inst == Bytecode::IRLIST && local_compound_assign_parts(&*a).is_some())
+            .map(|a| a.inst == Bytecode::IRLIST && local_compound_assign_parts(a).is_some())
             .unwrap_or(false)
         {
             let (value, idx, aop) = local_compound_assign_parts(node).unwrap();
@@ -363,8 +365,7 @@ impl<'a> Lower<'a> {
                 .unwrap_or(false);
             return self.emit_xop_stmt(idx, lxop, value, w, xop_old_nil);
         }
-        let op = Bytecode::try_from_u8(node.bytecode())
-            .map_err(|e| format!("rv64 lower: {e}"))?;
+        let op = Bytecode::try_from_u8(node.bytecode()).map_err(|e| format!("rv64 lower: {e}"))?;
         use Bytecode::*;
         match op {
             IRLIST | IRBLOCK | IRBLOCKR => {
@@ -380,17 +381,17 @@ impl<'a> Lower<'a> {
                     // collapse into one table lookup (arms are statements:
                     // no value-position interaction; a kept-last value is
                     // never an IRIF, so the run never swallows it)
-                    if !keep_last || i != last {
-                        if let Some(consumed) = self.try_const_select_run(&arr.subs, i)? {
-                            // the caller already counted sub[i]'s own idx;
-                            // skip the rest of the swallowed subtree counts
-                            self.web_idx += arr.subs[i..i + consumed]
-                                .iter()
-                                .map(|n| stmt_walk_count(&**n))
-                                .sum::<usize>();
-                            i += consumed;
-                            continue;
-                        }
+                    if (!keep_last || i != last)
+                        && let Some(consumed) = self.try_const_select_run(&arr.subs, i)?
+                    {
+                        // the caller already counted sub[i]'s own idx;
+                        // skip the rest of the swallowed subtree counts
+                        self.web_idx += arr.subs[i..i + consumed]
+                            .iter()
+                            .map(|n| stmt_walk_count(&**n))
+                            .sum::<usize>();
+                        i += consumed;
+                        continue;
                     }
                     let n = &arr.subs[i];
                     // P3-PAIRPKG: a recognized pair inside the block — same
@@ -398,7 +399,8 @@ impl<'a> Lower<'a> {
                     // drop check below is bypassed: the fused emission is
                     // vstack-balanced, and plan refuses kept-tail pairs).
                     if let Some(ins) = self.pair_sibling(&arr.subs, i) {
-                        self.web_idx += stmt_walk_count(&*arr.subs[i]) + stmt_walk_count(&*arr.subs[i + 1]);
+                        self.web_idx +=
+                            stmt_walk_count(&*arr.subs[i]) + stmt_walk_count(&*arr.subs[i + 1]);
                         self.emit_pair(&*arr.subs[i], ins)?;
                         i += 2;
                         continue;
@@ -448,8 +450,7 @@ impl<'a> Lower<'a> {
                 // An else arm that emits no bytes makes the then-arm's
                 // jump-to-end dead; so does a then arm that cannot fall
                 // through (return/throw/break/continue).
-                let skip_join =
-                    is_zero_byte_stmt(&*n.subz) || ends_in_unconditional_jump(&*n.suby);
+                let skip_join = is_zero_byte_stmt(&*n.subz) || ends_in_unconditional_jump(&*n.suby);
                 let l_else = self.asm.new_label();
                 let l_end = self.asm.new_label();
                 self.branch_cond(&*n.subx, false, l_else)?;
@@ -547,7 +548,7 @@ impl<'a> Lower<'a> {
                         Some(v) => {
                             let ok = self.asm.new_label();
                             self.branch_cond(&*n.suby, true, ok)?;
-                            self.li_k(A0, v as u64);
+                            self.li_k(A0, v);
                             self.asm.jal_(ZERO, self.trap_label);
                             self.place(ok);
                             return Ok(());
@@ -600,7 +601,7 @@ impl<'a> Lower<'a> {
                     let lit = u128_err_literal(&*n.subx);
                     match lit {
                         Some(v) => {
-                            self.li_k(A0, v as u64);
+                            self.li_k(A0, v);
                             self.asm.jal_(ZERO, self.trap_label);
                             return Ok(());
                         }
@@ -861,10 +862,10 @@ impl<'a> Lower<'a> {
         let mut out = Vec::with_capacity(vals);
         for l in popped.drain(..) {
             let t = self.push_vreg(); // hands vregs[entry + i]
-            if let VLoc::Ref(r) = l {
-                if t != r {
-                    self.asm.mv(t, r);
-                }
+            if let VLoc::Ref(r) = l
+                && t != r
+            {
+                self.asm.mv(t, r);
             }
             out.push(VLoc::Pool(t));
         }
@@ -877,427 +878,423 @@ impl<'a> Lower<'a> {
     /// Store a local slot read onto the vstack (the eval GET arm's body;
     /// T11's constant-index GETX folds onto the same path).
     pub(crate) fn emit_get_slot(&mut self, idx: u8, mnil: bool) -> Ret<()> {
-                match self.slot.get(idx as usize) {
-                    Some(SlotTy::Input) => {
-                        // the kernel's `data: bytes` parameter: (input_base,
-                        // len) — the ABI capture registers ARE the slot's
-                        // home (read-only for the whole body), so reads are
-                        // zero-cost references, exactly like a banked bytes
-                        // local
-                        self.push_ref(S4);
-                        self.push_ref(S5);
-                    }
-                    // P3-V2IMPL defensive: a bare GET of a list slot never
-                    // reaches lowering (plan() rejects every consumer but
-                    // item_get/append/clear/length/has_key)
-                    Some(SlotTy::List) | Some(SlotTy::ListBytes) => {
-                        return errf!(
-                            "rv64 lower: opcode GET is outside the translatable kernel subset \
+        match self.slot.get(idx as usize) {
+            Some(SlotTy::Input) => {
+                // the kernel's `data: bytes` parameter: (input_base,
+                // len) — the ABI capture registers ARE the slot's
+                // home (read-only for the whole body), so reads are
+                // zero-cost references, exactly like a banked bytes
+                // local
+                self.push_ref(S4);
+                self.push_ref(S5);
+            }
+            // P3-V2IMPL defensive: a bare GET of a list slot never
+            // reaches lowering (plan() rejects every consumer but
+            // item_get/append/clear/length/has_key)
+            Some(SlotTy::List) | Some(SlotTy::ListBytes) => {
+                return errf!(
+                    "rv64 lower: opcode GET is outside the translatable kernel subset \
                              (a list value cannot be used as a value)"
-                        );
-                    }
-                    Some(SlotTy::Map(_)) => {
-                        return errf!(
-                            "rv64 lower: opcode GET is outside the translatable kernel subset \
+                );
+            }
+            Some(SlotTy::Map(_)) => {
+                return errf!(
+                    "rv64 lower: opcode GET is outside the translatable kernel subset \
                              (a map value cannot be used as a value)"
-                        );
-                    }
-                    _ if self.bank_bytes(idx).is_some() => {
-                        // promoted bytes local: two zero-cost references
-                        let (rp, rl) = self.bank_bytes(idx).unwrap();
+                );
+            }
+            _ if self.bank_bytes(idx).is_some() => {
+                // promoted bytes local: two zero-cost references
+                let (rp, rl) = self.bank_bytes(idx).unwrap();
+                self.push_ref(rp);
+                self.push_ref(rl);
+                if mnil {
+                    self.nil_wtag_from_flag(idx, self.vstack.len() - 2);
+                }
+            }
+            _ if self.bank_int_read(idx).is_some() => {
+                // promoted int local: zero-cost reference
+                self.push_ref(self.bank_int_read(idx).unwrap());
+                if mnil {
+                    self.nil_wtag_from_flag(idx, self.vstack.len() - 1);
+                }
+            }
+            // T13 stain fix: an Address slot's runtime cell is the
+            // SAME (ptr, len) pair shape as a bytes slot — one read
+            // path (the stain lives only in the static type model,
+            // consumed by node_res_ty → TIS/TID)
+            Some(SlotTy::Bytes) | Some(SlotTy::Address) => {
+                // Forwarding soundness: a Ref may only ever name the
+                // BOTTOM pool register pair, pushed at an empty stack
+                // (position 0). Any later push hands vregs[2..] while
+                // the refs live, so nothing can re-hand — and then
+                // clobber — the watched registers mid-expression.
+                // (The int arm below carries the E2 generalization
+                // `r == vregs[j], j <= depth`; a bytes version must
+                // re-issue BOTH registers of the pair and is not
+                // attempted here.)
+                let hit = self
+                    .fwd_enabled()
+                    .then(|| {
+                        if self.fwd_slot_ok(idx as usize) {
+                            self.fwd_bytes.get(idx as usize).copied().flatten()
+                        } else {
+                            None
+                        }
+                    })
+                    .flatten();
+                match hit {
+                    Some((rp, rl))
+                        if self.vstack.is_empty()
+                            && rp == self.vregs[0]
+                            && self.vregs.len() > 1
+                            && rl == self.vregs[1] =>
+                    {
                         self.push_ref(rp);
                         self.push_ref(rl);
                         if mnil {
                             self.nil_wtag_from_flag(idx, self.vstack.len() - 2);
                         }
                     }
-                    _ if self.bank_int_read(idx).is_some() => {
-                        // promoted int local: zero-cost reference
-                        self.push_ref(self.bank_int_read(idx).unwrap());
+                    _ => {
+                        let off = self.slot_offset(idx);
+                        let rp = self.push_vreg();
+                        let rl = self.push_vreg();
+                        self.asm.ld(rp, S0, off);
+                        self.asm.ld(rl, S0, off + 8);
                         if mnil {
-                            self.nil_wtag_from_flag(idx, self.vstack.len() - 1);
+                            self.nil_wtag_from_flag(idx, self.vstack.len() - 2);
                         }
                     }
-                    // T13 stain fix: an Address slot's runtime cell is the
-                    // SAME (ptr, len) pair shape as a bytes slot — one read
-                    // path (the stain lives only in the static type model,
-                    // consumed by node_res_ty → TIS/TID)
-                    Some(SlotTy::Bytes) | Some(SlotTy::Address) => {
-                        // Forwarding soundness: a Ref may only ever name the
-                        // BOTTOM pool register pair, pushed at an empty stack
-                        // (position 0). Any later push hands vregs[2..] while
-                        // the refs live, so nothing can re-hand — and then
-                        // clobber — the watched registers mid-expression.
-                        // (The int arm below carries the E2 generalization
-                        // `r == vregs[j], j <= depth`; a bytes version must
-                        // re-issue BOTH registers of the pair and is not
-                        // attempted here.)
-                        let hit = self
-                            .fwd_enabled()
-                            .then(|| {
-                                if self.fwd_slot_ok(idx as usize) {
-                                    self.fwd_bytes.get(idx as usize).copied().flatten()
-                                } else {
-                                    None
-                                }
-                            })
-                            .flatten();
-                        match hit {
-                            Some((rp, rl))
-                                if self.vstack.is_empty()
-                                    && rp == self.vregs[0]
-                                    && self.vregs.len() > 1
-                                    && rl == self.vregs[1] =>
-                            {
-                                self.push_ref(rp);
-                                self.push_ref(rl);
-                                if mnil {
-                                    self.nil_wtag_from_flag(idx, self.vstack.len() - 2);
-                                }
-                            }
-                            _ => {
-                                let off = self.slot_offset(idx);
-                                let rp = self.push_vreg();
-                                let rl = self.push_vreg();
-                                self.asm.ld(rp, S0, off);
-                                self.asm.ld(rl, S0, off + 8);
-                                if mnil {
-                                    self.nil_wtag_from_flag(idx, self.vstack.len() - 2);
-                                }
-                            }
-                        }
-                    }
-                    _ if self.slot_w.get(idx as usize).copied().flatten() == Some(128) => {
-                        // task 3: a u128 slot reads as a (lo, hi) pair — two
-                        // vstack entries, low half first; the tag byte lives
-                        // on the LOW entry.
-                        // C7 (impl/cat-u128fwd): pair store→load forwarding.
-                        // The entry rides the fwd_bytes PAIR table: a u128
-                        // slot is SlotTy::Int (join_slot_widths only records
-                        // widths for Int slots) and is never banked (web.rs),
-                        // so no other producer can ever write this entry.
-                        // Hit discipline is the bytes arm's: empty stack,
-                        // the forwarded registers ARE the bottom pair, and
-                        // any push_vreg re-hand (kill_fwd_reg) or place()
-                        // label barrier kills the entry wholesale. The
-                        // may-Nil tag byte is independent of forwarding —
-                        // nil_wtag_from_flag reads the slot's flag byte and
-                        // writes the tag through the dedicated scratch, no
-                        // pool register traffic.
-                        let hit = self
-                            .fwd_enabled()
-                            .then(|| {
-                                if self.fwd_slot_ok(idx as usize) {
-                                    self.fwd_bytes.get(idx as usize).copied().flatten()
-                                } else {
-                                    None
-                                }
-                            })
-                            .flatten();
-                        match hit {
-                            Some((rp, rl))
-                                if self.vstack.is_empty()
-                                    && rp == self.vregs[0]
-                                    && self.vregs.len() > 1
-                                    && rl == self.vregs[1] =>
-                            {
-                                self.push_ref(rp);
-                                self.push_ref(rl);
-                                if mnil {
-                                    self.nil_wtag_from_flag(idx, self.vstack.len() - 2);
-                                }
-                            }
-                            _ => {
-                                let off = self.slot_offset(idx);
-                                let lo = self.push_vreg();
-                                let hi = self.push_vreg();
-                                self.asm.ld(lo, S0, off);
-                                self.asm.ld(hi, S0, off + 8);
-                                if mnil {
-                                    self.nil_wtag_from_flag(idx, self.vstack.len() - 2);
-                                }
-                            }
-                        }
-                    }
-                    _ => match self.fwd_int.get(idx as usize).copied().flatten() {
-                        // E2: the read-side rule generalized off the empty
-                        // stack — `r == vregs[j]` with `j <= vstack.len()`
-                        // is the sound re-issue condition (the pushed Ref
-                        // sits at position vstack.len(), so later pushes
-                        // hand only registers ABOVE it; see
-                        // fwd_reg_reissuable for the full argument and the
-                        // push_vreg INV_CHECK mirror). Banked reads and the
-                        // bytes/u128 arms above keep their own rules.
-                        Some(r)
-                            if self.fwd_enabled()
-                                && self.fwd_slot_ok(idx as usize)
-                                && self.fwd_reg_reissuable(r) =>
-                        {
-                            self.push_ref(r);
-                            if mnil {
-                                self.nil_wtag_from_flag(idx, self.vstack.len() - 1);
-                            }
-                        }
-                        _ => {
-                            let off = self.slot_offset(idx);
-                            let r = self.push_vreg();
-                            self.asm.ld(r, S0, off);
-                            if mnil {
-                                self.nil_wtag_from_flag(idx, self.vstack.len() - 1);
-                            }
-                        }
-                    },
                 }
+            }
+            _ if self.slot_w.get(idx as usize).copied().flatten() == Some(128) => {
+                // task 3: a u128 slot reads as a (lo, hi) pair — two
+                // vstack entries, low half first; the tag byte lives
+                // on the LOW entry.
+                // C7 (impl/cat-u128fwd): pair store→load forwarding.
+                // The entry rides the fwd_bytes PAIR table: a u128
+                // slot is SlotTy::Int (join_slot_widths only records
+                // widths for Int slots) and is never banked (web.rs),
+                // so no other producer can ever write this entry.
+                // Hit discipline is the bytes arm's: empty stack,
+                // the forwarded registers ARE the bottom pair, and
+                // any push_vreg re-hand (kill_fwd_reg) or place()
+                // label barrier kills the entry wholesale. The
+                // may-Nil tag byte is independent of forwarding —
+                // nil_wtag_from_flag reads the slot's flag byte and
+                // writes the tag through the dedicated scratch, no
+                // pool register traffic.
+                let hit = self
+                    .fwd_enabled()
+                    .then(|| {
+                        if self.fwd_slot_ok(idx as usize) {
+                            self.fwd_bytes.get(idx as usize).copied().flatten()
+                        } else {
+                            None
+                        }
+                    })
+                    .flatten();
+                match hit {
+                    Some((rp, rl))
+                        if self.vstack.is_empty()
+                            && rp == self.vregs[0]
+                            && self.vregs.len() > 1
+                            && rl == self.vregs[1] =>
+                    {
+                        self.push_ref(rp);
+                        self.push_ref(rl);
+                        if mnil {
+                            self.nil_wtag_from_flag(idx, self.vstack.len() - 2);
+                        }
+                    }
+                    _ => {
+                        let off = self.slot_offset(idx);
+                        let lo = self.push_vreg();
+                        let hi = self.push_vreg();
+                        self.asm.ld(lo, S0, off);
+                        self.asm.ld(hi, S0, off + 8);
+                        if mnil {
+                            self.nil_wtag_from_flag(idx, self.vstack.len() - 2);
+                        }
+                    }
+                }
+            }
+            _ => match self.fwd_int.get(idx as usize).copied().flatten() {
+                // E2: the read-side rule generalized off the empty
+                // stack — `r == vregs[j]` with `j <= vstack.len()`
+                // is the sound re-issue condition (the pushed Ref
+                // sits at position vstack.len(), so later pushes
+                // hand only registers ABOVE it; see
+                // fwd_reg_reissuable for the full argument and the
+                // push_vreg INV_CHECK mirror). Banked reads and the
+                // bytes/u128 arms above keep their own rules.
+                Some(r)
+                    if self.fwd_enabled()
+                        && self.fwd_slot_ok(idx as usize)
+                        && self.fwd_reg_reissuable(r) =>
+                {
+                    self.push_ref(r);
+                    if mnil {
+                        self.nil_wtag_from_flag(idx, self.vstack.len() - 1);
+                    }
+                }
+                _ => {
+                    let off = self.slot_offset(idx);
+                    let r = self.push_vreg();
+                    self.asm.ld(r, S0, off);
+                    if mnil {
+                        self.nil_wtag_from_flag(idx, self.vstack.len() - 1);
+                    }
+                }
+            },
+        }
         Ok(())
     }
-
 
     /// Store a value into local slot `idx` (the eval PUT arm's body; T11's
     /// constant-index PUTX folds onto the same path — never a prelude).
     pub(crate) fn emit_put_slot(&mut self, idx: u8, src: &dyn IRNode, prelude_ok: bool) -> Ret<()> {
-                if prelude_ok && self.input_local && idx == 0 && !self.param_bound {
-                    // T15: the prelude of a body that rebinds `data` — the
-                    // param binding becomes an entry copy: the ABI input
-                    // bytes move into the arena and slot 0's home takes the
-                    // copy's (ptr, len). Reads before the first user store
-                    // see the input exactly like the interpreter; the caller
-                    // and the input registers are never touched.
-                    self.param_bound = true;
-                    self.emit_input_local_copy()?;
-                    return Ok(());
-                }
-                if matches!(self.slot.get(idx as usize), Some(SlotTy::Input)) {
-                    if prelude_ok && !self.param_bound {
-                        // prelude binding: the value is stack machinery
-                        // (ROLL0); the input registers already hold it.
-                        self.param_bound = true;
-                        return Ok(());
-                    }
-                    // GT-c: asserted core substring "input parameter cannot be assigned"
-                        // stays contiguous (rv64_gen_corpus.rs P2 message pin);
-                        // the hint appends after it
-                        return errf!(
-                            "rv64 lower: the input parameter cannot be assigned; the call-data \
+        if prelude_ok && self.input_local && idx == 0 && !self.param_bound {
+            // T15: the prelude of a body that rebinds `data` — the
+            // param binding becomes an entry copy: the ABI input
+            // bytes move into the arena and slot 0's home takes the
+            // copy's (ptr, len). Reads before the first user store
+            // see the input exactly like the interpreter; the caller
+            // and the input registers are never touched.
+            self.param_bound = true;
+            self.emit_input_local_copy()?;
+            return Ok(());
+        }
+        if matches!(self.slot.get(idx as usize), Some(SlotTy::Input)) {
+            if prelude_ok && !self.param_bound {
+                // prelude binding: the value is stack machinery
+                // (ROLL0); the input registers already hold it.
+                self.param_bound = true;
+                return Ok(());
+            }
+            // GT-c: asserted core substring "input parameter cannot be assigned"
+            // stays contiguous (rv64_gen_corpus.rs P2 message pin);
+            // the hint appends after it
+            return errf!(
+                "rv64 lower: the input parameter cannot be assigned; the call-data \
                              argument is read-only — copy it into a local first \
                              (e.g. `var t = data`) and assign to that"
-                        );
-                }
-                // T16: map binding — creation (new_map / map{..}, routed
-                // here by the statement form) or a descriptor-word alias.
-                if is_map_slot(self.slot.get(idx as usize).copied().unwrap_or(SlotTy::None)) {
-                    if map_create_src(src).is_some() {
-                        return self.emit_map_create(idx, src);
-                    }
-                    if let Some(si) = slot_get_index(src)
-                        .filter(|&i| is_map_slot(self.slot.get(i as usize).copied().unwrap_or(SlotTy::None)))
-                    {
-                        // B14: the object now has TWO slot names. The fact is
-                        // per-slot about the OBJECT's length, and an insert
-                        // through either name changes it — no len-zero fact
-                        // may survive an aliasing PUT (the destination never
-                        // gets one, the source's dies).
-                        self.map_zero_kill_all();
-                        let sc1 = self.asm.sc1;
-                        let off = self.slot_offset(idx);
-                        self.ctr_load_obj(si as usize, sc1);
-                        self.asm.sd(sc1, S0, off);
-                        return Ok(());
-                    }
-                    return errf!(
-                        "rv64 lower: opcode PUT is outside the translatable kernel subset \
+            );
+        }
+        // T16: map binding — creation (new_map / map{..}, routed
+        // here by the statement form) or a descriptor-word alias.
+        if is_map_slot(self.slot.get(idx as usize).copied().unwrap_or(SlotTy::None)) {
+            if map_create_src(src).is_some() {
+                return self.emit_map_create(idx, src);
+            }
+            if let Some(si) = slot_get_index(src).filter(|&i| {
+                is_map_slot(self.slot.get(i as usize).copied().unwrap_or(SlotTy::None))
+            }) {
+                // B14: the object now has TWO slot names. The fact is
+                // per-slot about the OBJECT's length, and an insert
+                // through either name changes it — no len-zero fact
+                // may survive an aliasing PUT (the destination never
+                // gets one, the source's dies).
+                self.map_zero_kill_all();
+                let sc1 = self.asm.sc1;
+                let off = self.slot_offset(idx);
+                self.ctr_load_obj(si as usize, sc1);
+                self.asm.sd(sc1, S0, off);
+                return Ok(());
+            }
+            return errf!(
+                "rv64 lower: opcode PUT is outside the translatable kernel subset \
                          (internal: map slot {idx} bound from a non-map expression)"
-                    );
-                }
-                // T16: `keys(m)` / `values(m)` snapshot bound to a list slot.
-                // A LIST receiver is NOT a map snapshot: it falls through to
-                // the T17 list_bind_src Trap83 form (the runtime 83 face).
-                if matches!(
-                    self.slot.get(idx as usize),
-                    Some(SlotTy::List) | Some(SlotTy::ListBytes)
-                ) && matches!(
-                    Bytecode::try_from_u8(src.bytecode()),
-                    Ok(Bytecode::KEYS) | Ok(Bytecode::VALUES)
-                ) && src
-                    .as_any()
-                    .downcast_ref::<IRNodeSingle>()
-                    .and_then(|sn| slot_get_index(&*sn.subx))
-                    .map(|i| {
-                        is_map_slot(self.slot.get(i as usize).copied().unwrap_or(SlotTy::None))
-                    })
-                    .unwrap_or(false)
-                {
-                    return self.emit_map_to_list(idx, src);
-                }
-                // P3-V2IMPL: the (single) list-creation PUT fills the frame
-                // block / registers the rodata table. T17 (§3 arena
-                // container model) routes every container-VALUE source
-                // through `list_bind_src`: alias PUT (descriptor copy —
-                // one shared object), CLONE-bind (the deep copy),
-                // receiver-yielding mutation results, a CHOOSE select and
-                // the always-faulting KEYS/VALUES(list).
-                if matches!(self.slot.get(idx as usize), Some(SlotTy::List)) {
-                    if let Some(bind) = list_bind_src(src, self.slot) {
-                        return self.emit_put_list_bind(idx, src, bind);
-                    }
-                    return self.emit_list_create(idx, src);
-                }
-                let ty = node_res_ty(src, self.slot)?;
-                let msrc = self.nil_val(src);
-                let stracked =
-                    self.tracked.get(idx as usize).copied().unwrap_or(false);
-                // T13: an Address value stores as its 21 content bytes —
-                // the same two-slot store (an Address is never Nil)
-                if matches!(ty, Ty::Bytes | Ty::Address) {
-                    let (bp, bl) = match self.bank_bytes_write(idx) {
-                        Some(x) => x,
-                        None => {
-                            let off = self.slot_offset(idx);
-                            self.eval_bytes(src)?;
-                            // the source's tag sits under its len half
-                            let tag_d = self.vstack.len() - 2;
-                            let rl = self.pop_reg();
-                            let rp = self.pop_reg();
-                            let s = idx as usize;
-                            if self.store_is_dead(idx) {
-                                self.fwd_bytes[s] = None;
-                            } else {
-                                self.asm.sd(rp, S0, off);
-                                self.asm.sd(rl, S0, off + 8);
-                                self.fwd_bytes[s] = Some((rp, rl));
-                                if stracked {
-                                    if msrc {
-                                        self.nil_set_flag_from_tag(idx, tag_d);
-                                    } else {
-                                        self.nil_set_flag_one(idx);
-                                    }
-                                }
-                            }
-                            return Ok(());
-                        }
-                    };
-                    // literals bind straight into the bank registers
-                    if let Some(b) = bytes_literal(src) {
-                        if self.store_is_dead(idx) {
-                            // C13: a dead literal bind has no fault face at
-                            // all — the pool registration, the descriptor
-                            // materialization and the init flag all die with
-                            // the store; the kill_fwd_reg bookkeeping stays
-                            // (loop-carried / backedge exemptions live inside
-                            // store_is_dead).
-                            self.kill_fwd_reg(bp);
-                            self.kill_fwd_reg(bl);
-                            return Ok(());
-                        }
-                        let lbl = self.lit_label(&b);
-                        if self.desc_fwd.get(&lbl).copied() == Some((bp, bl)) {
-                            // C12 (impl/cse-dse-bank): the same pool label is
-                            // already materialized into these very bank homes
-                            // — nothing is emitted and nothing is rewritten,
-                            // so the register-watching tables (fwd/desc/cat)
-                            // stay valid and the kill discipline is skipped
-                            // with the emissions.
-                        } else {
-                            self.kill_fwd_reg(bp);
-                            self.kill_fwd_reg(bl);
-                            self.lit_addr(bp, lbl);
-                            self.asm.li(bl, b.len() as u64);
-                            self.desc_fwd.insert(lbl, (bp, bl));
-                        }
-                        if stracked {
-                            self.nil_set_flag_one(idx);
-                        }
-                        return Ok(());
-                    }
+            );
+        }
+        // T16: `keys(m)` / `values(m)` snapshot bound to a list slot.
+        // A LIST receiver is NOT a map snapshot: it falls through to
+        // the T17 list_bind_src Trap83 form (the runtime 83 face).
+        if matches!(
+            self.slot.get(idx as usize),
+            Some(SlotTy::List) | Some(SlotTy::ListBytes)
+        ) && matches!(
+            Bytecode::try_from_u8(src.bytecode()),
+            Ok(Bytecode::KEYS) | Ok(Bytecode::VALUES)
+        ) && src
+            .as_any()
+            .downcast_ref::<IRNodeSingle>()
+            .and_then(|sn| slot_get_index(&*sn.subx))
+            .map(|i| is_map_slot(self.slot.get(i as usize).copied().unwrap_or(SlotTy::None)))
+            .unwrap_or(false)
+        {
+            return self.emit_map_to_list(idx, src);
+        }
+        // P3-V2IMPL: the (single) list-creation PUT fills the frame
+        // block / registers the rodata table. T17 (§3 arena
+        // container model) routes every container-VALUE source
+        // through `list_bind_src`: alias PUT (descriptor copy —
+        // one shared object), CLONE-bind (the deep copy),
+        // receiver-yielding mutation results, a CHOOSE select and
+        // the always-faulting KEYS/VALUES(list).
+        if matches!(self.slot.get(idx as usize), Some(SlotTy::List)) {
+            if let Some(bind) = list_bind_src(src, self.slot) {
+                return self.emit_put_list_bind(idx, src, bind);
+            }
+            return self.emit_list_create(idx, src);
+        }
+        let ty = node_res_ty(src, self.slot)?;
+        let msrc = self.nil_val(src);
+        let stracked = self.tracked.get(idx as usize).copied().unwrap_or(false);
+        // T13: an Address value stores as its 21 content bytes —
+        // the same two-slot store (an Address is never Nil)
+        if matches!(ty, Ty::Bytes | Ty::Address) {
+            let (bp, bl) = match self.bank_bytes_write(idx) {
+                Some(x) => x,
+                None => {
+                    let off = self.slot_offset(idx);
                     self.eval_bytes(src)?;
+                    // the source's tag sits under its len half
                     let tag_d = self.vstack.len() - 2;
-                    let ll = self.pop_reg();
-                    let lp = self.pop_reg();
-                    // B9: the stored value may be the arena-top descriptor —
-                    // after it moves under the bank home (kill_fwd_reg above
-                    // may legitimately kill the fact when the homes coincide
-                    // with the watched registers) the claim transfers to the
-                    // new home pair: same VALUES, so ptr + len == S1 holds
-                    // for (bp, bl) exactly as it held for (lp, ll).
-                    let was_top = self.cat_top == Some((lp, ll));
+                    let rl = self.pop_reg();
+                    let rp = self.pop_reg();
+                    let s = idx as usize;
+                    if self.store_is_dead(idx) {
+                        self.fwd_bytes[s] = None;
+                    } else {
+                        self.asm.sd(rp, S0, off);
+                        self.asm.sd(rl, S0, off + 8);
+                        self.fwd_bytes[s] = Some((rp, rl));
+                        if stracked {
+                            if msrc {
+                                self.nil_set_flag_from_tag(idx, tag_d);
+                            } else {
+                                self.nil_set_flag_one(idx);
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            };
+            // literals bind straight into the bank registers
+            if let Some(b) = bytes_literal(src) {
+                if self.store_is_dead(idx) {
+                    // C13: a dead literal bind has no fault face at
+                    // all — the pool registration, the descriptor
+                    // materialization and the init flag all die with
+                    // the store; the kill_fwd_reg bookkeeping stays
+                    // (loop-carried / backedge exemptions live inside
+                    // store_is_dead).
                     self.kill_fwd_reg(bp);
                     self.kill_fwd_reg(bl);
-                    if self.store_is_dead(idx) {
-                        // C13: the rhs ran in full (its fault faces are the
-                        // interpreter's); the bank-home mv pair and the init
-                        // flag are dead weight after the last read. The
-                        // arena-top fact stays as it is: (lp, ll) still hold
-                        // the descriptor (nothing was rewritten) and the
-                        // kill_fwd_reg calls above behaved exactly as on the
-                        // live path.
+                    return Ok(());
+                }
+                let lbl = self.lit_label(&b);
+                if self.desc_fwd.get(&lbl).copied() == Some((bp, bl)) {
+                    // C12 (impl/cse-dse-bank): the same pool label is
+                    // already materialized into these very bank homes
+                    // — nothing is emitted and nothing is rewritten,
+                    // so the register-watching tables (fwd/desc/cat)
+                    // stay valid and the kill discipline is skipped
+                    // with the emissions.
+                } else {
+                    self.kill_fwd_reg(bp);
+                    self.kill_fwd_reg(bl);
+                    self.lit_addr(bp, lbl);
+                    self.asm.li(bl, b.len() as u64);
+                    self.desc_fwd.insert(lbl, (bp, bl));
+                }
+                if stracked {
+                    self.nil_set_flag_one(idx);
+                }
+                return Ok(());
+            }
+            self.eval_bytes(src)?;
+            let tag_d = self.vstack.len() - 2;
+            let ll = self.pop_reg();
+            let lp = self.pop_reg();
+            // B9: the stored value may be the arena-top descriptor —
+            // after it moves under the bank home (kill_fwd_reg above
+            // may legitimately kill the fact when the homes coincide
+            // with the watched registers) the claim transfers to the
+            // new home pair: same VALUES, so ptr + len == S1 holds
+            // for (bp, bl) exactly as it held for (lp, ll).
+            let was_top = self.cat_top == Some((lp, ll));
+            self.kill_fwd_reg(bp);
+            self.kill_fwd_reg(bl);
+            if self.store_is_dead(idx) {
+                // C13: the rhs ran in full (its fault faces are the
+                // interpreter's); the bank-home mv pair and the init
+                // flag are dead weight after the last read. The
+                // arena-top fact stays as it is: (lp, ll) still hold
+                // the descriptor (nothing was rewritten) and the
+                // kill_fwd_reg calls above behaved exactly as on the
+                // live path.
+            } else {
+                if lp != bp {
+                    self.asm.mv(bp, lp);
+                }
+                if ll != bl {
+                    self.asm.mv(bl, ll);
+                }
+                if was_top {
+                    self.cat_top_establish(bp, bl);
+                }
+                if stracked {
+                    if msrc {
+                        self.nil_set_flag_from_tag(idx, tag_d);
                     } else {
-                        if lp != bp {
-                            self.asm.mv(bp, lp);
-                        }
-                        if ll != bl {
-                            self.asm.mv(bl, ll);
-                        }
-                        if was_top {
-                            self.cat_top_establish(bp, bl);
-                        }
-                        if stracked {
-                            if msrc {
-                                self.nil_set_flag_from_tag(idx, tag_d);
-                            } else {
-                                self.nil_set_flag_one(idx);
-                            }
-                        }
+                        self.nil_set_flag_one(idx);
                     }
-                } else if let Some(r) = self.bank_int(idx) {
-                    // plain int literals (no cast wrapper — the cast arm
-                    // keeps its range checks) load directly into the bank reg
-                    if is_plain_int_literal(src) {
-                        let k = int_literal(src).unwrap();
-                        self.kill_fwd_reg(r);
-                        if self.store_is_dead(idx) {
-                            // C13 (impl/cse-dse-bank): the timeline proves no
-                            // read of this slot exists after this statement —
-                            // the literal carries no fault face of its own, so
-                            // the bank write, the width shadow and the init
-                            // flag are all dead weight. Register bookkeeping
-                            // (kill_fwd_reg above) is kept, and the
-                            // loop-carried / backedge exemptions live inside
-                            // store_is_dead (BUG-022 discipline, shared with
-                            // the frame arm below).
-                            return Ok(());
-                        }
-                        self.li_k(r, k);
-                        // narrow-PUT face: the assignment replays its own width
-                        self.shadow_put(idx, self.int_width(src));
-                        if stracked {
-                            self.nil_set_flag_one(idx);
-                        }
-                        return Ok(());
-                    }
-                    self.eval_int(src)?;
-                    let tag_d = self.vstack.len() - 1;
-                    let v = self.pop_reg();
-                    self.kill_fwd_reg(r);
-                    if self.store_is_dead(idx) {
-                        // C13: the rhs evaluation above ran in full (its fault
-                        // faces — convert/overflow — are the interpreter's);
-                        // only the bank-home write and its shadow/flag
-                        // auxiliary machine die with the proven-dead store.
-                        // Same basis as the frame arm below; the loop-carried
-                        // and backedge exemptions stand (store_is_dead).
+                }
+            }
+        } else if let Some(r) = self.bank_int(idx) {
+            // plain int literals (no cast wrapper — the cast arm
+            // keeps its range checks) load directly into the bank reg
+            if is_plain_int_literal(src) {
+                let k = int_literal(src).unwrap();
+                self.kill_fwd_reg(r);
+                if self.store_is_dead(idx) {
+                    // C13 (impl/cse-dse-bank): the timeline proves no
+                    // read of this slot exists after this statement —
+                    // the literal carries no fault face of its own, so
+                    // the bank write, the width shadow and the init
+                    // flag are all dead weight. Register bookkeeping
+                    // (kill_fwd_reg above) is kept, and the
+                    // loop-carried / backedge exemptions live inside
+                    // store_is_dead (BUG-022 discipline, shared with
+                    // the frame arm below).
+                    return Ok(());
+                }
+                self.li_k(r, k);
+                // narrow-PUT face: the assignment replays its own width
+                self.shadow_put(idx, self.int_width(src));
+                if stracked {
+                    self.nil_set_flag_one(idx);
+                }
+                return Ok(());
+            }
+            self.eval_int(src)?;
+            let tag_d = self.vstack.len() - 1;
+            let v = self.pop_reg();
+            self.kill_fwd_reg(r);
+            if self.store_is_dead(idx) {
+                // C13: the rhs evaluation above ran in full (its fault
+                // faces — convert/overflow — are the interpreter's);
+                // only the bank-home write and its shadow/flag
+                // auxiliary machine die with the proven-dead store.
+                // Same basis as the frame arm below; the loop-carried
+                // and backedge exemptions stand (store_is_dead).
+            } else {
+                if v != r {
+                    self.asm.mv(r, v);
+                }
+                self.shadow_put(idx, self.int_width(src));
+                if stracked {
+                    if msrc {
+                        self.nil_set_flag_from_tag(idx, tag_d);
                     } else {
-                        if v != r {
-                            self.asm.mv(r, v);
-                        }
-                        self.shadow_put(idx, self.int_width(src));
-                        if stracked {
-                            if msrc {
-                                self.nil_set_flag_from_tag(idx, tag_d);
-                            } else {
-                                self.nil_set_flag_one(idx);
-                            }
-                        }
+                        self.nil_set_flag_one(idx);
                     }
-                } else if int_literal(src) == Some(0)
+                }
+            }
+        } else if int_literal(src) == Some(0)
                     && self.zero_init_skip.get(idx as usize).copied().flatten()
                         == Some(self.web_idx)
                     && !stracked
@@ -1305,75 +1302,75 @@ impl<'a> Lower<'a> {
                     // width shadow (`var x = 0` makes x a u8 on the
                     // interpreter); a flagged slot takes the full store path
                     && !self.dyn_w_flag(idx)
-                {
-                    // `var x = 0` elided into the prologue frame zero (the
-                    // timeline proved this store is the slot's first event
-                    // and no backedge can resurrect a stale value). A
-                    // TRACKED slot cannot take this path: its init flag
-                    // must be set exactly when the store executes.
-                    self.fwd_int[idx as usize] = None;
-                    return Ok(());
+        {
+            // `var x = 0` elided into the prologue frame zero (the
+            // timeline proved this store is the slot's first event
+            // and no backedge can resurrect a stale value). A
+            // TRACKED slot cannot take this path: its init flag
+            // must be set exactly when the store executes.
+            self.fwd_int[idx as usize] = None;
+            return Ok(());
+        } else {
+            let off = self.slot_offset(idx);
+            let wide = self.slot_w.get(idx as usize).copied().flatten() == Some(128);
+            self.eval_int(src)?;
+            if wide {
+                // task 3: a u128 slot stores the (lo, hi) pair into
+                // its 16-byte cell.
+                // C7 (impl/cat-u128fwd): the pair forwards through
+                // the fwd_bytes pair table (see the GET arm). PUT is
+                // statement-level, so the source pair was pushed at
+                // an empty stack and lo/hi ARE the bottom pool pair
+                // (vregs[0]/vregs[1]) — exactly the shape the hit
+                // rule demands; a dead store forwards nothing (no
+                // reader exists, matching the bytes arm). Any later
+                // push_vreg re-hand or place() label kills the entry
+                // via the shared kill_fwd_reg/place discipline, so a
+                // following u128 XOP (which stages its old pair with
+                // push_vreg) clears it before it could go stale.
+                let tag_d = self.vstack.len() - 2;
+                let hi = self.pop_reg();
+                let lo = self.pop_reg();
+                let s = idx as usize;
+                if !self.store_is_dead(idx) {
+                    self.asm.sd(lo, S0, off);
+                    self.asm.sd(hi, S0, off + 8);
+                    self.fwd_bytes[s] = Some((lo, hi));
                 } else {
-                    let off = self.slot_offset(idx);
-                    let wide = self.slot_w.get(idx as usize).copied().flatten() == Some(128);
-                    self.eval_int(src)?;
-                    if wide {
-                        // task 3: a u128 slot stores the (lo, hi) pair into
-                        // its 16-byte cell.
-                        // C7 (impl/cat-u128fwd): the pair forwards through
-                        // the fwd_bytes pair table (see the GET arm). PUT is
-                        // statement-level, so the source pair was pushed at
-                        // an empty stack and lo/hi ARE the bottom pool pair
-                        // (vregs[0]/vregs[1]) — exactly the shape the hit
-                        // rule demands; a dead store forwards nothing (no
-                        // reader exists, matching the bytes arm). Any later
-                        // push_vreg re-hand or place() label kills the entry
-                        // via the shared kill_fwd_reg/place discipline, so a
-                        // following u128 XOP (which stages its old pair with
-                        // push_vreg) clears it before it could go stale.
-                        let tag_d = self.vstack.len() - 2;
-                        let hi = self.pop_reg();
-                        let lo = self.pop_reg();
-                        let s = idx as usize;
-                        if !self.store_is_dead(idx) {
-                            self.asm.sd(lo, S0, off);
-                            self.asm.sd(hi, S0, off + 8);
-                            self.fwd_bytes[s] = Some((lo, hi));
-                        } else {
-                            self.fwd_bytes[s] = None;
-                        }
-                        self.fwd_int[s] = None;
-                        if stracked {
-                            if msrc {
-                                self.nil_set_flag_from_tag(idx, tag_d);
-                            } else {
-                                self.nil_set_flag_one(idx);
-                            }
-                        }
-                        return Ok(());
-                    }
-                    let tag_d = self.vstack.len() - 1;
-                    let v = self.pop_reg();
-                    let s = idx as usize;
-                    if self.store_is_dead(idx) {
-                        // dead store: the value is never read again on any
-                        // path (the web timeline proves it); the expression
-                        // (and its faults) still evaluate in full
-                        self.fwd_int[s] = None;
+                    self.fwd_bytes[s] = None;
+                }
+                self.fwd_int[s] = None;
+                if stracked {
+                    if msrc {
+                        self.nil_set_flag_from_tag(idx, tag_d);
                     } else {
-                        self.asm.sd(v, S0, off);
-                        self.fwd_int[s] = Some(v);
-                        // narrow-PUT face: the assignment replays its own width
-                        self.shadow_put(idx, self.int_width(src));
-                        if stracked {
-                            if msrc {
-                                self.nil_set_flag_from_tag(idx, tag_d);
-                            } else {
-                                self.nil_set_flag_one(idx);
-                            }
-                        }
+                        self.nil_set_flag_one(idx);
                     }
                 }
+                return Ok(());
+            }
+            let tag_d = self.vstack.len() - 1;
+            let v = self.pop_reg();
+            let s = idx as usize;
+            if self.store_is_dead(idx) {
+                // dead store: the value is never read again on any
+                // path (the web timeline proves it); the expression
+                // (and its faults) still evaluate in full
+                self.fwd_int[s] = None;
+            } else {
+                self.asm.sd(v, S0, off);
+                self.fwd_int[s] = Some(v);
+                // narrow-PUT face: the assignment replays its own width
+                self.shadow_put(idx, self.int_width(src));
+                if stracked {
+                    if msrc {
+                        self.nil_set_flag_from_tag(idx, tag_d);
+                    } else {
+                        self.nil_set_flag_one(idx);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1400,9 +1397,11 @@ impl<'a> Lower<'a> {
     ///   - type tests with a provably constant answer (TNIL/TIS/TID with a
     ///     non-Nil operand, TLIST/TMAP always — the kernel has no Compo
     ///     values); a may-Nil operand keeps the tag-read path.
-    /// HASKEY (the 72 face) is NOT admitted; anything dynamic is NOT
-    /// admitted. On any shape or type doubt this returns false and the
-    /// eager path lowers the node exactly as before.
+    ///
+    ///   HASKEY (the 72 face) is NOT admitted; anything dynamic is NOT
+    ///   admitted. On any shape or type doubt this returns false and the
+    ///   eager path lowers the node exactly as before.
+    ///
     /// Fold a paren-group-wrapped literal cast chain to its u128 value,
     /// mirroring `ir_literal_value`'s CU* cast rules (out-of-range → None:
     /// the eager path's compile-time reject stays reachable). Needed because
@@ -1429,7 +1428,8 @@ impl<'a> Lower<'a> {
         Some(v)
     }
 
-    pub(crate) fn is_pure_dead_value(&self, node: &dyn IRNode) -> bool {        if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
+    pub(crate) fn is_pure_dead_value(&self, node: &dyn IRNode) -> bool {
+        if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
             return self.is_pure_dead_value(&*w.node);
         }
         let op = match Bytecode::try_from_u8(node.bytecode()) {
@@ -1463,7 +1463,11 @@ impl<'a> Lower<'a> {
                     None => return false,
                 };
                 // the map-header path (emit_map_length) stays out
-                if is_map_slot(slot_get_index(sub).and_then(|i| self.slot.get(i as usize).copied()).unwrap_or(SlotTy::None)) {
+                if is_map_slot(
+                    slot_get_index(sub)
+                        .and_then(|i| self.slot.get(i as usize).copied())
+                        .unwrap_or(SlotTy::None),
+                ) {
                     return false;
                 }
                 match self.list_any_slot_of(sub, op) {
@@ -1514,8 +1518,7 @@ impl<'a> Lower<'a> {
                 // TLIST/TMAP answer false unconditionally (no kernel value is
                 // a Compo, even may-Nil); the identity tests need a
                 // provably non-Nil operand for the constant answer.
-                (matches!(op, TLIST | TMAP) || !self.nil_val(sub))
-                    && self.is_pure_dead_value(sub)
+                (matches!(op, TLIST | TMAP) || !self.nil_val(sub)) && self.is_pure_dead_value(sub)
             }
             _ => false,
         }

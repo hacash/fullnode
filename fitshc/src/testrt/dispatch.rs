@@ -1,0 +1,1358 @@
+//! The hook dispatcher (§3.4.6): argv shaping, the hook arms, the receipt /
+//! log value helpers and the VM seam (`Context for TestRtHost` — the
+//! external-lib routing of D-H2-1).
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use base::{
+    ActOut, Context, Env, ExecFrom, ExecutionServices, LogEntry, P2sh, StateLayer, TexLedger,
+    Transaction, Vm,
+};
+use field::{Address, Amount, BytesW2, Decode, Encode, Uint1};
+use sys::{Ret, errf};
+use vm::action::P2SHScriptProve;
+use vm::contract::ContractAddrListW1;
+use vm::ir as vir;
+use vm::{Bytecode, CompoItem, ContractAddress, IRNode, TupleItem, Value, calc_func_sign};
+
+use crate::runner::{ExecChain, LogRecord, Receipt};
+use crate::txbuild;
+use simcore::sim::simchain::ContractKvRead;
+
+use super::backend::{codegen_nodes, name_or_addr_merged, value_ir_nodes};
+use super::fault::{StubTx, ViewCtx, ViewLayer};
+use super::{Modifiers, TestRtHost, UpdatePayload};
+
+/// Lib index of the `test` binding inside a compiled test-body unit
+/// (mirrors `testrt_front::TEST_LIB_IDX`).
+const TEST_LIB_IDX: u8 = 1;
+
+/// Lib index of the `main` submit binding inside a compiled test-body unit
+/// (mirrors `testrt_front::MAIN_LIB_IDX` — REFACTOR §1.A).
+const MAIN_LIB_IDX: u8 = 2;
+
+impl<'a> TestRtHost<'a> {
+    /// The maincall whose `calc_func_sign` equals the selector (REFACTOR
+    /// §1.A.4). Unique by construction — the frontend's compile-time
+    /// collision check rejects a section whose maincall names share a
+    /// selector.
+    fn maincall_of_selector(&self, selector: &[u8; 4]) -> Option<String> {
+        self.section
+            .maincalls
+            .keys()
+            .find(|n| calc_func_sign(n) == *selector)
+            .cloned()
+    }
+
+    /// The main-slot dispatch (§1.A.4): selector reverse-lookup → the
+    /// `submit_run` path. A miss is a host-internal fault (the compile-time
+    /// face guarantees every spelled `main.<name>` resolves; reaching here
+    /// unmatched means a hand-crafted or macro-expanded selector — the
+    /// natural runtime error, §0.3).
+    pub(super) fn dispatch_main(
+        &mut self,
+        selector: &[u8; 4],
+        param: Value,
+    ) -> Result<Value, sys::Error> {
+        let args = unpack_argv(param);
+        let Some(name) = self.maincall_of_selector(selector) else {
+            return Err(self.fault(&format!(
+                "main: no maincall of this section matches selector 0x{}",
+                hex::encode(selector)
+            )));
+        };
+        self.submit_run(&name, args)
+    }
+}
+
+impl<'a> TestRtHost<'a> {
+    /// FIX-PLAN WP9b F9.2 (K14): assert that SOME log observed in this root
+    /// so far matches every pattern given. Patterns are positional:
+    /// an `Address` is the emitter; the first text/integer is the TOPIC
+    /// (exact match against `parts[0]`, accepting both the rendered 0x-hex
+    /// and the readable text form); the second text/integer is a CONTAINS
+    /// pattern over the whole rendered log line. A miss fails the root and
+    /// prints the actual log list. Pure addition — `test.log` is untouched.
+    ///
+    /// BTP T5: a leading RECEIPT scopes the match to THAT transaction's
+    /// logs. The receipt is looked up BY VALUE against this root's
+    /// submission history (last equal receipt wins; a 7-item deploy receipt
+    /// matches by its first six items); a receipt that was never submitted
+    /// here is a directed error. Without a leading receipt the root-wide
+    /// behavior is unchanged.
+    ///
+    /// VM-boundary note: the VM rejects a Tuple nested inside the packed
+    /// argv (`TupleItem::new` → `check_tuple_item`, CastBeValueFail 76), so
+    /// `test.expect_log(r, emitter, …)` with the raw receipt tuple `r` in a
+    /// MULTI-argument call cannot cross the call boundary. Two spellings
+    /// carry the receipt to this hook (both resolved by [`Self::receipt_scope`]):
+    /// (a) the tuple ALONE — a single-argument call rides the Raw argv
+    /// (`test.expect_log(r)`); (b) the six items EXPANDED
+    /// (`test.expect_log(r[0], r[1], r[2], r[3], r[4], r[5], emitter?, …)`),
+    /// recognized by the leading `Bool` that no ordinary pattern can start
+    /// with. Both are logged in docs.loc/PENDING-DECISIONS.md (T5).
+    fn expect_log(&self, args: &[Value]) -> Result<Value, sys::Error> {
+        if args.is_empty() {
+            return Err(self
+                .fault("test.expect_log needs at least one pattern (emitter, topic or contains)"));
+        }
+        let scoped = self.receipt_scope(args)?;
+        let consumed = scoped.map_or(0, |(_, n)| n);
+        let patterns = &args[consumed..];
+        let mut emitter: Option<Address> = None;
+        let mut topic: Option<Vec<String>> = None;
+        let mut contains: Option<Vec<String>> = None;
+        let mut desc: Vec<String> = Vec::new();
+        for (idx, arg) in patterns.iter().enumerate() {
+            if let Value::Address(a) = arg {
+                if emitter.is_some() {
+                    return Err(self.fault("test.expect_log takes at most one emitter address"));
+                }
+                emitter = Some(*a);
+                desc.push(format!(
+                    "emitter {}",
+                    name_or_addr_merged(a, &self.section.render_names)
+                ));
+                continue;
+            }
+            let cands = log_pattern_candidates(arg).ok_or_else(|| {
+                self.fault(&format!(
+                    "test.expect_log argument {idx} must be an address, \
+                     a string/bytes topic or an integer"
+                ))
+            })?;
+            if topic.is_none() {
+                desc.push(format!("topic '{}'", cands[0]));
+                topic = Some(cands);
+            } else if contains.is_none() {
+                desc.push(format!("contains '{}'", cands[0]));
+                contains = Some(cands);
+            } else {
+                return Err(self.fault("test.expect_log takes at most emitter + topic + contains"));
+            }
+        }
+        // The matching source: only the scoped receipt's logs, or — without a
+        // receipt argument — every log this root observed so far.
+        let source: &[LogRecord] = match &scoped {
+            Some((logs, _)) => logs,
+            None => &self.seen_logs,
+        };
+        let hit = source.iter().any(|log| {
+            emitter.is_none_or(|e| log.emitter == e)
+                && topic.as_ref().is_none_or(|c| {
+                    log.parts
+                        .first()
+                        .is_some_and(|first| c.iter().any(|x| x == first))
+                })
+                && contains.as_ref().is_none_or(|c| {
+                    let joined = log.parts.join(" ");
+                    c.iter().any(|x| joined.contains(x))
+                })
+        });
+        if hit {
+            return Ok(Value::Nil);
+        }
+        Err(self.fault(&format!(
+            "test.expect_log: no log matches [{}] {}actual logs: {}",
+            desc.join(", "),
+            if scoped.is_some() {
+                "in the given receipt; "
+            } else {
+                "in this root so far; "
+            },
+            render_log_list(source, &self.section.render_names),
+        )))
+    }
+
+    /// BTP T5: resolve the receipt-scoped leading arguments of
+    /// `test.expect_log`. `Ok(Some((logs, consumed)))` — the call carries a
+    /// receipt that this root submitted; the LAST equal receipt's logs are
+    /// the match source and the first `consumed` arguments were the receipt.
+    /// Two shapes are recognized (see the `expect_log` VM-boundary note):
+    /// a receipt TUPLE as the single argument (Raw argv), or the receipt's
+    /// six items EXPANDED in leading position (a leading `Bool` — no
+    /// ordinary pattern can start with one). `Ok(None)` — no receipt shape
+    /// present (the no-receipt behavior is unchanged). `Err` — a
+    /// receipt-shaped call that was never submitted in this root.
+    fn receipt_scope(&self, args: &[Value]) -> Result<Option<(&[LogRecord], usize)>, sys::Error> {
+        // Shape (a): one receipt tuple as the whole argv (a single-argument
+        // call arrives unpacked and re-wrapped by `unpack_argv`).
+        if let Some(v) = args.first()
+            && let Some(items) = tuple_items(v)
+        {
+            if items.len() >= 6 && matches!(items.first(), Some(Value::Bool(_))) {
+                return self
+                    .lookup_receipt(&items[..6])
+                    .map(|opt| opt.map(|logs| (logs, 1)));
+            }
+            return Ok(None);
+        }
+        // Shape (b): the receipt items expanded in leading position —
+        // ≥6 arguments, the first a `Bool` (the receipt's `ok`). Ordinary
+        // patterns never start with a Bool, so this is unambiguous.
+        if matches!(args.first(), Some(Value::Bool(_))) && args.len() >= 6 {
+            return self
+                .lookup_receipt(&args[..6])
+                .map(|opt| opt.map(|logs| (logs, 6)));
+        }
+        Ok(None)
+    }
+
+    /// The by-value receipt lookup: the LAST history entry equal to `key`
+    /// (a 7-item deploy receipt matches by its first six items).
+    fn lookup_receipt(&self, key: &[Value]) -> Result<Option<&[LogRecord]>, sys::Error> {
+        let found = self
+            .receipt_history
+            .iter()
+            .rev()
+            .find(|(past, _)| past.as_slice() == key);
+        match found {
+            Some((_, logs)) => Ok(Some(logs)),
+            None => Err(self.fault(
+                "test.expect_log: the given receipt was never submitted in this root \
+                 (receipts match by value against this root's submissions)",
+            )),
+        }
+    }
+
+    /// `test.view` (D-H2-4): read-only CALLEXTVIEW over a snapshot copy of
+    /// the fork — no transaction, no segment.
+    ///
+    /// BTP T5: `fname` is ALWAYS a UTF-8 function name resolved through
+    /// `calc_func_sign`. A 4-byte name no longer doubles as a raw selector
+    /// (that ambiguity routed `test.view(App, "ping", …)` — and any other
+    /// 4-byte name — to the WRONG function); raw selectors go through
+    /// `test.view_raw`.
+    fn submit_view(
+        &mut self,
+        target: Address,
+        fname: &[u8],
+        args: &[Value],
+    ) -> Result<Value, sys::Error> {
+        let name = String::from_utf8(fname.to_vec()).map_err(|_| {
+            self.fault(
+                "test.view fn must be a UTF-8 function name \
+                 (raw selectors go through test.view_raw)",
+            )
+        })?;
+        let selector = calc_func_sign(&name);
+        self.run_view(target, selector, args)
+    }
+
+    /// BTP T5 `test.view_raw(target, selector, args…)`: the raw-selector read.
+    /// The second argument must be EXACTLY 4 selector bytes — they are never
+    /// interpreted as a UTF-8 name.
+    fn submit_view_raw(
+        &mut self,
+        target: Address,
+        selector_bytes: &[u8],
+        args: &[Value],
+    ) -> Result<Value, sys::Error> {
+        if selector_bytes.len() != 4 {
+            return Err(self.fault(&format!(
+                "test.view_raw selector must be exactly 4 bytes, got {} \
+                 (function names go through test.view)",
+                selector_bytes.len()
+            )));
+        }
+        let selector: [u8; 4] = selector_bytes.try_into().expect("len checked");
+        self.run_view(target, selector, args)
+    }
+
+    /// The shared view engine: pack the argv, run the CALLEXTVIEW over the
+    /// fork snapshot (`D-H2-4`).
+    fn run_view(
+        &mut self,
+        target: Address,
+        selector: [u8; 4],
+        args: &[Value],
+    ) -> Result<Value, sys::Error> {
+        let mut nodes: Vec<Box<dyn IRNode>> = Vec::new();
+        let pack = |nodes: &mut Vec<Box<dyn IRNode>>| -> Result<(), sys::Error> {
+            match args.len() {
+                0 => nodes.push(vir::push_nil()),
+                1 => value_ir_nodes(&args[0], nodes)
+                    .map_err(|e| self.fault(&format!("test.view: {e}")))?,
+                n => {
+                    for a in args {
+                        value_ir_nodes(a, nodes)
+                            .map_err(|e| self.fault(&format!("test.view: {e}")))?;
+                    }
+                    nodes.push(vir::push_num(n as u128));
+                    nodes.push(vir::push_inst(Bytecode::PACKTUPLE));
+                }
+            }
+            Ok(())
+        };
+        pack(&mut nodes)?;
+        let mut codes = match codegen_nodes(&nodes) {
+            Ok(c) => c,
+            Err(e) => return Err(self.fault(&format!("test.view: {e}"))),
+        };
+        codes.push(Bytecode::CALLEXTVIEW as u8);
+        codes.push(TEST_LIB_IDX); // lib idx 1 = the view target
+        codes.extend_from_slice(&selector);
+        codes.push(Bytecode::RET as u8);
+        // BUILD-TEST-PLAN T7 (§10.9): the view reads the fork's settled
+        // disk through `read_view()` (a frozen root — no full-disk copy);
+        // writes land in the layer's overlay and never touch the disk.
+        let height = self.chain.height();
+        let layer = ViewLayer::new(self.chain.chain.read_view());
+        let vm = self
+            .chain
+            .chain
+            .assign_vm(height)
+            .ok_or_else(|| self.fault("assigning the view VM failed"))?;
+        let mut env = Env::default();
+        env.tx.ty = 3;
+        env.tx.main = Address::default();
+        env.tx.addrs = vec![Address::default(), target];
+        env.block.height = height;
+        let mut vctx = ViewCtx {
+            services: self.services.clone(),
+            vm: Some(vm),
+            layer,
+            tx_stub: StubTx(Address::default()),
+            exec_from: ExecFrom::Top,
+            tex: TexLedger::default(),
+            env,
+        };
+        match vm::main_call(&mut vctx, vm::CodeType::Bytecode, Arc::from(codes)) {
+            Ok((_, v)) => Ok(v),
+            Err(e) => Err(self.fault(&format!(
+                "test.view {}:{}: {e}",
+                target.to_readable(),
+                hex::encode(selector)
+            ))),
+        }
+    }
+
+    // ---- hook argument shapers ----
+
+    fn arg_addr(args: &[Value], what: &str) -> Result<Address, sys::Error> {
+        Self::arg_addr_at(args, 0, what)
+    }
+
+    fn arg_addr_at(args: &[Value], idx: usize, what: &str) -> Result<Address, sys::Error> {
+        match args.get(idx) {
+            Some(Value::Address(a)) => Ok(*a),
+            _ => Err(sys::Error::fault(format!(
+                "{what} argument {idx} must be an address"
+            ))),
+        }
+    }
+
+    fn arg_u64(args: &[Value], idx: usize, what: &str) -> Result<u64, sys::Error> {
+        let v = args
+            .get(idx)
+            .ok_or_else(|| sys::Error::fault(format!("{what}: missing argument {idx}")))?;
+        match v {
+            Value::U8(n) => Ok(*n as u64),
+            Value::U16(n) => Ok(*n as u64),
+            Value::U32(n) => Ok(*n as u64),
+            Value::U64(n) => Ok(*n),
+            _ => Err(sys::Error::fault(format!(
+                "{what} argument {idx} must be an unsigned integer"
+            ))),
+        }
+    }
+
+    fn arg_amount(args: &[Value], idx: usize, what: &str) -> Result<Amount, sys::Error> {
+        match args.get(idx) {
+            Some(Value::Bytes(b)) => {
+                let (amt, used) = Amount::decode(b)
+                    .map_err(|e| sys::Error::fault(format!("{what} amount bytes invalid: {e}")))?;
+                if used != b.len() {
+                    return Err(sys::Error::fault(format!(
+                        "{what} amount bytes carry trailing data"
+                    )));
+                }
+                Ok(amt)
+            }
+            // T11 (GP-C1): a plain unsigned integer counts zhu — the
+            // landing type of the tight amount literal (`100:248` desugars
+            // to `10000000000u64` through the field::Amount authority).
+            // `coin_u128(v, UNIT_ZHU)` is the exact constructor the
+            // `zhu_to_hac` / `unit_to_hac` natives wrap, so the literal
+            // spelling and the native call are value-identical in every
+            // amount slot (same canonical bytes, same setting-line text).
+            Some(Value::U8(n)) => Ok(Amount::coin_u128(*n as u128, field::UNIT_ZHU)),
+            Some(Value::U16(n)) => Ok(Amount::coin_u128(*n as u128, field::UNIT_ZHU)),
+            Some(Value::U32(n)) => Ok(Amount::coin_u128(*n as u128, field::UNIT_ZHU)),
+            Some(Value::U64(n)) => Ok(Amount::coin_u128(*n as u128, field::UNIT_ZHU)),
+            Some(Value::U128(n)) => Ok(Amount::coin_u128(*n, field::UNIT_ZHU)),
+            _ => Err(sys::Error::fault(format!(
+                "{what} argument {idx} must be Amount bytes or a zhu integer (the N:unit amount literal / zhu_to_hac form)"
+            ))),
+        }
+    }
+
+    fn arg_bytes(args: &[Value], idx: usize, what: &str) -> Result<Vec<u8>, sys::Error> {
+        match args.get(idx) {
+            Some(Value::Bytes(b)) => Ok(b.clone()),
+            _ => Err(sys::Error::fault(format!(
+                "{what} argument {idx} must be bytes"
+            ))),
+        }
+    }
+
+    // ---- the dispatcher (§3.4.6 hook table) ----
+
+    pub(super) fn dispatch(
+        &mut self,
+        selector: &[u8; 4],
+        param: Value,
+    ) -> Result<Value, sys::Error> {
+        let args = unpack_argv(param);
+        // F8.9: the hook table drives the dispatch — one selector → name
+        // lookup, then a name arm per hook (adding a hook = one row in
+        // `HOOK_NAMES` + one arm here; behavior is byte-identical to the
+        // former per-field chain: same selectors, same arms, same order of
+        // checks).
+        let hook = self.hooks.name_of(selector);
+        match hook {
+            // REFACTOR §1.A.2: the `run` hook is retired — maincall submits ride
+            // the `main` slot (see `external_call`), never this hook table.
+            "new_tx" => {
+                // §1.B.3: reset the whole envelope draft to system defaults
+                // (by/gas/signers/message/blob) — returns Nil.
+                self.mods = Modifiers::default();
+                Ok(Value::Nil)
+            }
+            // FIX WP10 F10.1: `test.update(contract, "source stem")` — compile the new
+            // contract object and submit the derived delta as a ContractUpdate.
+            // (The raw-payload `update_payload` form is retired, GP-T456 T5.)
+            "update" => {
+                let target = Self::arg_addr(&args, "test.update")?;
+                let name = self
+                    .names
+                    .contracts
+                    .iter()
+                    .find(|(_, a)| **a == target)
+                    .map(|(n, _)| n.clone())
+                    .unwrap_or_else(|| target.to_readable());
+                if args.len() != 2 {
+                    return Err(
+                        self.fault(&format!("{hook} takes 2 arguments (contract, source stem)"))
+                    );
+                }
+                let payload = match args.get(1) {
+                    Some(Value::Bytes(b)) => match String::from_utf8(b.clone()) {
+                        Ok(stem) => UpdatePayload::Source(stem),
+                        Err(_) => return Err(self.fault("test.update source stem must be UTF-8")),
+                    },
+                    _ => return Err(self.fault("test.update takes (contract, source stem bytes)")),
+                };
+                self.submit_update(&name, target, payload)
+            }
+            // FIX WP10 F10.2: `test.attach_transfer*(..)` accumulates same-tx
+            // transfers in the envelope draft (declaration order preserved; the
+            // `_post` forms sit after the main call). `test.new_tx()` clears them.
+            "attach_transfer"
+            | "attach_transfer_sat"
+            | "attach_transfer_asset"
+            | "attach_transfer_post"
+            | "attach_transfer_sat_post"
+            | "attach_transfer_asset_post" => {
+                let post = matches!(
+                    hook,
+                    "attach_transfer_post"
+                        | "attach_transfer_sat_post"
+                        | "attach_transfer_asset_post"
+                );
+                let spec = if matches!(hook, "attach_transfer" | "attach_transfer_post") {
+                    if args.len() >= 3 {
+                        txbuild::TransferSpec::HacFromTo {
+                            from: Self::arg_addr_at(&args, 0, hook)?,
+                            to: Self::arg_addr_at(&args, 1, hook)?,
+                            amount: Self::arg_amount(&args, 2, hook)?,
+                        }
+                    } else {
+                        txbuild::TransferSpec::Hac {
+                            to: Self::arg_addr(&args, hook)?,
+                            amount: Self::arg_amount(&args, 1, hook)?,
+                        }
+                    }
+                } else if matches!(hook, "attach_transfer_sat" | "attach_transfer_sat_post") {
+                    if args.len() >= 3 {
+                        let satoshi = Self::arg_u64(&args, 2, hook)?;
+                        if satoshi > field::SATOSHI_MAX {
+                            return Err(self.fault(&format!(
+                                "{hook}: {satoshi} SAT exceeds the {} ceiling",
+                                field::SATOSHI_MAX
+                            )));
+                        }
+                        txbuild::TransferSpec::SatFromTo {
+                            from: Self::arg_addr_at(&args, 0, hook)?,
+                            to: Self::arg_addr_at(&args, 1, hook)?,
+                            satoshi,
+                        }
+                    } else {
+                        let satoshi = Self::arg_u64(&args, 1, hook)?;
+                        if satoshi > field::SATOSHI_MAX {
+                            return Err(self.fault(&format!(
+                                "{hook}: {satoshi} SAT exceeds the {} ceiling",
+                                field::SATOSHI_MAX
+                            )));
+                        }
+                        txbuild::TransferSpec::Sat {
+                            to: Self::arg_addr(&args, hook)?,
+                            satoshi,
+                        }
+                    }
+                } else if args.len() >= 4 {
+                    txbuild::TransferSpec::AssetFromTo {
+                        from: Self::arg_addr_at(&args, 0, hook)?,
+                        to: Self::arg_addr_at(&args, 1, hook)?,
+                        serial: Self::arg_u64(&args, 2, hook)?,
+                        atoms: Self::arg_u64(&args, 3, hook)?,
+                    }
+                } else {
+                    txbuild::TransferSpec::Asset {
+                        to: Self::arg_addr(&args, hook)?,
+                        serial: Self::arg_u64(&args, 1, hook)?,
+                        atoms: Self::arg_u64(&args, 2, hook)?,
+                    }
+                };
+                if post {
+                    self.mods.transfers_after.push(spec);
+                } else {
+                    self.mods.transfers_before.push(spec);
+                }
+                Ok(Value::Nil)
+            }
+            "deploy" => {
+                let name = match args.first() {
+                    Some(Value::Bytes(b)) => String::from_utf8(b.clone())
+                        .map_err(|_| self.fault("deploy name must be UTF-8"))?,
+                    _ => return Err(self.fault("test.deploy takes a contract name")),
+                };
+                // REFACTOR §2: `deploy(name, construct?)` — the two-argument form
+                // is now the rule; a third argument is a directed error (same
+                // text as the compile-time site pre-check).
+                if args.len() > 2 {
+                    return Err(self.fault("test.deploy takes at most 2 arguments"));
+                }
+                let construct = match args.get(1) {
+                    Some(Value::Bytes(b)) => b.clone(),
+                    None | Some(Value::Nil) => Vec::new(),
+                    _ => return Err(self.fault("test.deploy construct argument must be bytes")),
+                };
+                self.submit_deploy(&name, &construct)
+            }
+            "advance" => {
+                let n = match args.first() {
+                    Some(Value::U8(n)) => *n as u64,
+                    Some(Value::U16(n)) => *n as u64,
+                    Some(Value::U32(n)) => *n as u64,
+                    Some(Value::U64(n)) => *n,
+                    _ => return Err(self.fault("test.advance takes a block count")),
+                };
+                if n == 0 {
+                    return Err(self.fault("test.advance needs at least one block"));
+                }
+                self.submit_advance(n, "test.advance")?;
+                Ok(Value::Nil)
+            }
+            "advance_to" => {
+                // FIX-PLAN WP9b F9.5 (K13): absolute-height sugar over the
+                // relative `test.advance`. The conversion happens here; the
+                // relative advance machinery (segment/height law) is unchanged.
+                let n = Self::arg_u64(&args, 0, "test.advance_to")?;
+                let cur = self.chain.height();
+                if n < cur {
+                    return Err(self.fault(&format!(
+                        "test.advance_to: target height {n} is below the current height {cur}"
+                    )));
+                }
+                if n > cur {
+                    self.submit_advance(n - cur, "test.advance_to")?;
+                }
+                Ok(Value::Nil)
+            }
+            "by" => {
+                let addr = Self::arg_addr(&args, "test.by")?;
+                let account = self
+                    .account_name_of_addr(&addr)
+                    .map_err(|e| self.fault(&e))?;
+                self.mods.by = Some(account);
+                Ok(Value::Nil)
+            }
+            "signers" => {
+                let list = match args.first() {
+                    Some(Value::Compo(c)) if c.is_list() => c
+                        .list_ref()
+                        .map_err(|e| self.fault(&format!("test.signers: {e}")))?
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    _ => return Err(self.fault("test.signers takes a list of addresses")),
+                };
+                let mut names = Vec::new();
+                for item in list {
+                    let Value::Address(a) = item else {
+                        return Err(self.fault("test.signers takes a list of addresses"));
+                    };
+                    let n = self.account_name_of_addr(&a).map_err(|e| self.fault(&e))?;
+                    names.push(n);
+                }
+                self.mods.signers = names;
+                Ok(Value::Nil)
+            }
+            "gas" => {
+                // Integer literals take their natural width (99 → u8), so the
+                // hook accepts any unsigned width up to the u8 gas ceiling.
+                let g = Self::arg_u64(&args, 0, "test.gas")?;
+                if g > u8::MAX as u64 {
+                    return Err(self.fault("test.gas exceeds the u8 gas ceiling"));
+                }
+                self.mods.gas = Some(g as u8);
+                Ok(Value::Nil)
+            }
+            "fee" => {
+                // Golden T7 C3 (was BTP T5 / WP9b F9.1 amount TEXT): `test.fee`
+                // takes an Amount VALUE — the same input law as `test.set_hac`
+                // (`zhu_to_hac` / `unit_to_hac` / … bytes, and since T11 the
+                // tight literal form directly: `test.fee(1:248)` lands as the
+                // desugared zhu integer). The retired text form (`"1:248"`)
+                // gets no directed hint: it fails `arg_amount`'s decode with
+                // the generic shape error, like any other non-Amount bytes.
+                // `test.new_tx()` still resets the draft to the file
+                // default (1:240).
+                let amt = Self::arg_amount(&args, 0, "test.fee")?;
+                if amt.is_negative() {
+                    return Err(self.fault("test.fee: amount is negative"));
+                }
+                self.mods.fee = Some(amt);
+                Ok(Value::Nil)
+            }
+            "message" | "blob" => {
+                let b = Self::arg_bytes(&args, 0, "test.message/blob")?;
+                let (cap, what) = if hook == "message" {
+                    (self.guards.message_max, "test.message")
+                } else {
+                    (self.guards.blob_max, "test.blob")
+                };
+                if b.len() > cap {
+                    return Err(self.fault(&format!(
+                        "{what} size {} exceeds the cap {cap} (guard, not truncation)",
+                        b.len()
+                    )));
+                }
+                if hook == "message" {
+                    self.mods.messages.push(b);
+                } else {
+                    self.mods.blobs.push(b);
+                }
+                Ok(Value::Nil)
+            }
+            "set_hac" => {
+                let who = Self::arg_addr(&args, "test.set_hac")?;
+                let amt = Self::arg_amount(&args, 1, "test.set_hac")?;
+                self.chain
+                    .set_hac(&who, &amt)
+                    .map_err(|e| self.fault(&format!("test.set_hac: {e}")))?;
+                self.push_setting_line(format!(
+                    "hac {} = {}",
+                    name_or_addr_merged(&who, &self.section.render_names),
+                    crate::runner::render_amount(&amt)
+                ));
+                Ok(Value::Nil)
+            }
+            "set_sat" => {
+                let who = Self::arg_addr(&args, "test.set_sat")?;
+                let sat = Self::arg_u64(&args, 1, "test.set_sat")?;
+                self.chain
+                    .set_sat(&who, sat)
+                    .map_err(|e| self.fault(&format!("test.set_sat: {e}")))?;
+                self.push_setting_line(format!(
+                    "sat {} = {sat}",
+                    name_or_addr_merged(&who, &self.section.render_names)
+                ));
+                Ok(Value::Nil)
+            }
+            "set_asset" => {
+                let who = Self::arg_addr(&args, "test.set_asset")?;
+                let serial = Self::arg_u64(&args, 1, "test.set_asset")?;
+                let amt = Self::arg_amount(&args, 2, "test.set_asset")?;
+                self.chain
+                    .set_asset(&who, serial, &amt)
+                    .map_err(|e| self.fault(&format!("test.set_asset: {e}")))?;
+                // The balance-setting law (DEF-TESTRT-3, old `record_balance_
+                // setting`): `asset <who> = <serial> <amount_text>` — whole-MEI
+                // values render as the plain integer (the old DSL kept the text
+                // verbatim; e.g. "100"), anything finer as the canonical
+                // `value:unit` form (same atom count either way).
+                self.push_setting_line(format!(
+                    "asset {} = {serial} {}",
+                    name_or_addr_merged(&who, &self.section.render_names),
+                    asset_amount_text(&amt)
+                ));
+                Ok(Value::Nil)
+            }
+            "set_diamonds" => {
+                let who = Self::arg_addr(&args, "test.set_diamonds")?;
+                let list = match args.get(1) {
+                    Some(Value::Compo(c)) if c.is_list() => c
+                        .list_ref()
+                        .map_err(|e| self.fault(&format!("test.set_diamonds: {e}")))?
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    _ => return Err(self.fault("test.set_diamonds takes a list of names")),
+                };
+                let mut names = Vec::new();
+                for item in list {
+                    let Value::Bytes(b) = item else {
+                        return Err(self.fault("test.set_diamonds takes a list of names"));
+                    };
+                    names.push(
+                        String::from_utf8(b)
+                            .map_err(|_| self.fault("test.set_diamonds names must be UTF-8"))?,
+                    );
+                }
+                self.chain
+                    .set_diamonds(&who, &names)
+                    .map_err(|e| self.fault(&format!("test.set_diamonds: {e}")))?;
+                self.push_setting_line(format!(
+                    "diamond {} = [{}]",
+                    name_or_addr_merged(&who, &self.section.render_names),
+                    names.join(", ")
+                ));
+                Ok(Value::Nil)
+            }
+            "set_storage" => {
+                let contract = Self::arg_addr(&args, "test.set_storage")?;
+                let key = Self::arg_bytes(&args, 1, "test.set_storage")?;
+                let value = Self::arg_bytes(&args, 2, "test.set_storage")?;
+                let cadr = vm::ContractAddress::from_addr(contract)
+                    .map_err(|e| self.fault(&format!("test.set_storage: {e}")))?;
+                self.chain
+                    .chain
+                    .set_contract_kv(
+                        &cadr,
+                        Value::Bytes(key.clone()),
+                        Value::Bytes(value.clone()),
+                    )
+                    .map_err(|e| self.fault(&format!("test.set_storage: {e}")))?;
+                self.push_setting_line(format!(
+                    "storage {} {} = {}",
+                    name_or_addr_merged(&contract, &self.section.render_names),
+                    crate::runner::render_key(&key),
+                    crate::runner::render_value(&value)
+                ));
+                Ok(Value::Nil)
+            }
+            // T12: `test.storage(target, key)` — the persistent-KV READ symmetric
+            // to `test.set_storage`: same target/key space, same value encoding.
+            // Reads the settled fork disk at the current height, classified the
+            // way the contract-side `storage.get` (`VMState::sload`) sees it:
+            // absent (never written, or rent settled to zero) → Nil; live → the
+            // stored value; recoverable (live credit burnt, recover credit left)
+            // → the directed `StorageNotActive` fault. A pure read: no segment,
+            // no setting line, no receipt — observable state without footprint.
+            "storage" => {
+                let contract = Self::arg_addr(&args, "test.storage")?;
+                let key = Self::arg_bytes(&args, 1, "test.storage")?;
+                let cadr = vm::ContractAddress::from_addr(contract)
+                    .map_err(|e| self.fault(&format!("test.storage: {e}")))?;
+                let read = self
+                    .chain
+                    .chain
+                    .get_contract_kv(&cadr, &Value::Bytes(key))
+                    .map_err(|e| self.fault(&format!("test.storage: {e}")))?;
+                Ok(match read {
+                    ContractKvRead::Active(v) => v,
+                    ContractKvRead::Absent => Value::Nil,
+                    ContractKvRead::Recoverable(_) => {
+                        return Err(self.fault(
+                            "test.storage: storage not active (live credit burnt, \
+                         recover credit remains — the contract-side read faults too)",
+                        ));
+                    }
+                })
+            }
+            "balance_hac" => {
+                let who = Self::arg_addr(&args, "test.balance_hac")?;
+                let balance = self
+                    .chain
+                    .chain
+                    .balance(&who)
+                    .map_err(|e| self.fault(&format!("test.balance_hac: {e}")))?;
+                let amt = balance.map(|b| b.hacash).unwrap_or_else(Amount::zero);
+                Ok(Value::Bytes(amt.encode()))
+            }
+            "balance_sat" => {
+                let who = Self::arg_addr(&args, "test.balance_sat")?;
+                let balance = self
+                    .chain
+                    .chain
+                    .balance(&who)
+                    .map_err(|e| self.fault(&format!("test.balance_sat: {e}")))?;
+                let sat = balance.map(|b| b.satoshi.to_satoshi().uint()).unwrap_or(0);
+                Ok(Value::U64(sat))
+            }
+            "balance_fungible" => {
+                let who = Self::arg_addr(&args, "test.balance_fungible")?;
+                let serial = Self::arg_u64(&args, 1, "test.balance_fungible")?;
+                let balance = self
+                    .chain
+                    .chain
+                    .balance(&who)
+                    .map_err(|e| self.fault(&format!("test.balance_fungible: {e}")))?;
+                // The fungible model the contract functions expose (raw serial
+                // in, the host owns the encoding): serial 1 = HAC in zhu,
+                // 2 = satoshi, anything else = the asset's zhu-atom count.
+                let read = match serial {
+                    1 => balance
+                        .map(|b| b.hacash.to_zhu_u128().unwrap_or(0))
+                        .unwrap_or(0),
+                    2 => balance
+                        .map(|b| b.satoshi.to_satoshi().uint() as u128)
+                        .unwrap_or(0),
+                    _ => balance
+                        .and_then(|b| {
+                            b.assets
+                                .as_list()
+                                .iter()
+                                .find(|a| a.serial.uint() == serial)
+                                .map(|a| a.amount.uint() as u128)
+                        })
+                        .unwrap_or(0),
+                };
+                Ok(Value::U128(read))
+            }
+            "balance_diamonds" => {
+                let who = Self::arg_addr(&args, "test.balance_diamonds")?;
+                // The owned-list record (0x10 || addr) carries the real names —
+                // the same source the lock lines render from.
+                let mut key = vec![0x10u8];
+                key.extend_from_slice(who.as_bytes());
+                let raw = self
+                    .chain
+                    .chain
+                    .state_get(&key)
+                    .map_err(|e| self.fault(&format!("test.balance_diamonds: {e}")))?;
+                let names: VecDeque<Value> = raw
+                    .and_then(|r| {
+                        field::DiamondOwnedForm::decode(&r).ok().map(|(f, _)| {
+                            f.names
+                                .as_ref()
+                                .chunks_exact(field::DiamondName::SIZE)
+                                .map(|c| Value::Bytes(c.to_vec()))
+                                .collect::<VecDeque<_>>()
+                        })
+                    })
+                    .unwrap_or_default();
+                Ok(Value::Compo(
+                    CompoItem::list(names).map_err(|e| self.fault(&format!("{e}")))?,
+                ))
+            }
+            "view" => {
+                let target = Self::arg_addr(&args, "test.view")?;
+                let fname = Self::arg_bytes(&args, 1, "test.view")?;
+                self.submit_view(target, &fname, &args[2..])
+            }
+            // BTP T5: the raw-selector sibling — arg 1 is the exact 4-byte
+            // selector, taken verbatim (never a UTF-8 name).
+            "view_raw" => {
+                let target = Self::arg_addr(&args, "test.view_raw")?;
+                let selector = Self::arg_bytes(&args, 1, "test.view_raw")?;
+                self.submit_view_raw(target, &selector, &args[2..])
+            }
+            "height" => Ok(Value::U64(self.chain.height())),
+            "log" => {
+                let parts: Vec<String> = args.iter().map(crate::simexec::value_text).collect();
+                self.live_print(&format!("  [test] log {}", parts.join(" ")));
+                Ok(Value::Nil)
+            }
+            "expect_log" => self.expect_log(&args),
+            "unlock" => {
+                let addr = Self::arg_addr(&args, "test.unlock")?;
+                let script = self.section.lockscripts.get(&addr).ok_or_else(|| {
+                    self.fault("test.unlock: address is not an instantiated lockscript")
+                })?;
+                let leaf = match args.get(1) {
+                    Some(Value::Bytes(b)) => {
+                        let name = String::from_utf8(b.clone())
+                            .map_err(|_| self.fault("test.unlock leaf name must be UTF-8"))?;
+                        script
+                            .leaves
+                            .iter()
+                            .find(|l| l.name == name)
+                            .ok_or_else(|| {
+                                self.fault(&format!("test.unlock: no leaf named '{name}'"))
+                            })?
+                    }
+                    Some(Value::U8(n)) => script.leaves.get(*n as usize).ok_or_else(|| {
+                        self.fault(&format!("test.unlock: leaf index {n} out of range"))
+                    })?,
+                    Some(Value::U16(n)) => script.leaves.get(*n as usize).ok_or_else(|| {
+                        self.fault(&format!("test.unlock: leaf index {n} out of range"))
+                    })?,
+                    Some(Value::U32(n)) => script.leaves.get(*n as usize).ok_or_else(|| {
+                        self.fault(&format!("test.unlock: leaf index {n} out of range"))
+                    })?,
+                    Some(Value::U64(n)) => {
+                        let idx = usize::try_from(*n).unwrap_or(usize::MAX);
+                        script.leaves.get(idx).ok_or_else(|| {
+                            self.fault(&format!("test.unlock: leaf index {n} out of range"))
+                        })?
+                    }
+                    _ => {
+                        return Err(
+                            self.fault("test.unlock takes (addr, leaf name or index, witness?)")
+                        );
+                    }
+                };
+                let witness = match args.get(2) {
+                    None | Some(Value::Nil) => Vec::new(),
+                    Some(v) => crate::witness::encode_witness(v)
+                        .map_err(|e| self.fault(&format!("test.unlock witness: {e}")))?,
+                };
+                let addrs: Vec<ContractAddress> = leaf
+                    .libs
+                    .iter()
+                    .map(|a| {
+                        ContractAddress::from_addr(*a)
+                            .map_err(|e| self.fault(&format!("test.unlock lib: {e}")))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let adrlibs = ContractAddrListW1::from(addrs)
+                    .map_err(|e| self.fault(&format!("test.unlock libs: {e}")))?;
+                let mut prove = P2SHScriptProve::new();
+                prove.argvkey = BytesW2::from(witness)
+                    .map_err(|e| self.fault(&format!("test.unlock witness: {e}")))?;
+                prove.adrlibs = adrlibs;
+                prove.codeconf = Uint1::from(leaf.codeconf.raw());
+                prove.lockbox = BytesW2::from(leaf.lockbox.clone())
+                    .map_err(|e| self.fault(&format!("test.unlock lockbox: {e}")))?;
+                prove.merkels = leaf.proof.clone();
+                self.mods.p2sh_proves.push((addr, prove));
+                Ok(Value::Nil)
+            }
+            "submit" => {
+                // F8.10: `test.submit(mc, args, by?, gas?, signers?, message?,
+                // blob?)` — the inline envelope primitive. Unspecified slots
+                // fall back to the envelope DRAFT (the ambient default); given
+                // slots apply to this call only — the draft is never mutated
+                // (the draft form and its reset law stay exactly as they were).
+                // Zero-arg `test.submit()` submits the current envelope without
+                // a user-written maincall.
+                if args.is_empty() {
+                    return self.submit_envelope_only();
+                }
+                let name = match args.first() {
+                    Some(Value::Bytes(b)) => String::from_utf8(b.clone())
+                        .map_err(|_| self.fault("test.submit maincall name must be UTF-8"))?,
+                    _ => {
+                        return Err(self.fault(
+                            "test.submit takes the maincall name as its first argument \
+                         (a string literal), or no arguments for an envelope-only submit",
+                        ));
+                    }
+                };
+                if args.len() > 7 {
+                    return Err(self.fault(
+                        "test.submit takes at most 7 arguments \
+                     (mc, args, by?, gas?, signers?, message?, blob?)",
+                    ));
+                }
+                let call_args: Vec<Value> = match args.get(1) {
+                    None | Some(Value::Nil) => Vec::new(),
+                    Some(Value::Compo(c)) if c.is_list() => c
+                        .list_ref()
+                        .map_err(|e| self.fault(&format!("test.submit: {e}")))?
+                        .iter()
+                        .cloned()
+                        .collect(),
+                    // A single non-list value = the one-argument shorthand (the
+                    // callable params are scalar-typed; there is no list param).
+                    Some(other) => vec![other.clone()],
+                };
+                let mut env = self.mods.clone();
+                match args.get(2) {
+                    None | Some(Value::Nil) => {}
+                    Some(Value::Address(a)) => {
+                        let n = self.account_name_of_addr(a).map_err(|e| self.fault(&e))?;
+                        env.by = Some(n);
+                    }
+                    Some(_) => {
+                        return Err(
+                            self.fault("test.submit 'by' must be a declared account address")
+                        );
+                    }
+                }
+                match args.get(3) {
+                    None | Some(Value::Nil) => {}
+                    Some(_) => {
+                        let g = Self::arg_u64(&args, 3, "test.submit")?;
+                        if g > u8::MAX as u64 {
+                            return Err(self.fault("test.submit gas exceeds the u8 gas ceiling"));
+                        }
+                        env.gas = Some(g as u8);
+                    }
+                }
+                match args.get(4) {
+                    None | Some(Value::Nil) => {}
+                    Some(Value::Compo(c)) if c.is_list() => {
+                        let mut names = Vec::new();
+                        let items = c
+                            .list_ref()
+                            .map_err(|e| self.fault(&format!("test.submit: {e}")))?;
+                        for item in items.iter() {
+                            let Value::Address(a) = item else {
+                                return Err(
+                                    self.fault("test.submit 'signers' takes a list of addresses")
+                                );
+                            };
+                            let n = self.account_name_of_addr(a).map_err(|e| self.fault(&e))?;
+                            names.push(n);
+                        }
+                        env.signers = names;
+                    }
+                    Some(_) => {
+                        return Err(self.fault("test.submit 'signers' takes a list of addresses"));
+                    }
+                }
+                for (idx, cap, what, is_blob) in [
+                    (
+                        5usize,
+                        self.guards.message_max,
+                        "test.submit message",
+                        false,
+                    ),
+                    (6usize, self.guards.blob_max, "test.submit blob", true),
+                ] {
+                    match args.get(idx) {
+                        None | Some(Value::Nil) => {}
+                        Some(Value::Bytes(b)) => {
+                            if b.len() > cap {
+                                return Err(self.fault(&format!(
+                                    "{what} size {} exceeds the cap {cap} (guard, not truncation)",
+                                    b.len()
+                                )));
+                            }
+                            if is_blob {
+                                env.blobs.push(b.clone());
+                            } else {
+                                env.messages.push(b.clone());
+                            }
+                        }
+                        Some(_) => return Err(self.fault(&format!("{what} must be bytes"))),
+                    }
+                }
+                self.submit_run_with(&name, call_args, &env)
+            }
+            _ => Err(self.fault(&format!(
+                "unknown test hook 0x{} ({})",
+                hex::encode(selector),
+                self.hooks.name_of(selector)
+            ))),
+        }
+    }
+}
+
+impl Context for TestRtHost<'_> {
+    fn services(&self) -> Arc<dyn ExecutionServices> {
+        self.services.clone()
+    }
+    fn env(&self) -> &Env {
+        &self.env
+    }
+    fn tx(&self) -> &dyn Transaction {
+        &self.tx_stub
+    }
+    fn exec_from(&self) -> ExecFrom {
+        self.exec_from
+    }
+    fn exec_from_set(&mut self, from: ExecFrom) {
+        self.exec_from = from;
+    }
+    fn check_sign(&mut self, _adr: &Address) -> sys::Rerr {
+        Ok(())
+    }
+    fn layer(&mut self) -> &mut dyn StateLayer {
+        &mut self.layer
+    }
+    fn emit_log(&mut self, entry: LogEntry) {
+        // Root-body `log(..)` output: the live print surface (§3.4.4 —
+        // height() / log() route to the `--verbose` live face; the m0 UX
+        // keeps them printed).
+        if entry.topic == "vm-debug" {
+            let text = String::from_utf8_lossy(&entry.data);
+            let parts: Vec<&str> = text.split('\u{1f}').skip(1).collect();
+            self.live_print(&format!("  [test] log {}", parts.join(" ")));
+            return;
+        }
+        if entry.topic == "vm"
+            && let Ok(log) = vm::VmLog::from_bytes(&entry.data)
+        {
+            let mut parts = vec![crate::simexec::value_text(&log.topic0)];
+            for t in [&log.topic1, &log.topic2, &log.topic3] {
+                if !matches!(t, Value::Nil) {
+                    parts.push(crate::simexec::value_text(t));
+                }
+            }
+            parts.push(crate::simexec::value_text(&log.data));
+            self.live_print(&format!("  [test] log {}", parts.join(" ")));
+        }
+    }
+    fn gas_remaining(&self) -> i64 {
+        self.gas_left
+    }
+    fn gas_charge(&mut self, gas: i64) -> sys::Rerr {
+        self.gas_left -= gas;
+        if self.gas_left < 0 {
+            return errf!(
+                "sandbox budget exhausted (guard: {})",
+                self.guards.gas_budget
+            );
+        }
+        Ok(())
+    }
+    fn gas_rebate(&mut self, gas: i64) -> sys::Rerr {
+        self.gas_left += gas;
+        Ok(())
+    }
+    fn gas_initialize(&mut self, budget: i64) -> sys::Rerr {
+        // The orchestration run is not a transaction: the sandbox budget is
+        // the guard's, and a stray re-initialization must not lift it.
+        let _ = budget;
+        Ok(())
+    }
+    fn gas_refund(&mut self) -> sys::Rerr {
+        Ok(())
+    }
+    fn snapshot_volatile(&self) -> Box<dyn std::any::Any> {
+        Box::new((self.gas_left,))
+    }
+    fn restore_volatile(&mut self, snap: Box<dyn std::any::Any>) {
+        if let Ok(gas) = snap.downcast::<(i64,)>() {
+            self.gas_left = gas.0;
+        }
+    }
+    fn action_call(&mut self, kind: u16, _body: Vec<u8>) -> sys::Ret<ActOut> {
+        errf!("orchestration VM: action {kind:04x} has no chain side")
+    }
+    fn vm_take(&mut self) -> Option<Box<dyn Vm>> {
+        self.vm.take()
+    }
+    fn vm_put(&mut self, vm: Box<dyn Vm>) {
+        self.vm = Some(vm);
+    }
+    fn as_context_mut(&mut self) -> &mut dyn Context {
+        self
+    }
+    fn tex_ledger(&self) -> &TexLedger {
+        &self.tex
+    }
+    fn p2sh_set(&mut self, _addr: Address, _p2sh: Box<dyn P2sh>) -> sys::Rerr {
+        Ok(())
+    }
+    fn vm_log_relaxed(&self) -> bool {
+        self.debug_logs
+    }
+    fn set_vm_log_relaxed(&mut self, on: bool) {
+        self.debug_logs = on;
+    }
+
+    // ---- the external-lib seam (§3.3.3, D-H2-1; REFACTOR §1.A.4) ----
+
+    fn has_external_bindings(&self) -> bool {
+        true
+    }
+    fn is_external_lib(&self, lib: u8) -> bool {
+        lib == TEST_LIB_IDX || lib == MAIN_LIB_IDX
+    }
+    fn external_call(
+        &mut self,
+        lib: u8,
+        selector: &[u8],
+        _effect: u8,
+        param: Box<dyn std::any::Any>,
+    ) -> Ret<Box<dyn std::any::Any>> {
+        // REFACTOR §1.A.4 — dispatch routes BY LIB SLOT: the test slot feeds
+        // the hook table; the main slot reverse-looks the selector up in the
+        // section's maincall set and submits through `submit_run`. The
+        // routing is structural: a maincall named like a hook (`main.advance`
+        // with a maincall `advance`) can never be shadowed by the hook table
+        // and needs no reserved-word checks (§0.1).
+        if lib != TEST_LIB_IDX && lib != MAIN_LIB_IDX {
+            return errf!("external dispatch outside the test/main libs ({lib})");
+        }
+        // Guard: the dispatch cap counts every dispatch on either slot
+        // (§3.4.8 — the transaction-count backstop).
+        self.dispatch_count += 1;
+        if self.dispatch_count > self.guards.dispatch_cap {
+            return errf!(
+                "orchestration dispatch cap exceeded ({} > {}; guard, not truncation)",
+                self.dispatch_count,
+                self.guards.dispatch_cap
+            );
+        }
+        let selector: [u8; 4] = selector
+            .try_into()
+            .map_err(|_| sys::Error::fault("external selector width must be 4"))?;
+        let param = *param
+            .downcast::<Value>()
+            .map_err(|_| sys::Error::fault("external param must be a vm Value"))?;
+        // Keep the env height in step with the fork (advance moves it).
+        self.env.block.height = self.chain.height();
+        // --verbose live surface: the external call sequence (slot /
+        // method+args / return), §3.4.7.
+        let dbg_line = self.verbose.then(|| {
+            let name = if lib == MAIN_LIB_IDX {
+                match self.maincall_of_selector(&selector) {
+                    Some(n) => format!("main.{n}"),
+                    None => format!("main.<0x{}>", hex::encode(selector)),
+                }
+            } else {
+                format!("test.{}", self.hooks.name_of(&selector))
+            };
+            let args: Vec<String> = unpack_argv(param.clone())
+                .iter()
+                .map(crate::simexec::value_text)
+                .collect();
+            format!(
+                "  [ext] #{} {name}({})",
+                self.dispatch_count,
+                args.join(", ")
+            )
+        });
+        let ret = if lib == MAIN_LIB_IDX {
+            self.dispatch_main(&selector, param)?
+        } else {
+            self.dispatch(&selector, param)?
+        };
+        if let Some(line) = dbg_line {
+            self.live_print(&format!("{} => {}", line, crate::simexec::value_text(&ret)));
+        }
+        Ok(Box::new(ret))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Value helpers
+// ---------------------------------------------------------------------------
+
+/// Unpack the argv container: Nil → [], Tuple → items, anything else → [v].
+pub fn unpack_argv(param: Value) -> Vec<Value> {
+    match param {
+        Value::Nil => Vec::new(),
+        Value::Tuple(t) => t.to_vec(),
+        other => vec![other],
+    }
+}
+
+/// F9.2 / BTP T5: one log list as a single diagnostic line — the root-wide
+/// `seen_logs` for the no-receipt miss, or the scoped receipt's logs for the
+/// receipt-scoped miss.
+fn render_log_list(logs: &[LogRecord], render_names: &[(String, Address)]) -> String {
+    if logs.is_empty() {
+        return "(no logs recorded in this root so far)".to_string();
+    }
+    logs.iter()
+        .map(|log| {
+            format!(
+                "log {} {}",
+                name_or_addr_merged(&log.emitter, render_names),
+                log.parts.join(" ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// F9.2: candidate text forms of one `test.expect_log` pattern. Integer
+/// patterns compare in decimal; bytes patterns are accepted BOTH as
+/// readable text and as the lock-rendered `0x`-hex form (the lock keeps
+/// bytes hex while `--verbose` renders printable text).
+fn log_pattern_candidates(v: &Value) -> Option<Vec<String>> {
+    let mut out = match v {
+        Value::U8(n) => vec![n.to_string()],
+        Value::U16(n) => vec![n.to_string()],
+        Value::U32(n) => vec![n.to_string()],
+        Value::U64(n) => vec![n.to_string()],
+        Value::U128(n) => vec![n.to_string()],
+        Value::Bytes(b) => vec![
+            String::from_utf8_lossy(b).to_string(),
+            format!("0x{}", hex::encode(b)),
+        ],
+        _ => return None,
+    };
+    out.sort();
+    out.dedup();
+    Some(out)
+}
+
+pub(super) fn tuple_items(v: &Value) -> Option<Vec<Value>> {
+    match v {
+        Value::Tuple(t) => Some(t.to_vec()),
+        _ => None,
+    }
+}
+
+pub(super) fn pack_tuple(items: Vec<Value>) -> Value {
+    match items.len() {
+        0 => Value::Nil,
+        1 => items.into_iter().next().unwrap(),
+        _ => match TupleItem::new(items) {
+            Ok(t) => Value::Tuple(t),
+            Err(e) => panic!("hook tuple pack failed: {e:?}"),
+        },
+    }
+}
+
+/// Integer carried by `require failed: <N>[uXX]`. Nil for every other receipt.
+fn require_code_value(error: Option<&str>) -> Value {
+    let Some(rest) = error.and_then(|t| t.strip_prefix("require failed: ")) else {
+        return Value::Nil;
+    };
+    let digits: String = rest
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        return Value::Nil;
+    }
+    match digits.parse::<u64>() {
+        Ok(n) => Value::U64(n),
+        Err(_) => match digits.parse::<u128>() {
+            Ok(n) => Value::U128(n),
+            Err(_) => Value::Nil,
+        },
+    }
+}
+
+/// The receipt as `(ok, error, require_code, gas_c, gas_r, gas_s)`.
+/// `require_code` (`r[2]`) is the integer from `require failed: <N>`, or nil
+/// when the receipt is not a require failure. `r[1]` stays the receipt text.
+pub fn receipt_value(r: &Receipt) -> Value {
+    let items = vec![
+        Value::Bool(r.ok),
+        Value::Bytes(r.error.clone().map(|e| e.into_bytes()).unwrap_or_default()),
+        require_code_value(r.error.as_deref()),
+        Value::U64(r.gas_compute),
+        Value::U64(r.gas_resource),
+        Value::U64(r.gas_storage),
+    ];
+    match TupleItem::new(items) {
+        Ok(t) => Value::Tuple(t),
+        Err(e) => panic!("receipt tuple pack failed: {e:?}"),
+    }
+}
+
+/// The balance-setting amount text for `test.set_asset` (DEF-TESTRT-3): the
+/// frozen track kept the DSL amount text verbatim, so whole-MEI values
+/// render as the plain integer ("100" — the FT balance-step texts), and
+/// anything finer as the canonical `value:unit` fin form. Same atom count
+/// either way.
+fn asset_amount_text(a: &Amount) -> String {
+    match a.to_unit_u128_exact(field::UNIT_MEI) {
+        Ok(mei) => mei.to_string(),
+        Err(_) => a.to_fin_string(),
+    }
+}

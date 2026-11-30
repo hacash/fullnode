@@ -555,12 +555,7 @@ impl HacashConsensus {
     }
 
     fn clean_invalid_diamond_mint_txs(&self, view: &dyn ChainView, txpool: &dyn TxPool) -> Rerr {
-        let Some(snapshot) = (match view.optimistic_canonical() {
-            Ok(snapshot) => snapshot,
-            // A fatal/stopping engine must propagate, never be flattened into
-            // a silent skip (§5 of the error-system design).
-            Err(e) => return Err(e),
-        }) else {
+        let Some(snapshot) = view.optimistic_canonical()? else {
             return Ok(());
         };
         let start_epoch = snapshot.epoch;
@@ -796,12 +791,12 @@ impl TxPolicy for HacashConsensus {
         txs: Vec<Hash>,
         height: u64,
     ) {
-        if height % 5 == 0 {
-            if let Err(e) = self.clean_invalid_diamond_mint_txs(view, txpool) {
-                // Best-effort pool maintenance (§10): record the failure and
-                // keep the pool untouched; never judge mint txs invalid here.
-                eprintln!("[minter] clean_invalid_diamond_mint_txs failed: {}", e);
-            }
+        if height.is_multiple_of(5)
+            && let Err(e) = self.clean_invalid_diamond_mint_txs(view, txpool)
+        {
+            // Best-effort pool maintenance (§10): record the failure and
+            // keep the pool untouched; never judge mint txs invalid here.
+            eprintln!("[minter] clean_invalid_diamond_mint_txs failed: {}", e);
         }
         if txs.len() > 1 {
             let _ = txpool.drain(&txs[1..]);
@@ -873,7 +868,7 @@ impl BlockProducer for HacashConsensus {
         // until one executes; a failed top bid must not hide the next. Execute
         // itself admits at most one mint (subsequent diamonds fail the number check).
         let mut diamond_candidates = Vec::<TxRef>::new();
-        if pre_height > 0 && pre_height % 5 == 0 {
+        if pre_height > 0 && pre_height.is_multiple_of(5) {
             txpool.iter(Self::TX_GROUP_DIAMOND_MINT, &mut |txpkg: &base::TxPkg| {
                 if diamond_candidates.len() >= max_candidates {
                     return false;
@@ -905,12 +900,7 @@ impl BlockProducer for HacashConsensus {
 
         // §8.1 steps 3-6: strict read session. `state_canonical()` captures head hash,
         // height and branch snapshot under one read guard (no interleaved root persist).
-        let Some(session) = (match engine.state_canonical() {
-            Ok(session) => session,
-            // `Err(EngineUnavailable)` (fatal/stopping) propagates to the
-            // miner loop instead of being flattened into a busy skip (§5).
-            Err(e) => return Err(e),
-        }) else {
+        let Some(session) = engine.state_canonical()? else {
             return Ok(None);
         };
         let head_hash = session.head_hash();
@@ -930,12 +920,11 @@ impl BlockProducer for HacashConsensus {
         if newdifn == 0 {
             newdifn = LOWEST_DIFFICULTY;
         }
-        if self.difficulty.is_asert_height(next_height) || !self.mint_conf.is_mainnet() {
-            if let Some((diff, _)) =
+        if (self.difficulty.is_asert_height(next_height) || !self.mint_conf.is_mainnet())
+            && let Some((diff, _)) =
                 self.preview_next_difficulty(next_height, engine.block_history().as_ref())?
-            {
-                newdifn = diff;
-            }
+        {
+            newdifn = diff;
         }
         blk.difficulty = Uint4::from(newdifn);
 

@@ -1,18 +1,21 @@
 use super::super::*;
 
 impl<'a> Lower<'a> {
-
     /// Branch to `label` when `node` evaluates nonzero (`when_true`) or zero.
     /// Fuses comparisons into single conditional branches (the 0/1
     /// materialization disappears), including the `addi rd, rd, -K; c.beqz`
     /// compare-with-small-constant form. Operand evaluation order and fault
     /// behavior are identical to `eval`.
-    pub(crate) fn branch_cond(&mut self, node: &dyn IRNode, when_true: bool, label: usize) -> Ret<()> {
+    pub(crate) fn branch_cond(
+        &mut self,
+        node: &dyn IRNode,
+        when_true: bool,
+        label: usize,
+    ) -> Ret<()> {
         if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
             return self.branch_cond(&*w.node, when_true, label);
         }
-        let op = Bytecode::try_from_u8(node.bytecode())
-            .map_err(|e| format!("rv64 lower: {e}"))?;
+        let op = Bytecode::try_from_u8(node.bytecode()).map_err(|e| format!("rv64 lower: {e}"))?;
         use Bytecode::*;
         match op {
             NOT => {
@@ -185,8 +188,7 @@ impl<'a> Lower<'a> {
                                 let t = self.push_vreg();
                                 self.li_k(t, k);
                                 self.pop_vreg(); // the ref (value still in r)
-                                let (a_reg, b_reg) =
-                                    if lit_left { (t, r) } else { (r, t) };
+                                let (a_reg, b_reg) = if lit_left { (t, r) } else { (r, t) };
                                 if swap {
                                     self.asm.branch(f3, b_reg, a_reg, label);
                                 } else {
@@ -286,12 +288,12 @@ impl<'a> Lower<'a> {
                 flatten_or(&*w.node, out);
                 return;
             }
-            if Bytecode::try_from_u8(node.bytecode()).ok() == Some(Bytecode::OR) {
-                if let Some(d) = node.as_any().downcast_ref::<IRNodeDouble>() {
-                    flatten_or(&*d.subx, out);
-                    flatten_or(&*d.suby, out);
-                    return;
-                }
+            if Bytecode::try_from_u8(node.bytecode()).ok() == Some(Bytecode::OR)
+                && let Some(d) = node.as_any().downcast_ref::<IRNodeDouble>()
+            {
+                flatten_or(&*d.subx, out);
+                flatten_or(&*d.suby, out);
+                return;
             }
             out.push(node);
         }
@@ -321,7 +323,7 @@ impl<'a> Lower<'a> {
             }
             // structural identity of the shared x: the serialized prefix
             // form is a pure function of the subtree
-            let key = xnode.serialize();
+            let key = xnode.serialize()?;
             match &x_key {
                 None => {
                     x_key = Some(key);
@@ -335,8 +337,10 @@ impl<'a> Lower<'a> {
         let x = x.ok_or("rv64 lower: internal: empty membership chain")?;
         // x must be a plain int value (a u128 x is a (lo, hi) pair; the
         // interpreter's bytes/address EQ carries content-equality faces)
-        if matches!(node_res_ty(x, self.slot)?, Ty::Bytes | Ty::Address | Ty::List | Ty::Map)
-            || self.int_width(x) == Some(128)
+        if matches!(
+            node_res_ty(x, self.slot)?,
+            Ty::Bytes | Ty::Address | Ty::List | Ty::Map
+        ) || self.int_width(x) == Some(128)
         {
             return Ok(false);
         }
@@ -354,7 +358,12 @@ impl<'a> Lower<'a> {
         if mx {
             self.nil_guard_tag(self.vstack.len() - 1, 90);
         }
-        let xv = loc_reg(*self.vstack.last().ok_or("rv64 lower: membership x missing")?);
+        let xv = loc_reg(
+            *self
+                .vstack
+                .last()
+                .ok_or("rv64 lower: membership x missing")?,
+        );
         // scratch registers ride ABOVE x (a pop-first push would re-hand x's
         // own pool register — the control.rs eq-branch re-hand hazard)
         let t = self.push_vreg();
@@ -387,7 +396,8 @@ impl<'a> Lower<'a> {
     }
 
     /// Store an int value register into a local slot (banked home or frame).
-    pub(crate) fn store_int_slot(&mut self, slot: u8, v: u8) {        if let Some(r) = self.bank_int(slot) {
+    pub(crate) fn store_int_slot(&mut self, slot: u8, v: u8) {
+        if let Some(r) = self.bank_int(slot) {
             self.kill_fwd_reg(r);
             if r != v {
                 self.asm.mv(r, v);
@@ -580,7 +590,10 @@ impl<'a> Lower<'a> {
             self.nil_guard_flag(slot, 90);
         }
         let t = loc_reg(
-            *self.vstack.last().ok_or("rv64 lower: maxmin operand missing")?,
+            *self
+                .vstack
+                .last()
+                .ok_or("rv64 lower: maxmin operand missing")?,
         );
         // slot's current value: bank write home (segment boundary = this
         // PUT), copying across from the read home when they differ

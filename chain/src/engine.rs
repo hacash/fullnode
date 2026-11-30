@@ -92,6 +92,10 @@ impl Drop for SyncCancelRegistration<'_> {
     }
 }
 
+// P1 exception: Accepted carries a full execution job; boxing it would change
+// the engine/sync job-passing API (consensus-layer data flow); the difference
+// is only an on-stack size hint, with no behavioral benefit.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum ApplyResult {
     Accepted(ApplyAccepted),
     Duplicate(Hash),
@@ -454,26 +458,24 @@ impl ChainEngine {
         }
         // The block is durably accepted; publish consensus-owned arrival
         // metadata (never on replay/rebuild). A callback error is engine-fatal (§4.2).
-        if !stored_replay {
-            if let Err(e) = self.consensus.on_block_accepted(&pkg, self) {
-                let fatal = if e.is_abort() {
-                    e
-                } else {
-                    sys::Error::abort(format!("consensus.on_block_accepted failed: {}", e))
-                        .with_code("core_failed")
-                };
-                let fatal = self
-                    .handle_error(
-                        Phase::PostCommit,
-                        "consensus.on_block_accepted",
-                        Some(height),
-                        Some(&pkg.hash()),
-                        Err::<(), _>(fatal),
-                    )
-                    .unwrap_err();
-                if matches!(post_commit, PostCommitPolicy::StopPipeline) {
-                    return Err(fatal);
-                }
+        if !stored_replay && let Err(e) = self.consensus.on_block_accepted(&pkg, self) {
+            let fatal = if e.is_abort() {
+                e
+            } else {
+                sys::Error::abort(format!("consensus.on_block_accepted failed: {}", e))
+                    .with_code("core_failed")
+            };
+            let fatal = self
+                .handle_error(
+                    Phase::PostCommit,
+                    "consensus.on_block_accepted",
+                    Some(height),
+                    Some(&pkg.hash()),
+                    Err::<(), _>(fatal),
+                )
+                .unwrap_err();
+            if matches!(post_commit, PostCommitPolicy::StopPipeline) {
+                return Err(fatal);
             }
         }
         if maintain_runtime_caches && is_head {
@@ -544,10 +546,7 @@ impl ChainEngine {
     /// Rebuild runtime-only historical caches after a sync run. Both new
     /// collections are complete before either live cache is replaced.
     pub(crate) fn rebuild_runtime_caches(&self) -> Rerr {
-        let tip = match self.store.block_store().available_cursor()? {
-            Some(tip) => tip,
-            None => 0,
-        };
+        let tip = self.store.block_store().available_cursor()?.unwrap_or(0);
         let root_height = self.tree.root_height();
         let recent_start = root_height
             .saturating_sub(self.config.unstable_block)

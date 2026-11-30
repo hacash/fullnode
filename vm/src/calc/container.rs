@@ -54,8 +54,7 @@ pub const CALC_PROFILE_RV64IMC_B: u8 = CALC_PROFILE_BITMANIP | CALC_PROFILE_COMP
 /// activation must bring its own pricing table on a new profile value.
 pub const CALC_PROFILE_ADMITTED_MASK: u8 = CALC_PROFILE_BITMANIP | CALC_PROFILE_COMPRESSED;
 
-const PROFILE_KNOWN_MASK: u8 =
-    CALC_PROFILE_BITMANIP | CALC_PROFILE_COMPRESSED | CALC_PROFILE_HASH;
+const PROFILE_KNOWN_MASK: u8 = CALC_PROFILE_BITMANIP | CALC_PROFILE_COMPRESSED | CALC_PROFILE_HASH;
 
 /// Decoder whitelist (B / C / HASH encodings exist in the tree). Bits
 /// 3..=7 are reserved and disabled per SPEC §2: a future fork defines
@@ -226,6 +225,8 @@ impl CalcContainer {
 
     /// Adjacent RX / R / RW segments starting at [`CODE_BASE`], matching the
     /// historical three-region pack for tests that still pass separate blobs.
+    // P1 exception (clippy::too_many_arguments): calc container evaluation (consensus-facing)
+    #[allow(clippy::too_many_arguments)]
     pub fn from_regions(
         profile: u8,
         mem_kib: u32,
@@ -279,7 +280,9 @@ impl CalcContainer {
                     .checked_add(bss_len)
                     .expect("calc container: with_bss overflows memsz");
             }
-            None => self.segs.push(CalcSegment::rw(self.guest_end() as u32, vec![], bss_len)),
+            None => self
+                .segs
+                .push(CalcSegment::rw(self.guest_end() as u32, vec![], bss_len)),
         }
         self
     }
@@ -339,7 +342,10 @@ impl CalcContainer {
     }
 
     pub fn seg_recs(&self) -> Vec<(u32, u32, u8)> {
-        self.segs.iter().map(|s| (s.vaddr, s.memsz, s.flags)).collect()
+        self.segs
+            .iter()
+            .map(|s| (s.vaddr, s.memsz, s.flags))
+            .collect()
     }
 }
 
@@ -374,10 +380,7 @@ pub fn min_mem_kib_for(guest_end: u64, input_max: u64, output_max: u64) -> Optio
         & !15;
     let input_base = need_top.checked_add(output_max)?.checked_add(15)? & !15;
     let mem_len = input_base.checked_add(input_max)?;
-    let mut kib = mem_len
-        .saturating_sub(CODE_BASE)
-        .saturating_add(1023)
-        / 1024;
+    let mut kib = mem_len.saturating_sub(CODE_BASE).saturating_add(1023) / 1024;
     if kib < CALC_MEM_KIB_MIN as u64 {
         kib = CALC_MEM_KIB_MIN as u64;
     }
@@ -517,7 +520,7 @@ impl CalcContainer {
                 if s.filesz() != s.memsz {
                     return Err(err("calc container executable bss not allowed"));
                 }
-                if s.data.len() as u64 % code_align != 0 {
+                if !(s.data.len() as u64).is_multiple_of(code_align) {
                     return Err(err("calc container code_len invalid"));
                 }
                 // IALIGN: the segment BASE must satisfy the profile's fetch
@@ -525,7 +528,7 @@ impl CalcContainer {
                 // segment-relative offset, so an unaligned vaddr would accept
                 // instruction streams a spec-compliant RISC-V (and any zkVM)
                 // faults on at fetch time.
-                if start % code_align != 0 {
+                if !start.is_multiple_of(code_align) {
                     return Err(err(if compressed {
                         "calc container code vaddr not 2-byte aligned"
                     } else {
@@ -553,7 +556,7 @@ impl CalcContainer {
         if !entry_in_x {
             return Err(err("calc container entry outside code"));
         }
-        if entry_u % code_align != 0 {
+        if !entry_u.is_multiple_of(code_align) {
             return Err(err(if compressed {
                 "calc container entry not 2-byte aligned"
             } else {

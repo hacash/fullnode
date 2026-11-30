@@ -75,7 +75,7 @@ vm_defs! {
     }
 }
 
-pub fn search_act_by_id<'a>(id: u8, exts: &'a [ActDefTy]) -> Option<&'a ActDefTy> {
+pub fn search_act_by_id(id: u8, exts: &[ActDefTy]) -> Option<&ActDefTy> {
     exts.iter().find(|def| def.0 == id)
 }
 

@@ -22,6 +22,20 @@ pub struct BlockV1 {
 
 pub type StdBlock = BlockV1;
 
+/// Block intro fields, in wire order (see the codec layout docs).
+type BlockIntroParts = (
+    Uint1,
+    BlockHeight,
+    Timestamp,
+    Hash,
+    Hash,
+    Uint4,
+    Uint4,
+    Uint4,
+    Fixed2,
+    usize,
+);
+
 impl BlockV1 {
     pub const VERSION: u8 = 1;
     /// Fixed header size: version + height + timestamp + prevhash + mrklroot
@@ -87,20 +101,7 @@ impl BlockV1 {
         out
     }
 
-    fn read_intro(
-        buf: &[u8],
-    ) -> Ret<(
-        Uint1,
-        BlockHeight,
-        Timestamp,
-        Hash,
-        Hash,
-        Uint4,
-        Uint4,
-        Uint4,
-        Fixed2,
-        usize,
-    )> {
+    fn read_intro(buf: &[u8]) -> Ret<BlockIntroParts> {
         let mut r = Reader::new(buf);
         let version: Uint1 = r.read()?;
         if version.uint() != Self::VERSION {
@@ -274,7 +275,7 @@ impl PowBlockBuild for BlockV1 {
 }
 
 fn mrkl_merge(list: &[Hash]) -> Vec<Hash> {
-    let mut res = Vec::with_capacity((list.len() + 1) / 2);
+    let mut res = Vec::with_capacity(list.len().div_ceil(2));
     let mut i = 0usize;
     while i < list.len() {
         let lh = &list[i];

@@ -1,7 +1,6 @@
 use super::super::*;
 
 impl<'a> Lower<'a> {
-
     /* ---- T1/T9/T12 (pure-compute subset extension) ------------------- */
 
     /// T12: TNIL/TIS/TID/TLIST/TMAP — the interpreter peeks the operand's
@@ -52,7 +51,7 @@ impl<'a> Lower<'a> {
                 return errf!(
                     "rv64 lower: opcode {op:?} is outside the translatable kernel subset \
                      (a container value cannot be used as a value)"
-                )
+                );
             }
             Ty::Int => match self.int_width(sub) {
                 Some(1) => 1,
@@ -66,7 +65,7 @@ impl<'a> Lower<'a> {
                         "rv64 lower: opcode {op:?} is outside the translatable kernel subset \
                          (the operand's static type is unknown — a bool-ish mixed flow cannot \
                          answer a type test)"
-                    )
+                    );
                 }
             },
         };
@@ -97,7 +96,7 @@ impl<'a> Lower<'a> {
                 return errf!(
                     "rv64 lower: expression nesting exceeds the 8-value register pool \
                      (kernel subset limit)"
-                )
+                );
             }
         };
         // TLIST/TMAP: no kernel value is ever a compo (list escapes reject;
@@ -169,20 +168,24 @@ impl<'a> Lower<'a> {
                     "rv64 lower: opcode {op:?} is outside the translatable kernel subset \
                      (the operand must be a statically sized uint — the interpreter's strict \
                      extract_u128 faults CastParamFail(72) on anything else)"
-                )
+                );
             }
         };
         let mnil = self.nil_val(&*n.subx);
         self.eval_int(&*n.subx)?;
         if mnil {
             // Nil → the strict extractor's CastParamFail(72)
-            let depth = match self.vstack.len().checked_sub(Self::entries_of_width(Some(w))) {
+            let depth = match self
+                .vstack
+                .len()
+                .checked_sub(Self::entries_of_width(Some(w)))
+            {
                 Some(d) => d,
                 None => {
                     return errf!(
                         "rv64 lower: expression nesting exceeds the 8-value register pool \
                          (kernel subset limit)"
-                    )
+                    );
                 }
             };
             self.nil_guard_tag(depth, 72);
@@ -213,7 +216,9 @@ impl<'a> Lower<'a> {
             debug_assert!(s >= 0, "sqrt64 site without a reserved save area");
             self.asm.sd(d, S0, s);
             let lbl = if op == Bytecode::SQRTUP {
-                *self.sqrt64up_lbl.get_or_insert_with(|| self.asm.new_label())
+                *self
+                    .sqrt64up_lbl
+                    .get_or_insert_with(|| self.asm.new_label())
             } else {
                 *self.sqrt64_lbl.get_or_insert_with(|| self.asm.new_label())
             };
@@ -282,7 +287,7 @@ impl<'a> Lower<'a> {
                 return errf!(
                     "rv64 lower: expression nesting exceeds the 8-value register pool \
                      (kernel subset limit)"
-                )
+                );
             }
         };
         let dlo = loc_reg(self.vstack[base]);
@@ -301,7 +306,9 @@ impl<'a> Lower<'a> {
             self.asm.sd(dlo, S0, s);
             self.asm.sd(dhi, S0, s + 8);
             let lbl = if op == Bytecode::SQRTUP {
-                *self.sqrt128up_lbl.get_or_insert_with(|| self.asm.new_label())
+                *self
+                    .sqrt128up_lbl
+                    .get_or_insert_with(|| self.asm.new_label())
             } else {
                 *self.sqrt128_lbl.get_or_insert_with(|| self.asm.new_label())
             };
@@ -648,7 +655,7 @@ impl<'a> Lower<'a> {
                                 return errf!(
                                     "rv64 lower: expression nesting exceeds the 8-value \
                                      register pool (kernel subset limit)"
-                                )
+                                );
                             }
                         };
                         self.asm.lbu(s2, S0, self.tag_base + td as i32);
@@ -663,7 +670,7 @@ impl<'a> Lower<'a> {
                                 return errf!(
                                     "rv64 lower: expression nesting exceeds the 8-value \
                                      register pool (kernel subset limit)"
-                                )
+                                );
                             }
                         };
                         self.asm.lbu(s1, S0, self.tag_base + td as i32);
@@ -671,7 +678,11 @@ impl<'a> Lower<'a> {
                     }
                 }
                 self.xlg_load_lhs(idx, wl);
-                let cmp_op = if lg == Eq { Bytecode::EQ } else { Bytecode::NEQ };
+                let cmp_op = if lg == Eq {
+                    Bytecode::EQ
+                } else {
+                    Bytecode::NEQ
+                };
                 if wl == Some(128) || wr == Some(128) {
                     let b = self.pop_u128_pair(wr); // rhs
                     let a = self.pop_u128_pair(wl); // lhs
@@ -709,7 +720,7 @@ impl<'a> Lower<'a> {
                             return errf!(
                                 "rv64 lower: expression nesting exceeds the 8-value \
                                  register pool (kernel subset limit)"
-                            )
+                            );
                         }
                     });
                 }

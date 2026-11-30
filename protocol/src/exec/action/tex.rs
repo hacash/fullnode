@@ -622,11 +622,11 @@ impl base::ActionExecute for TexCellRepeat {
         content.verify(ctx)?;
         validate_repeat_bundle(self)?;
         let params = crate::execution_params(ctx.services().as_ref())?;
-        check_repeat_action_caps(&params, self)?;
-        check_repeat_dia_get_budget(self, &params)?;
-        let envelope =
-            (field::Uint2::from(TexCellRepeat::KIND).size() + self.addr.size() + self.sign.size())
-                as i64;
+        check_repeat_action_caps(params, self)?;
+        check_repeat_dia_get_budget(self, params)?;
+        let envelope = (field::Uint2::from(TexCellRepeat::KIND).size()
+            + self.addr.size()
+            + self.sign.size()) as i64;
         let payload = self.cells.size() as i64;
         let times = self.times() as i64;
         let gas = if self.has_asset_transfer_cell() {
@@ -652,7 +652,7 @@ mod tests {
     use field::{
         AssetAmt, AssetAmtW1, AssetSmelt, Balance, BlockHeight, BytesW1, DiamondName,
         DiamondNameListMax200, DiamondNumber, DiamondNumberAuto, DiamondOwnedForm, DiamondSto,
-        Inscripts, SatoshiAuto, Uint1, Uint8, UNIT_ZHU,
+        Inscripts, SatoshiAuto, UNIT_ZHU, Uint1, Uint8,
     };
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -757,8 +757,7 @@ mod tests {
         /// resolution runs against the real transaction address list.
         fn new(tx: StdTransaction) -> Self {
             let mut env = Env::default();
-            env.chain.consensus_flags =
-                hacash_params::MAINNET_PARAMS.protocol.diamond_form_flag;
+            env.chain.consensus_flags = hacash_params::MAINNET_PARAMS.protocol.diamond_form_flag;
             env.block.height = 1;
             env.tx = TxInfo {
                 ty: tx.ty(),
@@ -1196,9 +1195,15 @@ mod tests {
         for name in &get_names {
             assert_eq!(state.diamond(name).unwrap().unwrap().address, maker_addr);
         }
-        assert_eq!(state.balance(&maker_addr).unwrap().unwrap().diamond.uint(), 1);
+        assert_eq!(
+            state.balance(&maker_addr).unwrap().unwrap().diamond.uint(),
+            1
+        );
         // Taker seeded 1 (name 3), gained 2 in the pay, sent 1 back in the get.
-        assert_eq!(state.balance(&taker_addr).unwrap().unwrap().diamond.uint(), 2);
+        assert_eq!(
+            state.balance(&taker_addr).unwrap().unwrap().diamond.uint(),
+            2
+        );
         drop(state);
         assert_ledger_residual_zero(&ctx);
         crate::exec::tex::do_settlement(&mut ctx).unwrap();
@@ -1266,10 +1271,8 @@ mod tests {
             cells(AddrOrPtr::Addr(bystander)),
             &maker,
         ));
-        CoreState::wrap(ctx.layer()).balance_set(
-            &bystander,
-            &Balance::hac(Amount::coin_u128(9000, UNIT_ZHU)),
-        );
+        CoreState::wrap(ctx.layer())
+            .balance_set(&bystander, &Balance::hac(Amount::coin_u128(9000, UNIT_ZHU)));
         let err = run_directed_cells(&mut ctx).unwrap_err().to_string();
         assert!(err.contains("must be the transaction main"), "{err}");
         assert_eq!(
@@ -1678,10 +1681,7 @@ mod tests {
         tx
     }
 
-    fn tex_bundle(
-        authorizer: &sys::Account,
-        cells: Vec<TexCell>,
-    ) -> ActionRef {
+    fn tex_bundle(authorizer: &sys::Account, cells: Vec<TexCell>) -> ActionRef {
         Arc::new(
             TexCellExecute::create_signed(Address::from(*authorizer.address()), cells, authorizer)
                 .unwrap(),
@@ -1757,10 +1757,7 @@ mod tests {
         }
         assert_eq!(dia_balance(&mut ctx, &payer_addr), 0);
         assert_eq!(dia_balance(&mut ctx, &recipient_addr), 2);
-        assert_eq!(
-            dia_balance(&mut ctx, &crate::params::SETTLEMENT_ADDR),
-            0
-        );
+        assert_eq!(dia_balance(&mut ctx, &crate::params::SETTLEMENT_ADDR), 0);
         assert_ledger_diamonds_drained(&ctx);
     }
 
@@ -2012,10 +2009,7 @@ mod tests {
             typed_tx(
                 &payer,
                 vec![payer_addr],
-                vec![tex_bundle(
-                    &payer,
-                    vec![TexCell::DiaPay { diamonds }],
-                )],
+                vec![tex_bundle(&payer, vec![TexCell::DiaPay { diamonds }])],
             )
         };
 
@@ -2368,7 +2362,9 @@ mod tests {
         let bundle =
             TexCellExecute::create_signed(Address::from(*authorizer.address()), cells, authorizer)
                 .unwrap();
-        tx.push_action_in(Arc::new(TexCellRepeat::from_signed(&bundle, times).unwrap()));
+        tx.push_action_in(Arc::new(
+            TexCellRepeat::from_signed(&bundle, times).unwrap(),
+        ));
         tx.fill_sign_account(main).unwrap();
         tx
     }
@@ -2533,14 +2529,9 @@ mod tests {
         let payload: i64 = 5;
 
         let build = |cells: Vec<TexCell>, times: u16| {
-            let mut ctx = DirectedCtx::new(repeat_tx(
-                &taker,
-                vec![taker_addr],
-                cells,
-                times,
-                &maker,
-            ))
-            .with_gas_meter();
+            let mut ctx =
+                DirectedCtx::new(repeat_tx(&taker, vec![taker_addr], cells, times, &maker))
+                    .with_gas_meter();
             CoreState::wrap(ctx.layer()).balance_set(&taker_addr, &Balance::hac(fund.clone()));
             CoreState::wrap(ctx.layer()).asset_set(
                 &serial,
@@ -2610,7 +2601,10 @@ mod tests {
         flat.gas_initialize(111_911).unwrap();
         run_all_actions(&mut flat).unwrap();
         assert_eq!(flat.gas_used(), Some(2 * 9 * (envelope + payload)));
-        assert_eq!(ctx.gas_used(), Some(flat.gas_used().unwrap() - 9 * envelope));
+        assert_eq!(
+            ctx.gas_used(),
+            Some(flat.gas_used().unwrap() - 9 * envelope)
+        );
 
         // Asset tier: times=10 → 9F + 10 × 9P.
         let mut ctx = build(asset_cells, 10);
@@ -2644,14 +2638,8 @@ mod tests {
             haczhu: Fold64::from(1000).unwrap(),
         }];
 
-        let mut ctx = DirectedCtx::new(repeat_tx(
-            &taker,
-            vec![taker_addr],
-            asset_cells,
-            2,
-            &maker,
-        ))
-        .with_gas_meter();
+        let mut ctx = DirectedCtx::new(repeat_tx(&taker, vec![taker_addr], asset_cells, 2, &maker))
+            .with_gas_meter();
         CoreState::wrap(ctx.layer()).balance_set(
             &maker_addr,
             &Balance::hac(Amount::coin_u128(10_000, UNIT_ZHU)),
@@ -2671,14 +2659,8 @@ mod tests {
         assert!(err.to_string().contains("gas not initialized"), "{err}");
 
         // Non-asset times=2: gas = P > 0 → fails uninitialized, no cell ran.
-        let mut ctx = DirectedCtx::new(repeat_tx(
-            &taker,
-            vec![taker_addr],
-            plain_cells,
-            2,
-            &maker,
-        ))
-        .with_gas_meter();
+        let mut ctx = DirectedCtx::new(repeat_tx(&taker, vec![taker_addr], plain_cells, 2, &maker))
+            .with_gas_meter();
         CoreState::wrap(ctx.layer()).balance_set(
             &maker_addr,
             &Balance::hac(Amount::coin_u128(10_000, UNIT_ZHU)),
@@ -2708,7 +2690,10 @@ mod tests {
         ));
         let err = run_repeat(&mut ctx).unwrap_err();
         assert!(err.to_string().contains("DiaGet total"), "{err}");
-        assert!(ctx.tex.diatrs.is_empty(), "no cell may run before the error");
+        assert!(
+            ctx.tex.diatrs.is_empty(),
+            "no cell may run before the error"
+        );
 
         // 50 × 200 = 10,000 passes the precheck and executes — `record_diamond_get`
         // only guards overflow, the recorded `dia` net goes negative, and the

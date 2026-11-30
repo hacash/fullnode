@@ -1,7 +1,6 @@
 use super::super::*;
 
 impl<'a> Lower<'a> {
-
     /// `slot OP= value` — the compound-assignment lowering shared by the
     /// `XOP` opcode (slots 0–63) and the T8 high-slot local compound
     /// fragment `IRLIST[value, GET idx; SWAP; op; PUT idx]` (slots ≥ 64);
@@ -40,72 +39,70 @@ impl<'a> Lower<'a> {
         } else {
             (None, None)
         };
-        if let Some(k) = int_literal(value).filter(|_| w < 128) {
-            if Self::arith_k_handles(kop, k) {
-                if xop_old_nil {
-                    self.nil_guard_flag(idx, 71);
-                }
-                if let Some(r) = self.bank_int(idx) {
-                    self.kill_fwd_reg(r);
-                    if self.emit_arith_k(kop, r, k, w) {
-                        // narrow-PUT face: compound writes only grow the shadow
-                        // (C13: the checked arithmetic above stays — fault
-                        // face — but its shadow grow is dead when no read of
-                        // the slot remains; store_is_dead carries the
-                        // loop-carried / backedge exemptions)
-                        if !self.store_is_dead(idx) {
-                            self.shadow_grow(idx, self.int_width(value));
-                        }
-                        return Ok(());
-                    }
-                    unreachable!("arith_k_handles said yes");
-                }
-                let off = self.slot_offset(idx);
-                let sc1 = self.asm.sc1;
-                self.asm.ld(sc1, S0, off);
-                if !self.emit_arith_k(kop, sc1, k, w) {
-                    unreachable!("arith_k_handles said yes");
-                }
-                if self.store_is_dead(idx) {
-                    self.fwd_int[idx as usize] = None;
-                } else {
-                    self.asm.sd(sc1, S0, off);
-                    // narrow-PUT face: compound writes only grow the shadow
-                    self.shadow_grow(idx, self.int_width(value));
-                    // BUG-018: the addi-path store went to memory
-                    // through the dedicated scratch (sc1 is never a
-                    // pool home), so there is nothing to cache — but
-                    // a forward record left by an EARLIER store to
-                    // this slot must die with it, or the next
-                    // empty-stack GET reads the stale register
-                    // (`a += 1u64` immediately read returned the
-                    // pre-XOP value in Im/Imc).
-                    self.fwd_int[idx as usize] = None;
-                }
-                return Ok(());
+        if let Some(k) = int_literal(value).filter(|_| w < 128)
+            && Self::arith_k_handles(kop, k)
+        {
+            if xop_old_nil {
+                self.nil_guard_flag(idx, 71);
             }
+            if let Some(r) = self.bank_int(idx) {
+                self.kill_fwd_reg(r);
+                if self.emit_arith_k(kop, r, k, w) {
+                    // narrow-PUT face: compound writes only grow the shadow
+                    // (C13: the checked arithmetic above stays — fault
+                    // face — but its shadow grow is dead when no read of
+                    // the slot remains; store_is_dead carries the
+                    // loop-carried / backedge exemptions)
+                    if !self.store_is_dead(idx) {
+                        self.shadow_grow(idx, self.int_width(value));
+                    }
+                    return Ok(());
+                }
+                unreachable!("arith_k_handles said yes");
+            }
+            let off = self.slot_offset(idx);
+            let sc1 = self.asm.sc1;
+            self.asm.ld(sc1, S0, off);
+            if !self.emit_arith_k(kop, sc1, k, w) {
+                unreachable!("arith_k_handles said yes");
+            }
+            if self.store_is_dead(idx) {
+                self.fwd_int[idx as usize] = None;
+            } else {
+                self.asm.sd(sc1, S0, off);
+                // narrow-PUT face: compound writes only grow the shadow
+                self.shadow_grow(idx, self.int_width(value));
+                // BUG-018: the addi-path store went to memory
+                // through the dedicated scratch (sc1 is never a
+                // pool home), so there is nothing to cache — but
+                // a forward record left by an EARLIER store to
+                // this slot must die with it, or the next
+                // empty-stack GET reads the stale register
+                // (`a += 1u64` immediately read returned the
+                // pre-XOP value in Im/Imc).
+                self.fwd_int[idx as usize] = None;
+            }
+            return Ok(());
         }
         // T7: constant-rhs absorption on a u128 slot — the staged
         // old pair updates in place, no rhs evaluation at all (the
         // `x += 1` shape on a 16-byte cell; the rhs literal's own
         // width is irrelevant, the common width is the slot's 128).
-        if staged128 {
-            if let Some(k) = int_literal(value) {
-                if self.slot_w.get(idx as usize).copied().flatten() != Some(128) {
-                    return errf!(
-                        "rv64 lower: opcode XOP is outside the translatable kernel \
+        if staged128 && let Some(k) = int_literal(value) {
+            if self.slot_w.get(idx as usize).copied().flatten() != Some(128) {
+                return errf!(
+                    "rv64 lower: opcode XOP is outside the translatable kernel \
                          subset (a u128 compound result cannot fit a narrower slot — \
                          keep the slot's width uniform)"
-                    );
-                }
-                if xop_old_nil {
-                    self.nil_guard_flag(idx, 71);
-                }
-                self.emit_xop128_k(kop, idx, k, slo.unwrap(), shi.unwrap())?;
-                let _ = self.pop_vreg(); // staged hi
-                let _ = self.pop_vreg(); // staged lo
-                return Ok(());
+                );
             }
+            if xop_old_nil {
+                self.nil_guard_flag(idx, 71);
+            }
+            self.emit_xop128_k(kop, idx, k, slo.unwrap(), shi.unwrap())?;
+            let _ = self.pop_vreg(); // staged hi
+            let _ = self.pop_vreg(); // staged lo
+            return Ok(());
         }
         self.eval_int(value)?;
         if xop_old_nil {
@@ -230,9 +227,7 @@ impl<'a> Lower<'a> {
             .copied()
             .flatten()
             .filter(|r| {
-                self.fwd_enabled()
-                    && self.fwd_slot_ok(idx as usize)
-                    && self.fwd_reg_reissuable(*r)
+                self.fwd_enabled() && self.fwd_slot_ok(idx as usize) && self.fwd_reg_reissuable(*r)
             });
         // at statement level (empty pool) the first pool registers
         // are free and window-resident, so the slot traffic
@@ -324,7 +319,6 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-
     /* ---- checked arithmetic: `d = d OP rhs` ---- */
 
     /// Task-1 A3: range check `d < 2^w` — the interpreter computes an
@@ -391,7 +385,6 @@ impl<'a> Lower<'a> {
             _ => Self::entries_of_width(self.int_width(node)),
         })
     }
-
 
     /// Size-optimized forms: fault paths are one `jal` to a shared thunk, so
     /// the straight-line cost is the minimum the semantics allow.
@@ -538,7 +531,7 @@ impl<'a> Lower<'a> {
                 return errf!(
                     "rv64 lower: internal: arithmetic op {other:?} has no lowering (opcode \
                      outside the translatable kernel subset; plan should have rejected it)"
-                )
+                );
             }
         }
         Ok(())
@@ -604,7 +597,7 @@ impl<'a> Lower<'a> {
                 return errf!(
                     "rv64 lower: internal: swapped-destination form requested for \
                      non-commutative op {other:?}"
-                )
+                );
             }
         }
         Ok(())
@@ -649,9 +642,8 @@ impl<'a> Lower<'a> {
     /// `w` is the static result width (task-1 A3; see `emit_arith`).
     pub(crate) fn emit_arith_k(&mut self, op: Bytecode, d: u8, k: u64, w: u32) -> bool {
         use Bytecode::*;
-        let pow2j = |k: u64| -> Option<u32> {
-            (k != 0 && k.count_ones() == 1).then(|| k.trailing_zeros())
-        };
+        let pow2j =
+            |k: u64| -> Option<u32> { (k != 0 && k.count_ones() == 1).then(|| k.trailing_zeros()) };
         match op {
             ADD if k == 0 => {}
             ADD if k == 1 => {
@@ -1110,7 +1102,15 @@ impl<'a> Lower<'a> {
     /// decides the subtract; a carry means the true sum ≥ 2^128 > z and the
     /// wrapped residue is the true sum − 2^128 < z, so `sub` lands back in
     /// range. z's registers are read-only here.
-    pub(crate) fn emit_u128_addmod_inplace(&mut self, dlo: u8, dhi: u8, rlo: u8, rhi: u8, zlo: u8, zhi: u8) {
+    pub(crate) fn emit_u128_addmod_inplace(
+        &mut self,
+        dlo: u8,
+        dhi: u8,
+        rlo: u8,
+        rhi: u8,
+        zlo: u8,
+        zhi: u8,
+    ) {
         let (sc1, sc2) = (self.asm.sc1, self.asm.sc2);
         let l_sub = self.asm.new_label();
         let l_done = self.asm.new_label();

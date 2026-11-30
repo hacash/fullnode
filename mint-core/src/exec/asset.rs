@@ -56,10 +56,10 @@ fn execute_asset_create(
         }
         let tl = amd.ticket.length();
         let nl = amd.name.length();
-        if tl < 1 || tl > 10 {
+        if !(1..=10).contains(&tl) {
             return errf!("ticket length must be 1 ~ 10");
         }
-        if nl < 1 || nl > 32 {
+        if !(1..=32).contains(&nl) {
             return errf!("name length must be 1 ~ 32");
         }
         if !sys::check_readable_string(amd.ticket.as_ref()) {

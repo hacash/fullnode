@@ -44,7 +44,7 @@ pub fn builtin_leaf_wire(name: &str) -> Option<FieldWire> {
     BUILTIN_LEAVES
         .iter()
         .find(|(n, _)| *n == name)
-        .map(|(_, wire)| wire.clone())
+        .map(|(_, wire)| *wire)
 }
 
 /// Validate a schema set: unique kinds, unique names, complete closure over
@@ -154,30 +154,30 @@ pub fn schema_set_hash(schemas: &[ActionSchema], struct_schemas: &[StructSchema]
     struct_schemas.sort_by_key(|schema| schema.name);
     let mut hasher = Sha3_256::new();
     for schema in schemas {
-        hasher.update(&[(schema.kind >> 8) as u8, schema.kind as u8]);
+        hasher.update([(schema.kind >> 8) as u8, schema.kind as u8]);
         hasher.update(schema.name.as_bytes());
-        hasher.update(&[0]);
+        hasher.update([0]);
         for field in schema.fields {
             hasher.update(field.name.as_bytes());
-            hasher.update(&[0]);
+            hasher.update([0]);
             write_wire_hash(&mut hasher, &field.wire);
-            hasher.update(&[field.optional as u8]);
+            hasher.update([field.optional as u8]);
         }
         // Review facts are part of the codec identity: a grading or blob-class
         // change rotates the SDK profile like any other codec change.
         hasher.update(schema.audit_class.as_str().as_bytes());
-        hasher.update(&[0]);
-        hasher.update(&[schema.blob as u8]);
+        hasher.update([0]);
+        hasher.update([schema.blob as u8]);
         hasher.update([0xff]);
     }
     for struct_schema in struct_schemas {
         hasher.update(struct_schema.name.as_bytes());
-        hasher.update(&[0]);
+        hasher.update([0]);
         for field in struct_schema.fields {
             hasher.update(field.name.as_bytes());
-            hasher.update(&[0]);
+            hasher.update([0]);
             write_wire_hash(&mut hasher, &field.wire);
-            hasher.update(&[field.optional as u8]);
+            hasher.update([field.optional as u8]);
         }
         hasher.update([0xfe]);
     }

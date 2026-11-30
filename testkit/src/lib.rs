@@ -1,8 +1,10 @@
 //! In-process test support for the Hacash fullnode workspace.
 //!
-//! The module structure deliberately follows the former `fullnodedev/testkit`,
-//! while its implementations target the `base` 1.0 contracts.  It contains no
-//! global protocol setup and can therefore be used safely by parallel test
-//! crates that provide their own registry/profile.
+//! The simulation implementation moved to the dependency-free `simcore` crate
+//! (so `fitshc` no longer links the node composition root through `app`);
+//! this crate is a pure re-export shim that keeps every historical
+//! `testkit::sim::...` path resolving for downstream path-dependency
+//! consumers (e.g. the fullnodetest carrier crates). It contains no
+//! implementation code and no global protocol setup.
 
-pub mod sim;
+pub use simcore::sim;

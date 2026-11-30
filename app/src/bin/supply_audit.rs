@@ -297,12 +297,12 @@ fn run_audit(dir: &str, dump_path: Option<String>, top_n: usize) -> sys::Ret<()>
     // ---- issuance identity (mirrors mint/src/api/util/supply.rs) ----
     let height = root_height;
     let block_reward_238 = mint::minter::cumulative_block_reward(height) as u128 * UNIT_238;
-    let burned_fee: u128 = base_total.tx_fee_burn90_238.uint() as u128
-        + base_total.ast_vm_gas_burn_238.uint() as u128
-        + base_total.contract_protocol_cost_burn_238.uint() as u128
-        + mint_total.asset_issue_burn_238.uint() as u128
-        + mint_total.diamond_insc_burn_238.uint() as u128;
-    let blackhole: u128 = base_total.blackhole_hac_burn_238.uint() as u128;
+    let burned_fee: u128 = base_total.tx_fee_burn90_238.uint()
+        + base_total.ast_vm_gas_burn_238.uint()
+        + base_total.contract_protocol_cost_burn_238.uint()
+        + mint_total.asset_issue_burn_238.uint()
+        + mint_total.diamond_insc_burn_238.uint();
+    let blackhole: u128 = base_total.blackhole_hac_burn_238.uint();
     let interest: u128 = mint_total.channel_interest_238.uint() as u128;
     let circulation = block_reward_238 + interest - burned_fee - blackhole;
     let held = sum_balances + deposit_open + deposit_challenging;
@@ -326,23 +326,23 @@ fn run_audit(dir: &str, dump_path: Option<String>, top_n: usize) -> sys::Ret<()>
     println!("burned_fee                 = {} HAC", fmt_hac(burned_fee));
     println!(
         "  tx_fee_burn90            = {} HAC",
-        fmt_hac(base_total.tx_fee_burn90_238.uint() as u128)
+        fmt_hac(base_total.tx_fee_burn90_238.uint())
     );
     println!(
         "  ast_vm_gas               = {} HAC",
-        fmt_hac(base_total.ast_vm_gas_burn_238.uint() as u128)
+        fmt_hac(base_total.ast_vm_gas_burn_238.uint())
     );
     println!(
         "  contract_protocol_cost   = {} HAC",
-        fmt_hac(base_total.contract_protocol_cost_burn_238.uint() as u128)
+        fmt_hac(base_total.contract_protocol_cost_burn_238.uint())
     );
     println!(
         "  asset_issue              = {} HAC",
-        fmt_hac(mint_total.asset_issue_burn_238.uint() as u128)
+        fmt_hac(mint_total.asset_issue_burn_238.uint())
     );
     println!(
         "  diamond_insc             = {} HAC",
-        fmt_hac(mint_total.diamond_insc_burn_238.uint() as u128)
+        fmt_hac(mint_total.diamond_insc_burn_238.uint())
     );
     println!("blackhole_burn             = {} HAC", fmt_hac(blackhole));
     println!("=> current_circulation     = {} HAC", fmt_hac(circulation));
@@ -384,7 +384,7 @@ fn run_audit(dir: &str, dump_path: Option<String>, top_n: usize) -> sys::Ret<()>
     println!("DELTA (held - circulation)   = {} HAC", signed_hac(delta));
     println!(
         "cross-check MintTotal.channel_deposit_238 = {} HAC",
-        fmt_hac(mint_total.channel_deposit_238.uint() as u128)
+        fmt_hac(mint_total.channel_deposit_238.uint())
     );
     println!(
         "decode errors: balance={} channel={}",

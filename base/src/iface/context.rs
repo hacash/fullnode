@@ -20,10 +20,16 @@ pub fn verify_standalone_sign(msg: &Hash, addr: &Address, sign: &Sign) -> Rerr {
         sign.publickey.into_array(),
     ));
     if got != *addr {
-        return errf!("address {} signature verification failed", addr.to_readable());
+        return errf!(
+            "address {} signature verification failed",
+            addr.to_readable()
+        );
     }
     if !sys::Account::verify_signature(&msg.0, &sign.publickey, &sign.signature) {
-        return errf!("address {} signature verification failed", addr.to_readable());
+        return errf!(
+            "address {} signature verification failed",
+            addr.to_readable()
+        );
     }
     Ok(())
 }
@@ -71,6 +77,54 @@ pub trait Context {
     }
     fn layer(&mut self) -> &mut dyn StateLayer;
     fn emit_log(&mut self, entry: LogEntry);
+
+    /// T7: relaxed log values for contract debug output (`print`): when on,
+    /// the host `log_push` accepts a complex value (Tuple / Compo) in the
+    /// data slot of a `vm` log. Default off — production log_push keeps the
+    /// scalar check and complex values trap, on chain and in release runs
+    /// alike. Only simulation harnesses flip this (`fitshc test --debug`).
+    fn vm_log_relaxed(&self) -> bool {
+        false
+    }
+    /// T7: turn the relaxation on/off. Default: a no-op (production contexts
+    /// stay strict no matter what calls this).
+    fn set_vm_log_relaxed(&mut self, on: bool) {
+        let _ = on;
+    }
+
+    /// TESTRT §3.3.3 (WP-V): external-lib redirection seam. The test
+    /// orchestration VM redirects lib-idx calls (all four call keywords,
+    /// `Ext`/`Use` targets) to a host-side registry through these hooks.
+    /// Production contexts keep all three defaults: no external bindings
+    /// (the interpreter's cached fast-path gate stays `false` and
+    /// `external_call` is unreachable), so production behavior is inert.
+    /// Only the fitshc test harness overrides them.
+    fn has_external_bindings(&self) -> bool {
+        false
+    }
+    /// Whether lib idx `lib` routes to the host registry (`true` = redirect,
+    /// `false` = fall through to the normal lib-table resolution).
+    fn is_external_lib(&self, lib: u8) -> bool {
+        let _ = lib;
+        false
+    }
+    /// One redirected external lib call. `selector` is the 4-byte function
+    /// sign; `effect` is the EffectMode discriminant (0 = Edit, 1 = View,
+    /// 2 = Pure); `param` and the returned box carry the vm `Value` (base
+    /// cannot name vm types, so they ride `Box<dyn Any>` under the same
+    /// erasure law as `vm_call`'s return value). Domain failures come back
+    /// as an ordinary value (a receipt tuple); an `Err` is a host-internal
+    /// fault and aborts the orchestration run.
+    fn external_call(
+        &mut self,
+        lib: u8,
+        selector: &[u8],
+        effect: u8,
+        param: Box<dyn Any>,
+    ) -> Ret<Box<dyn Any>> {
+        let _ = (lib, selector, effect, param);
+        errf!("no external lib")
+    }
 
     // Gas and rollback. Volatile snapshots must preserve the implementation's
     // rollback law (currently charged gas remains while rebates roll back).

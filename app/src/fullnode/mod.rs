@@ -140,10 +140,10 @@ impl Fullnode {
         self.node.begin_shutdown();
         let mut worker_err = None;
         for app in &mut self.apps {
-            if let Err(e) = app.join() {
-                if worker_err.is_none() {
-                    worker_err = Some(e);
-                }
+            if let Err(e) = app.join()
+                && worker_err.is_none()
+            {
+                worker_err = Some(e);
             }
         }
         self.engine.shutdown()?;

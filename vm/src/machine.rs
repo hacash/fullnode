@@ -9,8 +9,14 @@ use base::{GasBuckets, IntentScope};
 use crate::rt::{AbstCall, CodeType, EntryKind};
 use crate::value::{ContractAddress, Value};
 
+#[cfg(test)]
+pub(crate) mod bench_calc_research;
+#[cfg(test)]
+mod calc_gas_tests;
 mod deferred;
 mod entry;
+#[cfg(test)]
+mod external_seam_tests;
 mod host;
 mod intent;
 mod interpreter;
@@ -21,10 +27,6 @@ mod sandbox;
 mod service;
 #[cfg(test)]
 pub(crate) mod test_ctx;
-#[cfg(test)]
-pub(crate) mod bench_calc_research;
-#[cfg(test)]
-mod calc_gas_tests;
 mod transfer;
 
 pub use deferred::DeferredRegistry;

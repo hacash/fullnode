@@ -136,9 +136,7 @@ pub(crate) fn balance_handler(ctx: &ApiExecCtx, req: ApiRequest) -> ApiResponse 
         Ok(v) => v,
         Err(e) => return api_error(&e.to_string()),
     };
-    let addresses = q_string(&req, "address", "")
-        .replace(' ', "")
-        .replace('\n', "");
+    let addresses = q_string(&req, "address", "").replace([' ', '\n'], "");
     let parts = addresses.split(',').collect::<Vec<_>>();
     if parts.is_empty() || (parts.len() == 1 && parts[0].is_empty()) {
         return api_error("address format invalid");

@@ -201,7 +201,7 @@ impl Value {
 
     pub fn extract_address(&self) -> VmrtRes<field::Address> {
         match self {
-            Address(adr) => Ok(adr.clone()),
+            Address(adr) => Ok(*adr),
             Bytes(adr) => address_from_bytes(adr).map_ire(CastParamFail),
             _ => itr_err_fmt!(CastParamFail, "cannot cast {:?} to address", self),
         }
@@ -215,7 +215,7 @@ impl Value {
     pub fn extract_fnsign(&self) -> VmrtRes<FnSign> {
         match self {
             U32(u) => Ok(u.to_be_bytes()),
-            Bytes(b) => checked_func_sign(&b),
+            Bytes(b) => checked_func_sign(b),
             _ => itr_err_fmt!(CastParamFail, "cannot cast {:?} to fn sign", self),
         }
     }

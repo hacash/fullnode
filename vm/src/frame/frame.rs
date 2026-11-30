@@ -148,6 +148,8 @@ impl Frame {
         self.heap.reset(self.heap.limit());
     }
 
+    // P1 exception (clippy::too_many_arguments): interpreter frame call path (consensus-facing); keeps call sites unchanged
+    #[allow(clippy::too_many_arguments)]
     fn prepare_common(
         &mut self,
         exec: ExecCtx,
@@ -183,6 +185,8 @@ impl Frame {
         Ok(())
     }
 
+    // P1 exception (clippy::too_many_arguments): interpreter frame call path (consensus-facing); keeps call sites unchanged
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_invoke_unchecked_shape(
         &mut self,
         exec: ExecCtx,
@@ -197,6 +201,8 @@ impl Frame {
         self.prepare_common(exec, bindings, fnobj, height, gas_extra, param, true, cap)
     }
 
+    // P1 exception (clippy::too_many_arguments): interpreter frame call path (consensus-facing); keeps call sites unchanged
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
         exec: ExecCtx,
@@ -218,6 +224,8 @@ impl Frame {
         )
     }
 
+    // P1 exception (clippy::too_many_arguments): interpreter frame call path (consensus-facing); keeps call sites unchanged
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_splice(
         &mut self,
         exec: ExecCtx,

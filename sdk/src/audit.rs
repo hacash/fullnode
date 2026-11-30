@@ -322,13 +322,11 @@ fn action_codeconf(action: &dyn Action) -> Option<u8> {
         .downcast_ref::<vm::action::ContractMainCall>()
     {
         Some(call.codeconf.uint())
-    } else if let Some(p2sh) = action
-        .as_any()
-        .downcast_ref::<vm::action::P2SHScriptProve>()
-    {
-        Some(p2sh.codeconf.uint())
     } else {
-        None
+        action
+            .as_any()
+            .downcast_ref::<vm::action::P2SHScriptProve>()
+            .map(|p2sh| p2sh.codeconf.uint())
     }
 }
 
@@ -619,7 +617,10 @@ mod tests {
     fn invalid_codeconf_is_not_masked_and_describe_fails() {
         let mut action = vm::action::ContractMainCall::new();
         action.codeconf = field::Uint1::from(4);
-        assert_eq!(action.description(), "Run main code (invalid codeconf 4, 0 bytes)");
+        assert_eq!(
+            action.description(),
+            "Run main code (invalid codeconf 4, 0 bytes)"
+        );
         let err = describe_action(&action, 0, "0", 0, &DescribeOptions::default()).unwrap_err();
         assert!(err.to_string().contains("invalid codeconf 4"), "{err}");
         assert!(code_type_name(1).unwrap().0 == "irnode");
@@ -638,7 +639,8 @@ mod tests {
         ));
         let select = AstSelect::create_by(1, 1, vec![transfer.clone()]).unwrap();
         let select: base::ActionRef = std::sync::Arc::new(select);
-        let desc = describe_action(select.as_ref(), 0, "0", 0, &DescribeOptions::default()).unwrap();
+        let desc =
+            describe_action(select.as_ref(), 0, "0", 0, &DescribeOptions::default()).unwrap();
         let children = desc.children.expect("ast_select collects children");
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].path, "0/0");
@@ -650,7 +652,8 @@ mod tests {
             AstSelect::create_by(1, 1, vec![transfer.clone()]).unwrap(),
         );
         let ast_if: base::ActionRef = std::sync::Arc::new(ast_if);
-        let desc = describe_action(ast_if.as_ref(), 0, "0", 0, &DescribeOptions::default()).unwrap();
+        let desc =
+            describe_action(ast_if.as_ref(), 0, "0", 0, &DescribeOptions::default()).unwrap();
         let children = desc.children.expect("ast_if collects children");
         assert_eq!(children.len(), 3);
         assert_eq!(children[0].path, "0/0/0");
@@ -662,7 +665,8 @@ mod tests {
     #[test]
     fn non_branching_ast_scope_actions_have_no_missing_walker_note() {
         let maincall: base::ActionRef = std::sync::Arc::new(vm::action::ContractMainCall::new());
-        let desc = describe_action(maincall.as_ref(), 0, "0", 0, &DescribeOptions::default()).unwrap();
+        let desc =
+            describe_action(maincall.as_ref(), 0, "0", 0, &DescribeOptions::default()).unwrap();
         assert!(desc.children.is_none());
         assert!(
             desc.audit_notes
@@ -689,11 +693,13 @@ fn maincall_body() -> String {
         timestamp: Some(1_755_223_764),
         gas_max: None,
         addrlist: None,
-        actions: vec![crate::build::ActionSpec::new(format!(
-            r#"{{"kind":44,"marks":"0x000000","codeconf":0,"codes":"0x{}"}}"#,
-            hex::encode(&codes)
-        ))
-        .expect("test action spec")],
+        actions: vec![
+            crate::build::ActionSpec::new(format!(
+                r#"{{"kind":44,"marks":"0x000000","codeconf":0,"codes":"0x{}"}}"#,
+                hex::encode(&codes)
+            ))
+            .expect("test action spec"),
+        ],
     })
     .unwrap();
     let decoded =
@@ -778,49 +784,48 @@ fn describe_options_reject_unknown_and_non_boolean() {
     assert_eq!(err.code, "parse_failed");
 }
 
-    #[test]
-    fn tex_review_facts_count_bundle_diamonds_and_asset_serials() {
-        let maker = sys::Account::create_by_password("audit tex facts").unwrap();
-        let payee = field::Address::from([7u8; 21]);
-        let action = protocol::action_std::TexCellExecute::create_signed(
-            field::Address::from(*maker.address()),
-            vec![
-                protocol::action_std::TexCell::DiaPay {
-                    diamonds: field::DiamondNameListMax200::from_readable("WTYUIA,WTYUIB")
-                        .unwrap(),
+#[test]
+fn tex_review_facts_count_bundle_diamonds_and_asset_serials() {
+    let maker = sys::Account::create_by_password("audit tex facts").unwrap();
+    let payee = field::Address::from([7u8; 21]);
+    let action = protocol::action_std::TexCellExecute::create_signed(
+        field::Address::from(*maker.address()),
+        vec![
+            protocol::action_std::TexCell::DiaPay {
+                diamonds: field::DiamondNameListMax200::from_readable("WTYUIA,WTYUIB").unwrap(),
+            },
+            protocol::action_std::TexCell::DirectedDiaGet {
+                from: field::AddrOrPtr::Ptr(0),
+                diamonds: field::DiamondNameListMax200::from_readable("XVMEKB").unwrap(),
+            },
+            protocol::action_std::TexCell::DirectedZhuPay {
+                to: field::AddrOrPtr::Ptr(0),
+                haczhu: field::Fold64::from(1).unwrap(),
+            },
+            protocol::action_std::TexCell::DirectedAssetPay {
+                to: field::AddrOrPtr::Addr(payee),
+                asset: field::AssetAmt {
+                    serial: field::Fold64::from(1028).unwrap(),
+                    amount: field::Fold64::from(1).unwrap(),
                 },
-                protocol::action_std::TexCell::DirectedDiaGet {
-                    from: field::AddrOrPtr::Ptr(0),
-                    diamonds: field::DiamondNameListMax200::from_readable("XVMEKB").unwrap(),
+            },
+            protocol::action_std::TexCell::CondAssetEq {
+                asset: field::AssetAmt {
+                    serial: field::Fold64::from(1028).unwrap(),
+                    amount: field::Fold64::from(1).unwrap(),
                 },
-                protocol::action_std::TexCell::DirectedZhuPay {
-                    to: field::AddrOrPtr::Ptr(0),
-                    haczhu: field::Fold64::from(1).unwrap(),
-                },
-                protocol::action_std::TexCell::DirectedAssetPay {
-                    to: field::AddrOrPtr::Addr(payee),
-                    asset: field::AssetAmt {
-                        serial: field::Fold64::from(1028).unwrap(),
-                        amount: field::Fold64::from(1).unwrap(),
-                    },
-                },
-                protocol::action_std::TexCell::CondAssetEq {
-                    asset: field::AssetAmt {
-                        serial: field::Fold64::from(1028).unwrap(),
-                        amount: field::Fold64::from(1).unwrap(),
-                    },
-                },
-            ],
-            &maker,
-        )
-        .unwrap();
-        let facts = crate::audit::tex_review_facts(&action).unwrap();
-        assert_eq!(facts.diamond_names, 3);
-        assert_eq!(facts.asset_serials, vec!["1028".to_owned()]);
-        // Non-TEX actions carry no bundle facts.
-        let transfer = protocol::action_std::TransferHacTo::default();
-        assert!(crate::audit::tex_review_facts(&transfer).is_none());
-    }
+            },
+        ],
+        &maker,
+    )
+    .unwrap();
+    let facts = crate::audit::tex_review_facts(&action).unwrap();
+    assert_eq!(facts.diamond_names, 3);
+    assert_eq!(facts.asset_serials, vec!["1028".to_owned()]);
+    // Non-TEX actions carry no bundle facts.
+    let transfer = protocol::action_std::TransferHacTo::default();
+    assert!(crate::audit::tex_review_facts(&transfer).is_none());
+}
 
 #[test]
 fn action_desc_json_roundtrips_through_tx_encode() {

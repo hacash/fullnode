@@ -11,11 +11,19 @@ pub(super) struct Cursor {
 
 impl Cursor {
     pub(super) fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, idx: 0, spans: Vec::new() }
+        Self {
+            tokens,
+            idx: 0,
+            spans: Vec::new(),
+        }
     }
 
     pub(super) fn with_spans(tokens: Vec<Token>, spans: Vec<TokenSpan>) -> Self {
-        Self { tokens, idx: 0, spans }
+        Self {
+            tokens,
+            idx: 0,
+            spans,
+        }
     }
 
     pub(super) fn at_end(&self) -> bool {
@@ -99,4 +107,48 @@ impl Cursor {
         }
         Ok(())
     }
+
+    /// True when the upcoming `{`/`(`/`[` group is followed by `else`.
+    /// Used so a spliced-body `if cond { return x }` without else stays a
+    /// statement if (fall-through to later `return`), while `if … else …`
+    /// still parses as an expression.
+    pub(super) fn group_followed_by_else(&self) -> bool {
+        let Some(after) = skip_balanced_group(&self.tokens, self.idx) else {
+            return false;
+        };
+        let mut i = after;
+        while matches!(self.tokens.get(i), Some(Token::Partition(','))) {
+            i += 1;
+        }
+        matches!(self.tokens.get(i), Some(Token::Keyword(KwTy::Else)))
+    }
+}
+
+fn skip_balanced_group(tokens: &[Token], at: usize) -> Option<usize> {
+    let open = match tokens.get(at) {
+        Some(Token::Partition(c @ ('{' | '(' | '['))) => *c,
+        _ => return None,
+    };
+    let close = match open {
+        '{' => '}',
+        '(' => ')',
+        '[' => ']',
+        _ => return None,
+    };
+    let mut depth = 1usize;
+    let mut i = at + 1;
+    while i < tokens.len() {
+        match &tokens[i] {
+            Token::Partition(c) if *c == open => depth += 1,
+            Token::Partition(c) if *c == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }

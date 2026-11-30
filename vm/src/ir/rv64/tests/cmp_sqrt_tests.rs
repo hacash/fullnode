@@ -25,7 +25,14 @@ fn d8_u128_cond_compare_branch_shapes() {
     // ordered (LT/GE/GT/LE): bne + decision branch + bltu tail = 3
     // EQ (when_false = branch when different): two bne's = 2
     // NEQ (when_false = branch when equal): bne + bne + jal = 3
-    let ops: [(&str, i64); 6] = [("<", 14), (">", 14), ("<=", 14), (">=", 14), ("==", 13), ("!=", 14)];
+    let ops: [(&str, i64); 6] = [
+        ("<", 14),
+        (">", 14),
+        ("<=", 14),
+        (">=", 14),
+        ("==", 13),
+        ("!=", 14),
+    ];
     for mode in MODES {
         let b0 = lower_mode(base, mode).stats.insts as i64;
         for (op, want) in ops {

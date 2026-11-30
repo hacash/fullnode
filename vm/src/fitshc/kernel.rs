@@ -13,27 +13,28 @@
 //! * the pure library path (`compile_with_rv64im` without an
 //!   `external_rv64im` entry) lowers with [`Rv64imBodyMeta::default`];
 //! * the CLI pre-lowers with metadata parsed from the body's leading
-//!   `// calc:` comment block and injects the bytes via `external_rv64im`,
+//!   `// fitshc:` comment block and injects the bytes via `external_rv64im`,
 //!   so the same parser code runs in both cases.
 
-use crate::calc::container::{self, CALC_MEM_KIB_MIN, CalcContainer};
+use crate::calc::container::{self, CalcContainer};
 use crate::calc::verify::verify_container_with_cap;
-use crate::ir::rv64::{self, Rv64Mode, ARENA_SIZE_MAX};
+use crate::ir::rv64::{self, ARENA_SIZE_MAX, Rv64Mode};
 use crate::lang::Tokenizer;
 use crate::rt::{SpaceCap, Token, TokenSpan};
-use field::Address;
 use crate::value::ValueTy;
+use field::Address;
 use sys::{Ret, errf};
 
-use super::state::MacroDef;
 use super::compile_body::compile_body_with_macros;
+use super::state::MacroDef;
 
-/// Build metadata for a fitsh kernel body (the `// calc:` equivalent).
+/// Build metadata for a fitsh kernel body (the `// fitshc:` equivalent).
 ///
 /// Defaults: the smallest-code lowering (`ImcRemap`, consensus profile 2),
-/// L1 IO ceilings (`call_data_size` / `value_size`) and the 64 KiB L1
-/// memory cap — the arena is declared at its maximum and the kernel traps
-/// on exhaustion (a bounded-kernel guarantee, not a leak).
+/// L1-sized IO defaults (`call_data_size` / `value_size` magnitudes) and a
+/// 64 KiB memory window — the arena is declared at its maximum and the
+/// kernel traps on exhaustion (a bounded-kernel guarantee, not a leak).
+/// These are default sizes, not admission limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rv64imBodyMeta {
     /// Lowering mode. `Im` emits uncompressed profile 0; `Imc` and
@@ -56,6 +57,20 @@ impl Default for Rv64imBodyMeta {
     }
 }
 
+/// Format ceiling for packing and verifying a calc container: the container
+/// format's own maximum (the largest values the encoder and the verifier
+/// accept), not a chain resource limit. The whole compiler build path (rust
+/// kernels, `.hcf1`/`.elf` artifacts, fitsh kernel bodies) packs against
+/// this single source; deploy-time capacity checks are independent of it.
+pub fn format_space_cap() -> SpaceCap {
+    let mut cap = SpaceCap::new(0);
+    cap.calc_mem_kib_max = container::CALC_MEM_KIB_ENGINE_MAX;
+    cap.calc_image_max = u16::MAX as usize;
+    cap.call_data_size = u16::MAX as usize;
+    cap.value_size = u16::MAX as usize;
+    cap
+}
+
 impl Rv64imBodyMeta {
     /// Container profile byte for the lowering mode.
     pub fn profile_byte(&self) -> u8 {
@@ -65,44 +80,20 @@ impl Rv64imBodyMeta {
         }
     }
 
-    /// Validate against `cap` (the same admission the chain applies).
-    pub fn validate(&self, name: &str, cap: &SpaceCap) -> Ret<()> {
-        if self.input_max as usize > cap.call_data_size {
-            return errf!(
-                "rv64im kernel '{name}': input_max {} exceeds call_data_size {}",
-                self.input_max,
-                cap.call_data_size
-            );
-        }
-        if self.output_max as usize > cap.value_size {
-            return errf!(
-                "rv64im kernel '{name}': output_max {} exceeds value_size {}",
-                self.output_max,
-                cap.value_size
-            );
-        }
-        if self.output_max == 0 {
-            return errf!("rv64im kernel '{name}': output_max must be at least 1");
-        }
-        if self.mem_kib < CALC_MEM_KIB_MIN || self.mem_kib as u64 > cap.calc_mem_kib_max as u64 {
-            return errf!(
-                "rv64im kernel '{name}': mem_kib {} outside [{}, {}]",
-                self.mem_kib,
-                CALC_MEM_KIB_MIN,
-                cap.calc_mem_kib_max
-            );
-        }
-        Ok(())
-    }
+    // Golden T7 C8: the former `validate` compile-time pre-check of the
+    // declared IO/memory sizes is retired — packing and verification catch
+    // every out-of-range declaration deterministically (see the t7_c8_* tests).
 }
 
 /// Compile one fitsh kernel body to verified calc-container bytes.
 ///
-/// `body_tokens` are the tokens inside the braces (no `// calc:` comments —
+/// `body_tokens` are the tokens inside the braces (no `// fitshc:` comments —
 /// the tokenizer already dropped them; metadata arrives via `meta`).
 /// `arg_name` is the declared parameter name (`Some` for the
 /// `(data: bytes)` form); the IR-level prelude binds it to slot 0 and the
 /// lowering maps that slot to the ABI input registers.
+// P1 exception (clippy::too_many_arguments): internal fitshc→vm compile-pipeline channel (tokens/spans/cap/audit bits); a local refactor would ripple across the whole compile chain
+#[allow(clippy::too_many_arguments)]
 pub fn compile_rv64im_body_kernel(
     name: &str,
     body_tokens: Vec<Token>,
@@ -114,7 +105,15 @@ pub fn compile_rv64im_body_kernel(
     cap: &SpaceCap,
 ) -> Ret<Vec<u8>> {
     compile_rv64im_body_kernel_with_spans(
-        name, body_tokens, &[], arg_name, libs, consts, macros, meta, cap,
+        name,
+        body_tokens,
+        &[],
+        arg_name,
+        libs,
+        consts,
+        macros,
+        meta,
+        cap,
     )
 }
 
@@ -135,7 +134,16 @@ pub fn compile_rv64im_body_kernel_with_spans(
     cap: &SpaceCap,
 ) -> Ret<Vec<u8>> {
     compile_rv64im_body_kernel_at(
-        name, body_tokens, body_spans, arg_name, libs, consts, macros, meta, cap, None,
+        name,
+        body_tokens,
+        body_spans,
+        arg_name,
+        libs,
+        consts,
+        macros,
+        meta,
+        cap,
+        None,
     )
 }
 
@@ -154,7 +162,11 @@ pub fn compile_rv64im_body_kernel_at(
     cap: &SpaceCap,
     file: Option<&str>,
 ) -> Ret<Vec<u8>> {
-    meta.validate(name, cap)?;
+    // Golden T7 C8: the container-format ceiling is NOT re-checked here —
+    // the declared sizes ride into packing and the pack/verify stage rejects
+    // any out-of-range value deterministically (decode's invariants /
+    // verify_header: `mem_kib out of range`, `io size invalid`, `not
+    // admitted`). No compile-time pre-check, no silent pass.
     let args: Vec<(String, ValueTy)> = arg_name
         .map(|n| (n.to_string(), ValueTy::Bytes))
         .into_iter()
@@ -162,11 +174,31 @@ pub fn compile_rv64im_body_kernel_at(
     // is_ircode=false: the rv64 lowering consumes the IRNodeArray directly;
     // the HVM bytecode channel would additionally require the runtime-IR
     // conversion, which the kernel subset never needs.
-    let (ir, _compiled, _smap) =
-        compile_body_with_macros(
-            body_tokens, args, libs, consts, false, macros, body_spans, file,
-        )
-        .map_err(|e| sys::Error::fault(format!("rv64im kernel '{name}': {e}")))?;
+    let mut kernel_warnings = Vec::new();
+    let libs_some: Vec<(String, Option<Address>)> =
+        libs.iter().map(|(n, a)| (n.clone(), Some(*a))).collect();
+    let (ir, _compiled, _smap) = compile_body_with_macros(
+        body_tokens,
+        args,
+        &libs_some,
+        consts,
+        false,
+        macros,
+        body_spans,
+        file,
+        // call_table: kernel bodies check nothing (T3 call_table
+        // disabled here); trailing false = T6 main-call bodies never
+        // got a param prelude injected on this path. WP-C: kernels
+        // carry no compilation unit — no splicing.
+        &Default::default(),
+        &mut kernel_warnings,
+        false,
+        Vec::new(),
+        // WP5 (C-2): kernel bodies never take the assert-lines rewrite.
+        false,
+        false,
+    )
+    .map_err(|e| sys::Error::fault(format!("rv64im kernel '{name}': {e}")))?;
     // Arena budget: the memory window is [CODE_BASE, CODE_BASE + mem_kib·1K)
     // and the arena must end far enough below the IO+stack region that the
     // layout fits (guest_end + guard + stack ≤ output_base, with up to 15 B
@@ -177,7 +209,7 @@ pub fn compile_rv64im_body_kernel_at(
     const STACK_GAP: u64 = crate::calc::CALC_STACK_GUARD + crate::calc::CALC_STACK_SIZE;
     let arena_budget = (meta.mem_kib as u64)
         .saturating_mul(1024)
-        .saturating_sub(rv64::ARENA_BASE - crate::calc::container::CODE_BASE as u64)
+        .saturating_sub(rv64::ARENA_BASE - crate::calc::container::CODE_BASE)
         .saturating_sub(meta.input_max as u64)
         .saturating_sub(meta.output_max as u64)
         .saturating_sub(STACK_GAP)
@@ -186,25 +218,45 @@ pub fn compile_rv64im_body_kernel_at(
         return errf!(
             "rv64im kernel '{name}': mem_kib {} leaves no arena room (need ≥ {} KiB total)",
             meta.mem_kib,
-            (rv64::ARENA_BASE + meta.input_max as u64 + meta.output_max as u64 + STACK_GAP + 1024 + 64 + 1023) / 1024
+            (rv64::ARENA_BASE
+                + meta.input_max as u64
+                + meta.output_max as u64
+                + STACK_GAP
+                + 1024
+                + 64)
+                .div_ceil(1024)
         );
     }
     let arena_size = ARENA_SIZE_MAX.min(arena_budget);
     // task 7: the per-grow heap segment cap rides the same parameter
     // channel as the arena budget — the live SpaceCap field, never a
     // kernel-side literal
-    let lo =
-        rv64::lower_body_mode_arena_heap(&ir, arg_name.is_some(), meta.mode, arena_size, cap.heap_grow_segment)
-        .map_err(|e| {
-            sys::Error::fault(annotate_backend_reject(&format!(
-                "rv64im kernel '{name}': {e}"
-            )))
-        })?;
+    let lo = rv64::lower_body_mode_arena_heap(
+        &ir,
+        arg_name.is_some(),
+        meta.mode,
+        arena_size,
+        cap.heap_grow_segment,
+    )
+    .map_err(|e| {
+        sys::Error::fault(annotate_backend_reject(&format!(
+            "rv64im kernel '{name}': {e}"
+        )))
+    })?;
     let container = lo
-        .pack_segments_profile(cap, meta.mem_kib, meta.input_max, meta.output_max, meta.profile_byte())
+        .pack_segments_profile(
+            cap,
+            meta.mem_kib,
+            meta.input_max,
+            meta.output_max,
+            meta.profile_byte(),
+        )
         .map_err(|e| sys::Error::fault(format!("rv64im kernel '{name}': {e}")))?;
-    verify_container_with_cap(&container, cap).map_err(|e| sys::Error::fault(format!("rv64im kernel '{name}': {e}")))?;
-    let buf = container.encode().map_err(|e| sys::Error::fault(format!("rv64im kernel '{name}': {e}")))?;
+    verify_container_with_cap(&container, cap)
+        .map_err(|e| sys::Error::fault(format!("rv64im kernel '{name}': {e}")))?;
+    let buf = container
+        .encode()
+        .map_err(|e| sys::Error::fault(format!("rv64im kernel '{name}': {e}")))?;
     Ok(buf)
 }
 
@@ -254,9 +306,7 @@ pub fn annotate_backend_reject(msg: &str) -> String {
                 // assert it).
                 let head = &msg[..op_start.saturating_sub("rv64 lower: ".len())];
                 let head = if head.is_empty() { "" } else { head };
-                return format!(
-                    "{head}the kernel subset does not support {desc}; hint: {hint}"
-                );
+                return format!("{head}the kernel subset does not support {desc}; hint: {hint}");
             }
         }
     }
@@ -360,7 +410,8 @@ fn op_construct(op: &str) -> Option<(&'static str, &'static str)> {
 
 /// Decode the compiled container (for artifact reporting).
 pub fn decode_container(bytes: &[u8]) -> Ret<CalcContainer> {
-    let (c, used) = container::CalcContainer::decode(bytes).map_err(|e| sys::Error::fault(e.to_string()))?;
+    let (c, used) =
+        container::CalcContainer::decode(bytes).map_err(|e| sys::Error::fault(e.to_string()))?;
     if used != bytes.len() {
         return errf!("calc container trailing bytes");
     }
@@ -378,7 +429,10 @@ mod annotate_tests {
              8-value register pool (kernel subset limit)",
         );
         assert!(m.contains("nesting exceeds"), "{m}");
-        assert!(m.contains("hint: split the expression with intermediate"), "{m}");
+        assert!(
+            m.contains("hint: split the expression with intermediate"),
+            "{m}"
+        );
     }
 
     #[test]
@@ -432,5 +486,77 @@ mod annotate_tests {
     fn unknown_messages_pass_through() {
         let raw = "rv64im kernel 'k': rv64 lower: value stack not empty at function end";
         assert_eq!(annotate_backend_reject(raw), raw);
+    }
+
+    /// Golden T7 C8 (misuse proof): a mem_kib above the container format's
+    /// engine ceiling is NOT rejected by a compile-time pre-check anymore —
+    /// it rides into packing and the pack/verify stage rejects it
+    /// deterministically (decode invariants inside `pack_container`).
+    #[test]
+    fn t7_c8_oversized_mem_kib_rejected_at_pack_verify() {
+        use super::{
+            Rv64imBodyMeta, compile_rv64im_body_kernel_at, format_space_cap, tokenize_body,
+        };
+        let body = tokenize_body("return data").unwrap();
+        let meta = Rv64imBodyMeta {
+            mem_kib: 4_000_000,
+            ..Default::default()
+        };
+        let err = match compile_rv64im_body_kernel_at(
+            "k",
+            body,
+            &[],
+            Some("data"),
+            &[],
+            &[],
+            &[],
+            &meta,
+            &format_space_cap(),
+            None,
+        ) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("mem_kib above the engine ceiling must fail"),
+        };
+        assert!(
+            err.contains("calc container mem_kib out of range"),
+            "pack/verify rejection expected, got: {err}"
+        );
+        assert!(
+            !err.contains("outside ["),
+            "no pre-check wording may remain: {err}"
+        );
+    }
+
+    /// Golden T7 C8 (misuse proof): `output_max = 0` lands at the pack/verify
+    /// stage too (`io size invalid` from the container invariants).
+    #[test]
+    fn t7_c8_zero_output_max_rejected_at_pack_verify() {
+        use super::{
+            Rv64imBodyMeta, compile_rv64im_body_kernel_at, format_space_cap, tokenize_body,
+        };
+        let body = tokenize_body("return data").unwrap();
+        let meta = Rv64imBodyMeta {
+            output_max: 0,
+            ..Default::default()
+        };
+        let err = match compile_rv64im_body_kernel_at(
+            "k",
+            body,
+            &[],
+            Some("data"),
+            &[],
+            &[],
+            &[],
+            &meta,
+            &format_space_cap(),
+            None,
+        ) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("output_max = 0 must fail"),
+        };
+        assert!(
+            err.contains("calc container io size invalid"),
+            "pack/verify rejection expected, got: {err}"
+        );
     }
 }

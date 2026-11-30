@@ -62,7 +62,7 @@ macro_rules! native_func_dispatch_packed_match {
 /// - Packed: callee wants structured Values (typed uint/address, Tuple, list argv).
 ///   Compiler uses 0 Nil / 1 Raw / ≥2 Tuple; interpreter `call_packed`.
 ///   `patches` is Packed at argc 1 because the slot is a list, not CAT fragments.
-/// Runtime disambiguates via `argv_pack`.
+///   Runtime disambiguates via `argv_pack`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeArgvPack {
     Concat,
@@ -286,6 +286,7 @@ native_func_env_define! { func, NativeFunc, NativeFuncError,
     zhu_to_hac          = 61,   1,      6,    Bytes,   Packed
     unit_to_hac         = 62,   2,      6,    Bytes,   Packed
     hac_zhu_tail        = 63,   1,      6,    Bytes,   Concat
+    hac_from_parts      = 64,   2,      6,    Bytes,   Packed
 
     u64_to_fold64       = 71,   1,      6,    Bytes,   Packed
     fold64_to_u64       = 72,   1,      6,    U64,     Concat

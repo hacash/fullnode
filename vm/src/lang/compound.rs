@@ -50,10 +50,7 @@ pub(crate) fn item_compound_op(codes: &[u8]) -> Option<Bytecode> {
 
 /// Build the local fallback for slots without an `XOP` encoding. `idx >= 64`
 /// is required; the caller emits `value` first, then this fragment.
-pub(crate) fn local_compound_raw(
-    op: Bytecode,
-    idx: u8,
-) -> Option<[u8; LOCAL_COMPOUND_RAW_LEN]> {
+pub(crate) fn local_compound_raw(op: Bytecode, idx: u8) -> Option<[u8; LOCAL_COMPOUND_RAW_LEN]> {
     use Bytecode::*;
     if idx < LOCAL_COMPOUND_XOP_LIMIT {
         return None;

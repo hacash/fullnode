@@ -1,6 +1,5 @@
 use super::super::*;
 
-
 /* ------------------------------------------------------------------ */
 /* P2 arena container object model (§3 shared prework for T16/T17).    */
 /*                                                                     */
@@ -188,6 +187,8 @@ pub(crate) fn ctr_const_map_key(node: &dyn IRNode) -> Option<u128> {
 /// klen bytes AT kptr are ever read, byte-wise). Output is byte-for-byte
 /// the old cascade's canonical form: a u8(1) and a u64(1) both yield
 /// `[0x01]`, zero yields `[0x00]`, 0x100 yields `[01,00]`.
+// P1 exception (clippy::too_many_arguments): rv64 emitter hot-path direct-call params (registers/spans/immediates); struct-ifying adds emit-time overhead and widens the change surface
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_ctr_map_key_uint(
     asm: &mut Asm,
     lo: u8,
@@ -265,12 +266,12 @@ pub(crate) fn emit_ctr_map_key_uint(
 /// Emit the sorted-table lookup of a map object (`obj`): scan the entry
 /// array for the first entry whose canonical key is byte-lexicographically
 /// >= the target (`kptr`/`klen`). `pos` := that entry index — the INSERT
-/// POSITION, `len` when every entry is smaller; `found` := 1 iff the
-/// entry at `pos` exists and its key equals the target. This is the T16
-/// NEWMAP/PACKMAP/INSERT/REMOVE/HASKEY/ITEMGET/ITEMSET/MERGE core: the
-/// BTreeMap byte-lex order IS the entry-array order (KEYS/VALUES iterate
-/// it as-is), and PACKMAP/MERGE duplicate-key checks are `found` reads
-/// before any mutation (the interpreter's 84 ordering, compo.rs:352/507).
+/// > POSITION, `len` when every entry is smaller; `found` := 1 iff the
+/// > entry at `pos` exists and its key equals the target. This is the T16
+/// > NEWMAP/PACKMAP/INSERT/REMOVE/HASKEY/ITEMGET/ITEMSET/MERGE core: the
+/// > BTreeMap byte-lex order IS the entry-array order (KEYS/VALUES iterate
+/// > it as-is), and PACKMAP/MERGE duplicate-key checks are `found` reads
+/// > before any mutation (the interpreter's 84 ordering, compo.rs:352/507).
 ///
 /// Entry layout (absolute key pointers — key bytes live in the RW arena
 /// bump stream, so removing an entry never invalidates the live keys):
@@ -285,6 +286,8 @@ pub(crate) fn emit_ctr_map_key_uint(
 /// dead until the exits) parks the entry's klen_e for the byte loop: the
 /// old `min(klen_e, klen)` block folds into a pair of bgeu at the loop
 /// head and the prefix three-way compares the parked value directly.
+// P1 exception (clippy::too_many_arguments): rv64 emitter hot-path direct-call params (registers/spans/immediates); struct-ifying adds emit-time overhead and widens the change surface
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_ctr_map_find(
     asm: &mut Asm,
     obj: u8,
@@ -380,7 +383,6 @@ pub(crate) fn emit_ctr_map_find(
 }
 
 impl<'a> Lower<'a> {
-
     /* ================================================================ *
      * P2 (§3 shared prework): arena container descriptor emission.      *
      *                                                                  *
@@ -570,7 +572,6 @@ impl<'a> Lower<'a> {
         self.pop_vreg();
         self.pop_vreg();
     }
-
 
     /// Stage `obj[i]`'s key bytes pointer/length into the key scratch cells.
     /// `idx` is a pool register (read-only).

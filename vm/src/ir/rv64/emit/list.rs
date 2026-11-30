@@ -1,7 +1,6 @@
 use super::super::*;
 
 impl<'a> Lower<'a> {
-
     /* ---- P3-V2IMPL: compo-list v2 shape lowering ---------------------- *
      * plan() is the single admit/reject source: every helper below only   *
      * runs on shapes the plan walk already validated (receiver = GET of a *
@@ -44,9 +43,7 @@ impl<'a> Lower<'a> {
             .and_then(|v| v.extract_u128().ok());
         if let Some(k) = lit {
             if k >= 1u128 << 32 {
-                return errf!(
-                    "rv64 lower: ITEMGET constant index {k} exceeds the u32 index space"
-                );
+                return errf!("rv64 lower: ITEMGET constant index {k} exceeds the u32 index space");
             }
             let l85 = self.nil_thunk(85);
             let (sc1, sc2, a0) = (self.asm.sc1, self.asm.sc2, self.a0);
@@ -78,7 +75,7 @@ impl<'a> Lower<'a> {
                 return errf!(
                     "rv64 lower: opcode ITEMGET is outside the translatable kernel subset \
                      (internal: bytes-element list without an Arena class)"
-                )
+                );
             }
         }
         let (sc1, a0) = (self.asm.sc1, self.a0);
@@ -367,29 +364,29 @@ impl<'a> Lower<'a> {
         // bytes value: every consumer either only reads bytes or
         // copy-then-patches (premise 24 — buf_set/cat never write through
         // a source/receiver descriptor).
-        if let Some(n) = static_n {
-            if rodata.is_some() {
-                let stride = step as usize;
-                let vals = self.lists.lits.get(s).cloned().unwrap_or_default();
-                let mut bytes = Vec::with_capacity(n as usize * stride);
-                for v in vals.iter().take(n as usize) {
-                    let le = v.to_le_bytes();
-                    bytes.extend(le[..stride].iter().rev());
-                }
-                let lbl = self.lit_label(&bytes);
-                let base = self.push_vreg();
-                self.lit_addr(base, lbl);
-                let rl = self.push_vreg();
-                // total = n * step: the runtime slli's "len ≤ cap: no wrap"
-                // bound holds at compile time too (n is a parsed literal
-                // count, far under 2^56 for any stride)
-                let total = n.checked_mul(step as u64).expect("rodata table size");
-                debug_assert_eq!(bytes.len() as u64, total);
-                self.li_k(rl, total);
-                let l39 = self.nil_thunk(39);
-                self.asm.bltu(S3, rl, l39);
-                return Ok(());
+        if let Some(n) = static_n
+            && rodata.is_some()
+        {
+            let stride = step as usize;
+            let vals = self.lists.lits.get(s).cloned().unwrap_or_default();
+            let mut bytes = Vec::with_capacity(n as usize * stride);
+            for v in vals.iter().take(n as usize) {
+                let le = v.to_le_bytes();
+                bytes.extend(le[..stride].iter().rev());
             }
+            let lbl = self.lit_label(&bytes);
+            let base = self.push_vreg();
+            self.lit_addr(base, lbl);
+            let rl = self.push_vreg();
+            // total = n * step: the runtime slli's "len ≤ cap: no wrap"
+            // bound holds at compile time too (n is a parsed literal
+            // count, far under 2^56 for any stride)
+            let total = n.checked_mul(step as u64).expect("rodata table size");
+            debug_assert_eq!(bytes.len() as u64, total);
+            self.li_k(rl, total);
+            let l39 = self.nil_thunk(39);
+            self.asm.bltu(S3, rl, l39);
+            return Ok(());
         }
         let n_r = self.push_vreg();
         match static_n {
@@ -482,7 +479,7 @@ impl<'a> Lower<'a> {
             for j in 0..step {
                 let k = step - 1 - j;
                 if k > 0 {
-                    self.asm.srli_(b, t, 8 * k as u32);
+                    self.asm.srli_(b, t, 8 * k);
                 } else {
                     self.asm.mv(b, t);
                 }
@@ -541,7 +538,7 @@ impl<'a> Lower<'a> {
         let od = self.vstack.len() - 1;
         let src_is_bytes = node_res_ty(src, self.slot)? == Ty::Bytes;
         self.eval(src)?;
-        let src_len_d = self.vstack.len() - 1; // the len half / the scalar
+        let _src_len_d = self.vstack.len() - 1; // the len half / the scalar
         // src extract_bytes → BytesHandle 91 on a Nil (tag under the len
         // half for a bytes pair, at the value for a scalar; a u128 scalar
         // source is a (lo, hi) pair — its Nil tag sits on the LOW half,
@@ -560,8 +557,12 @@ impl<'a> Lower<'a> {
                 }
             }
         };
-        let src_tag_d =
-            self.vstack.len() - if src_is_bytes || src_w == Some(128) { 2 } else { 1 };
+        let src_tag_d = self.vstack.len()
+            - if src_is_bytes || src_w == Some(128) {
+                2
+            } else {
+                1
+            };
         if self.nil_val(src) {
             self.nil_guard_tag(src_tag_d, 91);
         }
@@ -621,7 +622,11 @@ impl<'a> Lower<'a> {
             self.asm.bltu(sc1, kr, l42); // wrapped
         } else {
             // ost + nb (nb ≤ 16, ost < 2¹⁶: no wrap)
-            let nb = if src_w.unwrap() == 1 { 1i32 } else { (src_w.unwrap() / 8) as i32 };
+            let nb = if src_w.unwrap() == 1 {
+                1i32
+            } else {
+                (src_w.unwrap() / 8) as i32
+            };
             self.asm.addi(sc1, kr, nb);
         }
         self.asm.bltu(rl, sc1, l42); // end > len
@@ -642,7 +647,7 @@ impl<'a> Lower<'a> {
         let rp_r = self.pop_reg(); // receiver ptr
         let src_l = self.pop_reg(); // source len
         let src_p = self.pop_reg(); // source ptr
-        let kr_r = loc_reg(self.vstack[self.vstack.len() - 1]); // ost
+        let _kr_r = loc_reg(self.vstack[self.vstack.len() - 1]); // ost
         self.pop_vreg(); // ost
         // 1. copy the slot's own bytes into a fresh arena region — the
         // patch lands in THIS copy and the copy IS the result. The slot
@@ -800,7 +805,7 @@ impl<'a> Lower<'a> {
                     return errf!(
                         "rv64 lower: internal: compound op {other:?} has no u128 list \
                          lowering (plan should have rejected it)"
-                    )
+                    );
                 }
             }
             scale(self); // recompute the element address (scratches died)
@@ -932,7 +937,6 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-
     /// TAKEFIRST/TAKELAST: pop the front/back element of the shared object
     /// (empty → CompoOpOverflow 81) and push it. The receiver's descriptor
     /// stays in its slot cell; the popped element's mutation is visible
@@ -966,7 +970,11 @@ impl<'a> Lower<'a> {
         // load the element (the address register is re-handed as the
         // payload destination; `ld rd, rs, imm` with rd == rs is exact)
         let r = self.push_vreg();
-        let r2 = if step128 { Some(self.push_vreg()) } else { None };
+        let r2 = if step128 {
+            Some(self.push_vreg())
+        } else {
+            None
+        };
         self.ctr_load_elem(r, r2, addr);
         if front {
             // compact: elements 1..len-1 move one cell down (count = len-1)
@@ -1041,7 +1049,12 @@ impl<'a> Lower<'a> {
     /// value's check_scalar (76 — a list value, trapped here), then
     /// extract_u32 (72), then idx > len → CompoOpOverflow(81), then
     /// len ≥ 128 → 40.
-    pub(crate) fn emit_insert(&mut self, s: usize, index: &dyn IRNode, value: &dyn IRNode) -> Ret<()> {
+    pub(crate) fn emit_insert(
+        &mut self,
+        s: usize,
+        index: &dyn IRNode,
+        value: &dyn IRNode,
+    ) -> Ret<()> {
         if !matches!(self.lists.kind.get(s), Some(ListKind::Arena { .. })) {
             return errf!(
                 "rv64 lower: opcode INSERT is outside the translatable kernel subset \
@@ -1388,8 +1401,7 @@ impl<'a> Lower<'a> {
     /// container value (`var m = append(l, v)` / insert / remove / merge /
     /// clear / item_set). The statement forms call the same helpers.
     pub(crate) fn emit_list_bind_mutation(&mut self, src: &dyn IRNode) -> Ret<()> {
-        let op = Bytecode::try_from_u8(src.bytecode())
-            .map_err(|e| format!("rv64 lower: {e}"))?;
+        let op = Bytecode::try_from_u8(src.bytecode()).map_err(|e| format!("rv64 lower: {e}"))?;
         use Bytecode::*;
         match op {
             APPEND => {
@@ -1452,7 +1464,12 @@ impl<'a> Lower<'a> {
     /// the `Rc` copy the interpreter's slot store performs (alias shares
     /// the object; CLONE is the only deep copy; a mutation result aliases
     /// its receiver; CHOOSE selects one descriptor; KEYS/VALUES traps 83).
-    pub(crate) fn emit_put_list_bind(&mut self, idx: u8, src: &dyn IRNode, bind: ListBindSrc) -> Ret<()> {
+    pub(crate) fn emit_put_list_bind(
+        &mut self,
+        idx: u8,
+        src: &dyn IRNode,
+        bind: ListBindSrc,
+    ) -> Ret<()> {
         let sc1 = self.asm.sc1;
         let off = self.slot_offset(idx);
         match bind {
@@ -1558,7 +1575,7 @@ impl<'a> Lower<'a> {
                 return errf!(
                     "rv64 lower: opcode PUT is outside the translatable kernel subset \
                      (internal: arena creation without an Arena storage class)"
-                )
+                );
             }
         }
         let (arr, n) = match list_create_src(src) {
@@ -1568,7 +1585,7 @@ impl<'a> Lower<'a> {
                 return errf!(
                     "rv64 lower: opcode PUT is outside the translatable kernel subset \
                      (unsupported list creation shape)"
-                )
+                );
             }
         };
         // The slot's Arena class carries the FIRST creation's fill count,
@@ -1586,10 +1603,10 @@ impl<'a> Lower<'a> {
             self.asm.jal_(ZERO, l40);
             return Ok(());
         }
-        if let Some(arr) = arr {
-            if self.pack_has_list_element(arr, n)? {
-                return self.emit_pack_nested_trap(arr, n);
-            }
+        if let Some(arr) = arr
+            && self.pack_has_list_element(arr, n)?
+        {
+            return self.emit_pack_nested_trap(arr, n);
         }
         let ew = self.lists.ew.get(s).copied().unwrap_or(64);
         // evaluate every element FIRST? No — in IR order, storing as we go
@@ -1679,13 +1696,13 @@ impl<'a> Lower<'a> {
                         Ok(())
                     }
                     ListKind::FrameStatic { .. } | ListKind::Growable { .. } => {
-                        if let ListKind::Growable { init_n } = kind {
-                            if init_n != n {
-                                return errf!(
-                                    "rv64 lower: opcode PUT is outside the translatable kernel \
+                        if let ListKind::Growable { init_n } = kind
+                            && init_n != n
+                        {
+                            return errf!(
+                                "rv64 lower: opcode PUT is outside the translatable kernel \
                                      subset (internal: PACKLIST count {n} vs plan {init_n})"
-                                );
-                            }
+                            );
                         }
                         let base = self.list_data_off[s];
                         debug_assert!(base >= 0, "list data block missing from the frame plan");

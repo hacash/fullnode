@@ -1,8 +1,22 @@
 use field::{Address, Decode};
 use sys::Ret;
 
+use base::LogEntry;
+
 use crate::rt::{ItrErr, ItrErrCode::LogError, VmrtRes};
 use crate::value::Value;
+
+/// T7: render one log part for the `vm-debug` text entry: printable ASCII
+/// bytes as text, everything else through the JSON form (Tuple / Compo keep
+/// their structure).
+fn debug_value_text(v: &Value) -> String {
+    match v {
+        Value::Bytes(b) if !b.is_empty() && b.iter().all(|c| (0x20..0x7f).contains(c)) => {
+            String::from_utf8_lossy(b).to_string()
+        }
+        other => other.to_json(),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmLog {
@@ -54,6 +68,29 @@ impl VmLog {
             _ => unreachable!(),
         }
         Ok(log)
+    }
+
+    /// T7: text carrier for a debug `log(..)` whose data is a complex value.
+    /// The `vm` log wire is scalar-only (`Value::encode` rejects Tuple /
+    /// Compo), so the relaxed simulation host emits a `vm-debug` entry
+    /// instead: `<addr.readable> \u{1f} <rendered part> \u{1f} ..` — the
+    /// runner renders the parts back. Topics stay scalar; production hosts
+    /// never call this (the relaxation is a default-off Context flag).
+    pub fn debug_text_entry(addr: &Address, tds: &[Value]) -> Option<LogEntry> {
+        if !tds
+            .iter()
+            .any(|v| matches!(v, Value::Tuple(..) | Value::Compo(..)))
+        {
+            return None;
+        }
+        let text = std::iter::once(addr.to_readable())
+            .chain(tds.iter().map(debug_value_text))
+            .collect::<Vec<_>>()
+            .join('\u{1f}'.encode_utf8(&mut [0u8; 4]));
+        Some(LogEntry {
+            topic: "vm-debug".to_owned(),
+            data: text.into_bytes(),
+        })
     }
 
     pub fn render(&self) -> String {

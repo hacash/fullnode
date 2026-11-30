@@ -92,7 +92,8 @@ fn settle_contract_storage_budget(
             "[Budget] block {} storage discount used {}/{} bytes: B {} -> {} (C {}, R {})",
             height,
             s.discount_used,
-            s.b_start.min(vp.contract_storage_fee.max_block_discount_bytes as u128),
+            s.b_start
+                .min(vp.contract_storage_fee.max_block_discount_bytes as u128),
             s.b_start,
             s.b_next,
             s.capacity,
@@ -268,14 +269,13 @@ pub fn insert_block(
 
     // Side branch: the immutable body must be durable before the in-memory
     // attach, so a body write failure drops the chunk without touching the tree (§3.2).
-    if persist_body {
-        if let Err(e) = eng
+    if persist_body
+        && let Err(e) = eng
             .store
             .block_store()
             .put_block(height, &pkg.hash(), pkg.data().clone())
-        {
-            return side_discard(height, &pkg.hash(), "body write failed", e);
-        }
+    {
+        return side_discard(height, &pkg.hash(), "body write failed", e);
     }
     let inserted = match eng
         .tree

@@ -170,10 +170,10 @@ fn validate_kv_map_against_space_cap(
             Some(x) => x,
             None => return Some(ASCII_ERR_SPACE_CAP),
         };
-        if let Some(m) = max_total {
-            if total > m {
-                return Some(ASCII_ERR_SPACE_CAP);
-            }
+        if let Some(m) = max_total
+            && total > m
+        {
+            return Some(ASCII_ERR_SPACE_CAP);
         }
     }
     None
@@ -374,7 +374,7 @@ pub(crate) fn ascii_u128_dec_unit(_env: NativeFnEnv<'_>, argv: Value) -> VmrtRes
 }
 
 pub(crate) fn ascii_hex_lower(_env: NativeFnEnv<'_>, buf: &[u8]) -> VmrtRes<Value> {
-    if buf.len() % 2 != 0 {
+    if !buf.len().is_multiple_of(2) {
         return tuple_errno_bytes(ASCII_ERR_HEX_ODD, vec![]);
     }
     let mut out = Vec::with_capacity(buf.len());
@@ -421,6 +421,8 @@ pub(crate) fn ascii_parse_flat_kv(env: NativeFnEnv<'_>, argv: Value) -> VmrtRes<
     )
 }
 
+// P1 exception (clippy::too_many_arguments): native call entry (consensus-facing); the parameters are the ABI shape
+#[allow(clippy::too_many_arguments)]
 fn parse_flat_kv_impl(
     cap: &SpaceCap,
     open: u8,
@@ -683,12 +685,10 @@ mod ascii_native_tests {
     #[test]
     fn hex_lower_rejects_odd_length_and_lowers() {
         let cap = cap();
-        let err =
-            tuple_items(ascii_hex_lower(env_on(&cap), b"ABC").unwrap());
+        let err = tuple_items(ascii_hex_lower(env_on(&cap), b"ABC").unwrap());
         assert_eq!(err[0], Value::U16(ASCII_ERR_HEX_ODD));
 
-        let ok =
-            tuple_items(ascii_hex_lower(env_on(&cap), b"AB12ef").unwrap());
+        let ok = tuple_items(ascii_hex_lower(env_on(&cap), b"AB12ef").unwrap());
         assert_eq!(ok[0], Value::U16(ASCII_ERR_OK));
         assert_eq!(ok[1], Value::Bytes(b"ab12ef".to_vec()));
     }
@@ -696,16 +696,11 @@ mod ascii_native_tests {
     #[test]
     fn base58_validate_or_echo_rejects_forbidden_chars() {
         let cap = cap();
-        let ok = tuple_items(
-            ascii_base58_validate_or_echo(env_on(&cap), b"123ABCxyz")
-                .unwrap(),
-        );
+        let ok = tuple_items(ascii_base58_validate_or_echo(env_on(&cap), b"123ABCxyz").unwrap());
         assert_eq!(ok[0], Value::U16(ASCII_ERR_OK));
         assert_eq!(ok[1], Value::Bytes(b"123ABCxyz".to_vec()));
 
-        let err = tuple_items(
-            ascii_base58_validate_or_echo(env_on(&cap), b"10OIl").unwrap(),
-        );
+        let err = tuple_items(ascii_base58_validate_or_echo(env_on(&cap), b"10OIl").unwrap());
         assert_eq!(err[0], Value::U16(ASCII_ERR_INVALID_CHAR));
     }
 

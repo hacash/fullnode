@@ -43,6 +43,8 @@ pub struct VersionMessage {
 }
 
 impl VersionMessage {
+    // P1 exception (clippy::too_many_arguments): p2p handshake parameters
+    #[allow(clippy::too_many_arguments)]
     pub fn build(
         node_key: &[u8; 16],
         node_name: &str,

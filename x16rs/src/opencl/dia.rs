@@ -116,9 +116,8 @@ pub fn do_diamond_group_mining_opencl(
             .concat(),
         );
 
-        if let Some(diamond_name) =
-            check_diamond_hash_result(diamond_string)
-                .filter(|_| check_diamond_difficulty(number, &first_hash, &result_hash))
+        if let Some(diamond_name) = check_diamond_hash_result(diamond_string)
+            .filter(|_| check_diamond_difficulty(number, &first_hash, &result_hash))
         {
             return DiamondKernelResult {
                 nonce,

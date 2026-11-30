@@ -8,12 +8,20 @@
 //! function of (module, input), so consensus results and gas are bit-exact
 //! across runs and builds.
 
-use crate::calc::container::{profile_has_hash, CalcContainer, HALT_STUB};
+use crate::calc::container::{CalcContainer, HALT_STUB, profile_has_hash};
 use crate::calc::decode::{
     BitImmOp, BrKind, ImmAluOp, Inst, LoadOp, RegAluOp, ShiftKind, StoreOp, UnAluOp,
 };
+
+/// Debug run outcome: (run-or-abort, registers, memory image, trace).
+type RunWithStateOut = (
+    Result<CalcRun, (CalcAbort, u64)>,
+    [u64; 32],
+    Vec<u8>,
+    Vec<u64>,
+);
 use crate::calc::verify::CalcModule;
-use crate::calc::{run_hash, HashKind, ECALL_HALT, ECALL_HINT_MAX, ECALL_HINT_MIN};
+use crate::calc::{ECALL_HALT, ECALL_HINT_MAX, ECALL_HINT_MIN, HashKind, run_hash};
 
 /// Why a calc run stopped before returning normally.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +69,6 @@ pub fn run(
 
 /// Test/debug entry: additionally snapshots registers and memory at the stop
 /// point. Not used by consensus paths.
-#[allow(clippy::type_complexity)]
 #[allow(dead_code)]
 #[doc(hidden)]
 pub fn run_with_state(
@@ -69,7 +76,7 @@ pub fn run_with_state(
     container: &CalcContainer,
     input: &[u8],
     cycle_budget: u64,
-) -> (Result<CalcRun, (CalcAbort, u64)>, [u64; 32], Vec<u8>, Vec<u64>) {
+) -> RunWithStateOut {
     let mut regs = [0u64; 32];
     let mut mem: Vec<u8> = Vec::new();
     let mut trace: Vec<u64> = Vec::new();
@@ -161,13 +168,13 @@ fn run_inner(
     macro_rules! trap {
         ($t:expr) => {{
             snap!();
-            return Err((CalcAbort::trap($t), used(cycles)))
+            return Err((CalcAbort::trap($t), used(cycles)));
         }};
     }
     macro_rules! out_of_gas {
         () => {{
             snap!();
-            return Err((CalcAbort::OutOfGas, used(cycles)))
+            return Err((CalcAbort::OutOfGas, used(cycles)));
         }};
     }
     // Bounds- and alignment-checked little-endian loads.
@@ -219,11 +226,11 @@ fn run_inner(
     }
 
     'blocks: loop {
-        if let Some(deadline) = deadline {
-            if std::time::Instant::now() >= deadline {
-                snap!();
-                return Err((CalcAbort::Deadline, used(cycles)));
-            }
+        if let Some(deadline) = deadline
+            && std::time::Instant::now() >= deadline
+        {
+            snap!();
+            return Err((CalcAbort::Deadline, used(cycles)));
         }
         let blk = &blocks[module.block_of_inst[idx] as usize];
         // Charge the remaining static cost of this block from the entry
@@ -272,7 +279,12 @@ fn run_inner(
                         None => trap!("calc jalr to invalid target"),
                     }
                 }
-                Inst::Branch { kind, rs1, rs2, target } => {
+                Inst::Branch {
+                    kind,
+                    rs1,
+                    rs2,
+                    target,
+                } => {
                     let a = r[rs1 as usize];
                     let b = r[rs2 as usize];
                     let taken = match kind {
@@ -295,7 +307,11 @@ fn run_inner(
                     }
                 }
                 Inst::Store { op, rs1, rs2, imm } => {
-                    store!(r[rs1 as usize].wrapping_add(imm as u64), op, r[rs2 as usize]);
+                    store!(
+                        r[rs1 as usize].wrapping_add(imm as u64),
+                        op,
+                        r[rs2 as usize]
+                    );
                 }
                 Inst::ImmAlu { op, rd, rs1, imm } => {
                     if rd != 0 {
@@ -312,7 +328,13 @@ fn run_inner(
                         r[rd as usize] = v;
                     }
                 }
-                Inst::ShiftImm { kind, rd, rs1, shamt, word } => {
+                Inst::ShiftImm {
+                    kind,
+                    rd,
+                    rs1,
+                    shamt,
+                    word,
+                } => {
                     if rd != 0 {
                         let a = r[rs1 as usize];
                         let v = if word {
@@ -407,7 +429,10 @@ fn run_inner(
                         let out =
                             mem[lay.output_base as usize..(lay.output_base + n) as usize].to_vec();
                         snap!();
-                        return Ok(CalcRun { output: out, cycles_used: used(cycles) });
+                        return Ok(CalcRun {
+                            output: out,
+                            cycles_used: used(cycles),
+                        });
                     }
                     if !profile_has_hash(container.profile) {
                         trap!("calc ecall: hash builtins not declared");
@@ -655,7 +680,10 @@ mod zbb_semantics_tests {
         assert_eq!(reg_alu_test(RegAluOp::Maxu, u64::MAX, 1), u64::MAX);
         assert_eq!(reg_alu_test(RegAluOp::Adduw, 0xFFFF_0000_0000_0005, 3), 8);
         assert_eq!(reg_alu_test(RegAluOp::Sh1add, 3, 5), 11);
-        assert_eq!(reg_alu_test(RegAluOp::Sh3adduw, 0xFFFF_FFFF, 1), 34_359_738_361);
+        assert_eq!(
+            reg_alu_test(RegAluOp::Sh3adduw, 0xFFFF_FFFF, 1),
+            34_359_738_361
+        );
     }
 
     #[test]

@@ -6,10 +6,8 @@ pub type PeerKey = [u8; 16];
 pub fn byte_topology_distance(dst: u8, src: u8) -> u8 {
     let mut d = if dst > src {
         dst - src
-    } else if dst < src {
-        src - dst
     } else {
-        0
+        src.saturating_sub(dst)
     };
     if d > 128 {
         d = 128 - (d - 128);
@@ -45,8 +43,8 @@ where
 {
     let key = key_of(&item);
     let mut idx = list.len();
-    for i in 0..list.len() {
-        if compare_topology(compare, &key, &key_of(&list[i])) == 1 {
+    for (i, it) in list.iter().enumerate() {
+        if compare_topology(compare, &key, &key_of(it)) == 1 {
             idx = i;
             break;
         }
@@ -66,8 +64,8 @@ pub fn insert_nearest_key(
         return false;
     }
     let mut idx = list.len();
-    for i in 0..list.len() {
-        if compare_topology(compare, insert, &list[i]) == 1 {
+    for (i, it) in list.iter().enumerate() {
+        if compare_topology(compare, insert, it) == 1 {
             idx = i;
             break;
         }

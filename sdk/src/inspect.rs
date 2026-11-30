@@ -126,7 +126,7 @@ fn parse_signer_address(signer_address: Option<&str>) -> Result<Option<Address>,
         None | Some("") => Ok(None),
         Some(raw) => Address::from_readable(raw)
             .map(Some)
-            .map_err(|error| SdkError::from(error)),
+            .map_err(SdkError::from),
     }
 }
 
@@ -222,9 +222,8 @@ fn build_review(
         None => true,
     };
     if repeat_present && gas_budget_empty {
-        limits_violations.push(
-            "transaction carrying TexCellRepeat (kind 23) requires gas_max > 0".to_owned(),
-        );
+        limits_violations
+            .push("transaction carrying TexCellRepeat (kind 23) requires gas_max > 0".to_owned());
     }
 
     let flags = context.and_then(|ctx| ctx.consensus_flags);
@@ -304,7 +303,11 @@ fn build_review(
         fee_purity,
         fee_purity_ok,
         actions,
-        address_table: tx.addrs().iter().map(|address| address.to_readable()).collect(),
+        address_table: tx
+            .addrs()
+            .iter()
+            .map(|address| address.to_readable())
+            .collect(),
         asset_serials,
     };
 
@@ -414,22 +417,22 @@ fn classify(grade: &str) -> Auditability {
 }
 
 fn collect_asset_serials(action: &base::ActionRef, out: &mut Vec<u64>) {
-    if let Some(intent) = action.transfer_intent() {
-        if let base::TransferAsset::Asset(asset) = intent.asset {
-            let serial = asset.serial.uint();
-            if !out.contains(&serial) {
-                out.push(serial);
-            }
+    if let Some(intent) = action.transfer_intent()
+        && let base::TransferAsset::Asset(asset) = intent.asset
+    {
+        let serial = asset.serial.uint();
+        if !out.contains(&serial) {
+            out.push(serial);
         }
     }
     // TEX bundles carry their own asset cells; their serials belong in the
     // review even though the bundle exposes no `transfer_intent`.
     if let Some(tex) = crate::audit::tex_review_facts(action.as_ref()) {
         for serial in &tex.asset_serials {
-            if let Ok(value) = serial.parse::<u64>() {
-                if !out.contains(&value) {
-                    out.push(value);
-                }
+            if let Ok(value) = serial.parse::<u64>()
+                && !out.contains(&value)
+            {
+                out.push(value);
             }
         }
     }
@@ -612,8 +615,9 @@ pub fn encode_transaction_json(
 
     // Build via the protocol's standard-tx constructor (signatures inserted
     // mechanically), then re-decode for the round-trip invariant.
-    let mut request = base::TxCreateRequest::new(transaction.tx_type, main, fee, transaction.timestamp)
-        .with_gas_max(transaction.gas_max.unwrap_or(0));
+    let mut request =
+        base::TxCreateRequest::new(transaction.tx_type, main, fee, transaction.timestamp)
+            .with_gas_max(transaction.gas_max.unwrap_or(0));
     if let Some(addrlist) = transaction.addrlist.clone() {
         if addrlist.to_list().first() != Some(&main) {
             return Err(SdkError::new(
@@ -623,12 +627,8 @@ pub fn encode_transaction_json(
         }
         request = request.with_addrlist(addrlist);
     }
-    let encoded = protocol::tx_std::encode_standard_tx(
-        request,
-        &actions,
-        &signs,
-    )
-    .map_err(SdkError::from)?;
+    let encoded =
+        protocol::tx_std::encode_standard_tx(request, &actions, &signs).map_err(SdkError::from)?;
     let decoded = decode_tx(&encoded)?;
     let body_hex = hex::encode(&encoded);
     // Round-trip invariant: rebuilding a decode output must reproduce it.

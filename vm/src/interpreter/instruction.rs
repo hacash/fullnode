@@ -80,7 +80,7 @@ fn locop_btw<F>(x: &mut Value, y: &mut Value, f: F) -> VmrtErr
 where
     F: FnOnce(&Value, &Value) -> VmrtRes<Value>,
 {
-    let v = f(&x, &y)?;
+    let v = f(x, y)?;
     *x = v;
     Ok(())
 }
@@ -383,9 +383,9 @@ fn mul_xy_addsub_z_fit_u128(
 ) -> VmrtRes<u128> {
     let (hi, lo) = mul_wide_u128(x, y);
     let (hi, lo) = if add_z {
-        add_u256_u128(hi, lo, z).ok_or_else(|| err())?
+        add_u256_u128(hi, lo, z).ok_or_else(&err)?
     } else {
-        sub_u256_u128(hi, lo, z).ok_or_else(|| err())?
+        sub_u256_u128(hi, lo, z).ok_or_else(&err)?
     };
     if hi != 0 {
         return Err(err());
@@ -404,9 +404,9 @@ fn mul_xy_addsub_z_div_u128(
 ) -> VmrtRes<u128> {
     let (hi, lo) = mul_wide_u128(x, y);
     let (hi, lo) = if add_z {
-        add_u256_u128(hi, lo, z).ok_or_else(|| err())?
+        add_u256_u128(hi, lo, z).ok_or_else(&err)?
     } else {
-        sub_u256_u128(hi, lo, z).ok_or_else(|| err())?
+        sub_u256_u128(hi, lo, z).ok_or_else(&err)?
     };
     div_u256_by_u128_with_round(hi, lo, div, round, err)
 }

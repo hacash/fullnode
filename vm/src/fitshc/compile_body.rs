@@ -1,9 +1,9 @@
+use super::state::MacroDef;
 use crate::IRNode;
 use crate::ir::{IRNodeArray, convert_ir_to_runtime_bytecode, drop_irblock_wrap};
 use crate::lang::Syntax;
 use crate::rt::{KwTy, SourceMap, Token, TokenSpan, verify_bytecodes};
 use crate::value::ValueTy;
-use super::state::MacroDef;
 use dyn_clone::clone_box;
 use field::Address;
 use sys::Ret;
@@ -12,6 +12,56 @@ use sys::Ret;
 pub enum CompiledCode {
     IrCode(Vec<u8>),
     Bytecode(Vec<u8>),
+}
+
+/// T5: instruction / local-slot statistics of one compiled body's runtime
+/// bytecode — the numbers `fitshc fn --stats` and `fn --all --json` report.
+/// Derived purely from the decoded instruction stream, so it works for both
+/// encodings (bytecode bodies and converted IR bodies) without touching the
+/// compiler's signatures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BodyStats {
+    /// Number of decoded instructions.
+    pub instructions: usize,
+    /// Highest local slot index touched + 1 (0 when the body uses no slots).
+    pub slots: usize,
+}
+
+/// T5: decode `codes` and count instructions plus the local-slot high-water
+/// mark (GET0..GET3, GET/PUT/ALLOC immediates, XOP/XLG operand marks).
+pub fn runtime_bytecode_stats(codes: &[u8]) -> Ret<BodyStats> {
+    use crate::rt::Bytecode::*;
+    let insts = crate::rt::decode_bytecode(codes)?;
+    let mut slots = 0usize;
+    for inst in &insts {
+        match inst.op {
+            GET0 | GET1 | GET2 | GET3 => {
+                slots = slots.max((inst.op as u8 - GET0 as u8) as usize + 1);
+            }
+            GET | PUT | ALLOC => {
+                if let Some(&s) = inst.imm.first() {
+                    slots = slots.max(s as usize + 1);
+                }
+            }
+            XOP => {
+                if let Some(&m) = inst.imm.first() {
+                    let (_, idx) = crate::rt::decode_local_operand_mark(m);
+                    slots = slots.max(idx as usize + 1);
+                }
+            }
+            XLG => {
+                if let Some(&m) = inst.imm.first() {
+                    let (_, idx) = crate::rt::decode_local_logic_mark(m);
+                    slots = slots.max(idx as usize + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(BodyStats {
+        instructions: insts.len(),
+        slots,
+    })
 }
 
 #[cfg(test)]
@@ -25,7 +75,7 @@ mod compile_body_tests {
             .unwrap()
             .node;
         let expected = crate::ir::push_bytes(&vec![0x57, 0x54, 0x59]).unwrap();
-        assert_eq!(parsed.serialize(), expected.serialize());
+        assert_eq!(parsed.serialize().unwrap(), expected.serialize().unwrap());
     }
 
     #[test]
@@ -48,6 +98,32 @@ mod compile_body_tests {
             .parse()
             .unwrap();
         let _ = compile_body(body_tokens, vec![], &[], &[], true).unwrap();
+    }
+
+    /// WP2 F2.11-4: a hand-written `param { .. }` block combined with
+    /// declared typed parameters is a compile error — the param block IS
+    /// the prelude, so both together would bind the names twice (the legal
+    /// param-block form is the decompiled body's, which recompiles with an
+    /// empty signature, as the test above pins).
+    #[test]
+    fn manual_param_block_with_typed_signature_is_an_error() {
+        let body_tokens = Tokenizer::new(b"param { a b }\nreturn a + b")
+            .parse()
+            .unwrap();
+        let err = match compile_body(
+            body_tokens,
+            vec![
+                ("a".to_string(), ValueTy::U64),
+                ("b".to_string(), ValueTy::U64),
+            ],
+            &[],
+            &[],
+            true,
+        ) {
+            Ok(_) => panic!("param block + typed signature must fail"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("hand-written `param { .. }` block"), "{err}");
     }
 
     fn compile_bytes(src: &[u8]) -> Vec<u8> {
@@ -105,11 +181,14 @@ mod compile_body_tests {
         for body in bodies {
             let label = String::from_utf8_lossy(body).to_string();
             let tokens = Tokenizer::new(body).parse().unwrap();
-            let (irnodes, _, mut smap) =
-                compile_body(tokens, args.clone(), &[], &[], true)
-                    .unwrap_or_else(|e| panic!("body {:?} failed to compile: {}", label, e));
-            let mut ircodes = drop_irblock_wrap(irnodes.serialize())
-                .unwrap_or_else(|e| panic!("body {:?} failed to serialize: {}", label, e));
+            let (irnodes, _, mut smap) = compile_body(tokens, args.clone(), &[], &[], true)
+                .unwrap_or_else(|e| panic!("body {:?} failed to compile: {}", label, e));
+            let mut ircodes = drop_irblock_wrap(
+                irnodes
+                    .serialize()
+                    .unwrap_or_else(|e| panic!("body {:?} failed to serialize: {}", label, e)),
+            )
+            .unwrap_or_else(|e| panic!("body {:?} failed to serialize: {}", label, e));
             let mut converged = false;
             for _ in 0..3 {
                 let text = format_ircode_to_lang(&ircodes, Some(&smap))
@@ -119,8 +198,12 @@ mod compile_body_tests {
                 let tokens = Tokenizer::new(text.as_bytes()).parse().unwrap();
                 let (irnodes, _, next_smap) = compile_body(tokens, vec![], &[], &[], true)
                     .unwrap_or_else(|e| panic!("body {:?} recompile failed: {}", label, e));
-                let next = drop_irblock_wrap(irnodes.serialize())
-                    .unwrap_or_else(|e| panic!("body {:?} failed to serialize: {}", label, e));
+                let next = drop_irblock_wrap(
+                    irnodes
+                        .serialize()
+                        .unwrap_or_else(|e| panic!("body {:?} failed to serialize: {}", label, e)),
+                )
+                .unwrap_or_else(|e| panic!("body {:?} failed to serialize: {}", label, e));
                 if next == ircodes {
                     converged = true;
                     break;
@@ -145,7 +228,96 @@ pub fn compile_body(
     consts: &[(String, Box<dyn IRNode>)],
     is_ircode: bool,
 ) -> Ret<(IRNodeArray, CompiledCode, SourceMap)> {
-    compile_body_with_macros(body_tokens, args, libs, consts, is_ircode, &[], &[], None)
+    let libs: Vec<(String, Option<Address>)> =
+        libs.iter().map(|(n, a)| (n.clone(), Some(*a))).collect();
+    compile_body_with_macros(
+        body_tokens,
+        args,
+        &libs,
+        consts,
+        is_ircode,
+        &[],
+        &[],
+        None,
+        &Default::default(),
+        &mut Vec::new(),
+        false,
+        Vec::new(),
+        // WP5 (C-2): assert-lines off on every pre-WP5 wrapper.
+        false,
+        false,
+    )
+}
+
+/// WP-C (TESTRT §3.2.6, unit-composition driver interface): compile one
+/// function body with a unit's spliceable functions injected. This is the
+/// entry a second backend (the test driver, WP-H) uses to compile arbitrary
+/// unit compositions (a test-root body + inline helpers, a main-call
+/// template + its callees) — the driver decides the unit by passing the
+/// function list; the compiler has a single resolution order (§3.2.3) and no
+/// kind-specific branch.
+// P1 exception (clippy::too_many_arguments): internal fitshc→vm compile-pipeline channel (tokens/spans/cap/audit bits); a local refactor would ripple across the whole compile chain
+#[allow(clippy::too_many_arguments)]
+pub fn compile_unit_body(
+    body_tokens: Vec<Token>,
+    spans: &[TokenSpan],
+    args: Vec<(String, ValueTy)>,
+    libs: &[(String, Option<Address>)],
+    consts: &[(String, Box<dyn IRNode>)],
+    is_ircode: bool,
+    macros: &[MacroDef],
+    file: Option<&str>,
+    call_table: &crate::rt::HeaderCallTable,
+    unit_fns: Vec<crate::lang::SpliceFn>,
+) -> Ret<(IRNodeArray, CompiledCode, SourceMap)> {
+    let mut warnings = Vec::new();
+    compile_body_with_macros(
+        body_tokens,
+        args,
+        libs,
+        consts,
+        is_ircode,
+        macros,
+        spans,
+        file,
+        call_table,
+        &mut warnings,
+        false,
+        unit_fns,
+        // WP5 (C-2): the unit-composition driver keeps its own call-body
+        // assert-rewrite law; the switch only arms contract compilation.
+        false,
+        false,
+    )
+}
+
+/// T6: lib bindings with optional addresses (the call-body path binds the
+/// addrlist index 0 — the `by` account — as an addressless dummy).
+pub fn compile_body_optlibs(
+    body_tokens: Vec<Token>,
+    args: Vec<(String, ValueTy)>,
+    libs: &[(String, Option<Address>)],
+    consts: &[(String, Box<dyn IRNode>)],
+    is_ircode: bool,
+) -> Ret<(IRNodeArray, CompiledCode, SourceMap)> {
+    let mut warnings = Vec::new();
+    compile_body_with_macros(
+        body_tokens,
+        args,
+        libs,
+        consts,
+        is_ircode,
+        &[],
+        &[],
+        None,
+        &Default::default(),
+        &mut warnings,
+        false,
+        Vec::new(),
+        // WP5 (C-2): assert-lines off on every pre-WP5 wrapper.
+        false,
+        false,
+    )
 }
 
 /// P2-D03 T1: same with the tokenizer's parallel span table (positions in
@@ -158,18 +330,57 @@ pub fn compile_body_with_spans(
     consts: &[(String, Box<dyn IRNode>)],
     is_ircode: bool,
 ) -> Ret<(IRNodeArray, CompiledCode, SourceMap)> {
-    compile_body_with_macros(body_tokens, args, libs, consts, is_ircode, &[], spans, None)
+    let libs: Vec<(String, Option<Address>)> =
+        libs.iter().map(|(n, a)| (n.clone(), Some(*a))).collect();
+    let mut warnings = Vec::new();
+    compile_body_with_macros(
+        body_tokens,
+        args,
+        &libs,
+        consts,
+        is_ircode,
+        &[],
+        spans,
+        None,
+        &Default::default(),
+        &mut warnings,
+        false,
+        Vec::new(),
+        // WP5 (C-2): assert-lines off on every pre-WP5 wrapper.
+        false,
+        false,
+    )
 }
 
+// P1 exception (clippy::too_many_arguments): internal fitshc→vm compile-pipeline channel (tokens/spans/cap/audit bits); a local refactor would ripple across the whole compile chain
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compile_body_with_macros(
     body_tokens: Vec<Token>,
     args: Vec<(String, ValueTy)>,
-    libs: &[(String, Address)],
+    libs: &[(String, Option<Address>)],
     consts: &[(String, Box<dyn IRNode>)],
     is_ircode: bool,
     macros: &[MacroDef],
     spans: &[TokenSpan],
     file: Option<&str>,
+    call_table: &crate::rt::HeaderCallTable,
+    warnings: &mut Vec<String>,
+    // T6: main-call bodies (call body) start with an empty operand stack and
+    // no call data, so an empty-args param prelude (which pops the unused
+    // call data) must not be injected. Function/abstract bodies keep it.
+    skip_empty_param_prelude: bool,
+    // WP-C (TESTRT §3.2.6, unit-composition driver interface): the unit's
+    // spliceable functions. Empty on every path that has no unit (call
+    // bodies, kernel bodies, library payloads) — behavior there is
+    // byte-identical to pre-WP-C. The contract backend passes the contract
+    // block's functions; the test backend (WP-H) passes its unit sets.
+    unit_fns: Vec<crate::lang::SpliceFn>,
+    // WP5 (C-2): opt-in `assert`/`abort` source-line receipts. `false` on
+    // every pre-WP5 path (byte-identical output); the fitshc test path arms
+    // it through `BuildConfig::assert_lines`.
+    assert_lines: bool,
+    // Size switch: `require <code>, cond` → `assert cond` in the artifact.
+    require_as_assert: bool,
 ) -> Ret<(IRNodeArray, CompiledCode, SourceMap)> {
     // Function/abstract bodies may omit the trailing terminator HVM requires
     // (rt::ensure_terminal_instruction): append a virtual `end` statement. The
@@ -186,8 +397,12 @@ pub(super) fn compile_body_with_macros(
     let mut spans = spans.to_vec();
     // P2-D03 T1: keep the span table in lockstep while macros splice tokens;
     // expanded tokens inherit the invocation site's position.
-    let (expanded, expanded_spans) =
-        super::macro_expand::expand_macros_with_spans(body_tokens, &spans, macros, &reserved_names)?;
+    let (expanded, expanded_spans) = super::macro_expand::expand_macros_with_spans(
+        body_tokens,
+        &spans,
+        macros,
+        &reserved_names,
+    )?;
     body_tokens = expanded;
     spans = expanded_spans;
     // The auto-appended terminal `end` is synthesized: span NONE (line 0).
@@ -196,8 +411,28 @@ pub(super) fn compile_body_with_macros(
     let has_manual_param_block = body_tokens
         .iter()
         .any(|tk| matches!(tk, Token::Keyword(KwTy::Param)));
-    let mut syntax =
-        Syntax::new_with_spans_at(body_tokens, spans, file.map(|f| f.to_string()));
+    // WP2 F2.11: a hand-written `param { .. }` block IS the parameter
+    // prelude (the decompiler emits it for self-contained bodies, which
+    // recompile with an empty declared signature) — combining it with
+    // typed parameters would bind the names twice.  Compile-time error,
+    // not a silent double prelude.
+    if has_manual_param_block && !args.is_empty() {
+        return Err(
+            "hand-written `param { .. }` block combined with declared typed parameters: \
+             the param block replaces the generated prelude — recompile decompiled \
+             bodies with an empty signature, or drop the param block from a \
+             typed signature body"
+                .into(),
+        );
+    }
+    let mut syntax = Syntax::new_with_spans_at(body_tokens, spans, file.map(|f| f.to_string()));
+    // WP5 (C-2): default off — `AST`/`ABT` bytecode unchanged.
+    if assert_lines {
+        syntax = syntax.with_assert_lines(true);
+    }
+    if require_as_assert {
+        syntax = syntax.with_require_as_assert(true);
+    }
 
     if !libs.is_empty() {
         if libs.len() > u8::MAX as usize {
@@ -205,7 +440,7 @@ pub(super) fn compile_body_with_macros(
         }
         let mut lib_entries = Vec::with_capacity(libs.len());
         for (idx, (name, addr)) in libs.iter().enumerate() {
-            lib_entries.push((name.clone(), idx as u8, Some(addr.clone())));
+            lib_entries.push((name.clone(), idx as u8, *addr));
         }
         syntax = syntax.with_libs(lib_entries);
     }
@@ -218,12 +453,37 @@ pub(super) fn compile_body_with_macros(
         syntax = syntax.with_consts(const_nodes);
     }
 
-    syntax = syntax.with_params(args, has_manual_param_block);
+    syntax = syntax.with_params(args, has_manual_param_block || skip_empty_param_prelude);
+    // T3: cross-contract call checks (own functions incl. rv64im, direct
+    // parents, direct libraries with headers). Empty/disabled on every
+    // non-contract path — the kernel-body and library-payload callers below.
+    if call_table.enabled {
+        syntax = syntax.with_header_checks(call_table.clone());
+    }
 
-    let (irnodes, source_map) = syntax.parse()?;
+    // WP-C: the unit's spliceable functions (empty keeps the exact
+    // pre-WP-C behavior).
+    if !unit_fns.is_empty() {
+        syntax = syntax.with_unit_fns(unit_fns);
+    }
+
+    let (irnodes, source_map, body_warnings) = syntax.parse_with_warnings()?;
+    warnings.extend(body_warnings);
 
     let compiled = if is_ircode {
-        let ircodes = drop_irblock_wrap(irnodes.serialize())?;
+        let ircodes = drop_irblock_wrap(irnodes.serialize()?)?;
+        // WP-R6: the degraded early-return shape (result slot + placeholder
+        // jumps backfilled at codegen) has no serializable IR form — an
+        // ircode body cannot use statement-position early returns in spliced
+        // (bare-name unit-function call) code.
+        if crate::ir::take_active_splice_serialized() {
+            return Err(
+                "statement-position early return in a spliced body is not supported for \
+                 ircode bodies: the degraded form (result slot + exit jumps) is not \
+                 serializable; use the bytecode backend"
+                    .into(),
+            );
+        }
         let codes = convert_ir_to_runtime_bytecode(&ircodes).map_err(|e| e.to_string())?;
         verify_bytecodes(&codes).map_err(|e| e.to_string())?;
         CompiledCode::IrCode(ircodes)

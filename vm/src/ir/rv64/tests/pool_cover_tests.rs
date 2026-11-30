@@ -6,10 +6,10 @@
 
 #![allow(unused_imports)]
 
-use super::helpers::*;
 use super::super::*;
-use crate::calc::decode::*;
+use super::helpers::*;
 use crate::calc::container::CALC_PROFILE_RV64IMC;
+use crate::calc::decode::*;
 
 /// Right-deep big-literal add chain over a runtime leaf: n constants
 /// nest the expression to peak depth D = 2n+1 clamped by the pool cap —
@@ -21,9 +21,7 @@ fn deep_body(n: usize) -> String {
     for k in 0..n {
         expr = format!("{}u64 + ({expr})", 100000 * (k + 1));
     }
-    format!(
-        "var x = {expr}\nvar s = 0x1122\nreturn ((x + size(data) + size(s)) as u64) as bytes"
-    )
+    format!("var x = {expr}\nvar s = 0x1122\nreturn ((x + size(data) + size(s)) as u64) as bytes")
 }
 
 /// (c.ldsp, all) loads relative to the pool-base register x2: the
@@ -36,7 +34,12 @@ fn count_x2_loads(code: &[u8], profile: u8) -> (usize, usize) {
     let mut off = 0usize;
     while off < code.len() {
         let (inst, len) = decode_at(code, off, profile).unwrap();
-        if let Inst::Load { op: LoadOp::Ld, rs1: 2, .. } = &inst {
+        if let Inst::Load {
+            op: LoadOp::Ld,
+            rs1: 2,
+            ..
+        } = &inst
+        {
             any += 1;
             if len == 2 {
                 cldsp += 1;
@@ -44,7 +47,11 @@ fn count_x2_loads(code: &[u8], profile: u8) -> (usize, usize) {
         }
         off += len as usize;
     }
-    assert_eq!(off, code.len(), "stream must end on an instruction boundary");
+    assert_eq!(
+        off,
+        code.len(),
+        "stream must end on an instruction boundary"
+    );
     (cldsp, any)
 }
 
@@ -61,9 +68,12 @@ fn e4_deep_body_pool_base() {
         let body = deep_body(n);
         let (ir, _) = compile_with_input(&body);
         for mode in [Rv64Mode::Im, Rv64Mode::Imc, Rv64Mode::ImcRemap] {
-            let (lo, dbg) =
-                lower_body_mode_arena_dbg(&ir, true, mode, ARENA_SIZE_MAX).unwrap();
-            let profile = if mode == Rv64Mode::Im { 0u8 } else { CALC_PROFILE_RV64IMC };
+            let (lo, dbg) = lower_body_mode_arena_dbg(&ir, true, mode, ARENA_SIZE_MAX).unwrap();
+            let profile = if mode == Rv64Mode::Im {
+                0u8
+            } else {
+                CALC_PROFILE_RV64IMC
+            };
             let (cldsp, x2_lds) = count_x2_loads(&lo.code, profile);
             if mode == Rv64Mode::ImcRemap {
                 assert_eq!(dbg.pool_size, d, "D={d} deep body (n={n})");
@@ -72,8 +82,10 @@ fn e4_deep_body_pool_base() {
                 // candidate list at D=7, x15 (position 7) at D=8 — while
                 // the non-window group stays fully available and x2 is
                 // requisitioned by the pool base (E4).
-                assert!(dbg.bank_regs.contains(&3) && dbg.bank_regs.contains(&27),
-                    "D={d}: non-window group stays in the bank candidates");
+                assert!(
+                    dbg.bank_regs.contains(&3) && dbg.bank_regs.contains(&27),
+                    "D={d}: non-window group stays in the bank candidates"
+                );
                 assert!(!dbg.bank_regs.contains(&2), "D={d}: x2 is the pool base");
                 match d {
                     7 => {
@@ -87,8 +99,14 @@ fn e4_deep_body_pool_base() {
                 }
                 assert!(dbg.lit_sites >= 4, "D={d}: {n} constants + 1 bytes site");
                 assert_eq!(dbg.pool_base_reg, Some(2), "E4: base claimed at D={d}");
-                assert!(cldsp >= n, "D={d}: >= {n} c.ldsp constant sites, got {cldsp}");
-                assert!(x2_lds >= cldsp, "D={d}: x2 loads = {x2_lds}, cldsp = {cldsp}");
+                assert!(
+                    cldsp >= n,
+                    "D={d}: >= {n} c.ldsp constant sites, got {cldsp}"
+                );
+                assert!(
+                    x2_lds >= cldsp,
+                    "D={d}: x2 loads = {x2_lds}, cldsp = {cldsp}"
+                );
             } else {
                 assert_eq!(dbg.pool_base_reg, None, "{mode:?} has no promotion plan");
                 assert_eq!(x2_lds, 0, "{mode:?}: no pool base, no x2 loads");
@@ -122,17 +140,31 @@ fn e4_shallow_body_bank_loses_x2_last() {
     let (ir, _) = compile_with_input(body);
     let (lo, dbg) =
         lower_body_mode_arena_dbg(&ir, true, Rv64Mode::ImcRemap, ARENA_SIZE_MAX).unwrap();
-    assert!(dbg.pool_size <= 6, "shallow body: pool_size = {}", dbg.pool_size);
+    assert!(
+        dbg.pool_size <= 6,
+        "shallow body: pool_size = {}",
+        dbg.pool_size
+    );
     assert!(!dbg.bank_regs.is_empty(), "shallow body keeps its bank");
-    assert!(!dbg.bank_regs.contains(&2), "x2 leaves the bank for the base");
+    assert!(
+        !dbg.bank_regs.contains(&2),
+        "x2 leaves the bank for the base"
+    );
     assert_eq!(dbg.pool_base_reg, Some(2));
     assert!(dbg.lit_sites >= 4);
     let (cldsp, _) = count_x2_loads(&lo.code, CALC_PROFILE_RV64IMC);
-    assert!(cldsp >= 3, "constants ride pooled loads, got {cldsp} c.ldsp");
+    assert!(
+        cldsp >= 3,
+        "constants ride pooled loads, got {cldsp} c.ldsp"
+    );
     let input = [1u8, 2u8, 3u8];
     let want: u64 = (100000 + 1) + (200000 + 2) + (300000 + 3) + 3 + 2;
     for mode in [Rv64Mode::Im, Rv64Mode::Imc, Rv64Mode::ImcRemap] {
-        assert_eq!(run_input_mode(body, &input, mode), want.to_be_bytes(), "{mode:?}");
+        assert_eq!(
+            run_input_mode(body, &input, mode),
+            want.to_be_bytes(),
+            "{mode:?}"
+        );
     }
 }
 
@@ -168,7 +200,11 @@ fn e5_threshold_two_constant_only_bodies() {
     let input = [1u8, 2u8];
     let want: u64 = (100000 + 1) + (200000 + 2);
     for mode in [Rv64Mode::Im, Rv64Mode::Imc, Rv64Mode::ImcRemap] {
-        assert_eq!(run_input_mode(two, &input, mode), want.to_be_bytes(), "{mode:?}");
+        assert_eq!(
+            run_input_mode(two, &input, mode),
+            want.to_be_bytes(),
+            "{mode:?}"
+        );
     }
 }
 
@@ -181,18 +217,24 @@ fn e5_threshold_two_constant_only_bodies() {
 fn e12_oversized_pool_hard_error_unchanged() {
     let mut body = String::from("var acc = byte(data, 0) as u64\n");
     for k in 0..300usize {
-        body.push_str(&format!("acc = acc + {}u64\n", 0x1_0000_0000u64 + 7919 * k as u64));
+        body.push_str(&format!(
+            "acc = acc + {}u64\n",
+            0x1_0000_0000u64 + 7919 * k as u64
+        ));
     }
     body.push_str("return ((acc + size(data)) as u64) as bytes");
     let (ir, _) = compile_with_input(&body);
     for mode in [Rv64Mode::Im, Rv64Mode::Imc] {
         let lo = lower_body_mode_arena(&ir, true, mode, ARENA_SIZE_MAX).unwrap();
-        let profile = if mode == Rv64Mode::Im { 0u8 } else { CALC_PROFILE_RV64IMC };
+        let profile = if mode == Rv64Mode::Im {
+            0u8
+        } else {
+            CALC_PROFILE_RV64IMC
+        };
         let (_, x2) = count_x2_loads(&lo.code, profile);
         assert_eq!(x2, 0, "{mode:?}: no base, constants stay inline li");
     }
-    let e = lower_body_mode_arena(&ir, true, Rv64Mode::ImcRemap, ARENA_SIZE_MAX)
-        .unwrap_err();
+    let e = lower_body_mode_arena(&ir, true, Rv64Mode::ImcRemap, ARENA_SIZE_MAX).unwrap_err();
     let msg = format!("{e}");
     assert!(
         msg.contains("pool-base constant offset") && msg.contains("out of range"),
@@ -230,12 +272,11 @@ fn e10_deep_body_partial_bank() {
     for (n, d) in [(4usize, 7usize), (5, 8)] {
         let body = deep(n);
         let (ir, _) = compile_with_input(&body);
-        let (mut sz_im, mut sz_imc, mut sz_remap) = (0usize, 0usize, 0usize);
+        let (mut _sz_im, mut sz_imc, mut sz_remap) = (0usize, 0usize, 0usize);
         for mode in [Rv64Mode::Im, Rv64Mode::Imc, Rv64Mode::ImcRemap] {
-            let (lo, dbg) =
-                lower_body_mode_arena_dbg(&ir, true, mode, ARENA_SIZE_MAX).unwrap();
+            let (lo, dbg) = lower_body_mode_arena_dbg(&ir, true, mode, ARENA_SIZE_MAX).unwrap();
             match mode {
-                Rv64Mode::Im => sz_im = lo.code.len(),
+                Rv64Mode::Im => _sz_im = lo.code.len(),
                 Rv64Mode::Imc => sz_imc = lo.code.len(),
                 Rv64Mode::ImcRemap => sz_remap = lo.code.len(),
             }
@@ -258,8 +299,11 @@ fn e10_deep_body_partial_bank() {
                     assert_eq!(b, BANK_KIND_INT, "D={d}: slot {k} banked");
                 }
             }
-            assert_eq!(dbg.frame_off.iter().filter(|&&o| o < 0).count(), dbg.banked.len(),
-                "D={d}: no slot left in the frame");
+            assert_eq!(
+                dbg.frame_off.iter().filter(|&&o| o < 0).count(),
+                dbg.banked.len(),
+                "D={d}: no slot left in the frame"
+            );
             assert_eq!(dbg.pool_base_reg, Some(2));
         }
         // banked reads/writes are register-only: the ImcRemap stream must
@@ -319,7 +363,11 @@ fn e6_suffix_family_pool_shrinks() {
         let lo = lower_body_mode(&ir, true, mode).unwrap();
         // unshared the family needs 16+4+8+6 = 34 pool bytes; shared: one
         // 16-byte entry hosts every tail
-        assert_eq!(lo.pool, b"0123456789abcdef".to_vec(), "{mode:?} pool collapsed");
+        assert_eq!(
+            lo.pool,
+            b"0123456789abcdef".to_vec(),
+            "{mode:?} pool collapsed"
+        );
         assert_eq!(lo.pool.len(), 16);
         for mode2 in [Rv64Mode::Im, Rv64Mode::Imc, Rv64Mode::ImcRemap] {
             let got = run_input_mode(&body, &[], mode2);
@@ -337,11 +385,17 @@ fn e6_suffix_family_pool_shrinks() {
                 return ((acc + byte(a, 3) + byte(a, 15)) as u64) as bytes";
     let want: u64 = {
         let mut acc = 0u64;
-        for &c in b"cdef" { acc = acc * 256 + c as u64; }
+        for &c in b"cdef" {
+            acc = acc * 256 + c as u64;
+        }
         acc + b'3' as u64 + b'f' as u64
     };
     for mode in [Rv64Mode::Im, Rv64Mode::Imc, Rv64Mode::ImcRemap] {
-        assert_eq!(run_input_mode(&walk, &[], mode), want.to_be_bytes(), "{mode:?} bytewalk");
+        assert_eq!(
+            run_input_mode(&walk, &[], mode),
+            want.to_be_bytes(),
+            "{mode:?} bytewalk"
+        );
     }
 }
 
@@ -354,7 +408,11 @@ fn e6_no_suffix_hit_pool_unchanged() {
     let (ir, _) = compile_with_input(&body);
     for mode in [Rv64Mode::Im, Rv64Mode::Imc, Rv64Mode::ImcRemap] {
         let lo = lower_body_mode(&ir, true, mode).unwrap();
-        assert_eq!(lo.pool, b"abcxyz".to_vec(), "{mode:?} distinct entries, first-use order");
+        assert_eq!(
+            lo.pool,
+            b"abcxyz".to_vec(),
+            "{mode:?} distinct entries, first-use order"
+        );
     }
     // prefix-overlap is NOT a suffix hit ("abcd" does not end with "ab"):
     // both entries stay whole
@@ -362,7 +420,11 @@ fn e6_no_suffix_hit_pool_unchanged() {
     let (ir2, _) = compile_with_input(&body2);
     for mode in [Rv64Mode::Im, Rv64Mode::Imc, Rv64Mode::ImcRemap] {
         let lo = lower_body_mode(&ir2, true, mode).unwrap();
-        assert_eq!(lo.pool, b"abcdab".to_vec(), "{mode:?} prefix overlap does not share");
+        assert_eq!(
+            lo.pool,
+            b"abcdab".to_vec(),
+            "{mode:?} prefix overlap does not share"
+        );
     }
 }
 
@@ -395,7 +457,10 @@ fn e6_value_entries_never_share() {
                 "value entry keeps its own 8-aligned slot; the literal is not aliased"
             );
             let (cldsp, _) = count_x2_loads(&lo.code, CALC_PROFILE_RV64IMC);
-            assert!(cldsp >= 1, "the constant rides an aligned pooled load, got {cldsp}");
+            assert!(
+                cldsp >= 1,
+                "the constant rides an aligned pooled load, got {cldsp}"
+            );
         } else {
             assert!(lo.pool.ends_with(b"EFGH"), "{mode:?} literal entry intact");
         }
@@ -419,7 +484,15 @@ fn e6_suffix_shared_map_keys() {
     let want = 6u64.to_be_bytes().to_vec();
     for mode in [Rv64Mode::Im, Rv64Mode::Imc, Rv64Mode::ImcRemap] {
         let lo = lower_body_mode(&ir, true, mode).unwrap();
-        assert_eq!(lo.pool, b"abcdefgh".to_vec(), "{mode:?} keys collapsed into one entry");
-        assert_eq!(run_input_mode(&body, &[], mode), want, "{mode:?} map lookups");
+        assert_eq!(
+            lo.pool,
+            b"abcdefgh".to_vec(),
+            "{mode:?} keys collapsed into one entry"
+        );
+        assert_eq!(
+            run_input_mode(&body, &[], mode),
+            want,
+            "{mode:?} map lookups"
+        );
     }
 }

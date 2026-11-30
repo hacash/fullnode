@@ -62,7 +62,7 @@ pub fn lex_asm(text: &str) -> Ret<Vec<SpannedTok>> {
             if hex.is_empty() {
                 return errf!("assembler: empty hex literal at {}", start);
             }
-            if hex.len() % 2 != 0 {
+            if !hex.len().is_multiple_of(2) {
                 return errf!("assembler: odd-length hex literal 0x{} at {}", hex, start);
             }
             let data = hex::decode(hex).map_err(|e| Error::normal(e.to_string()))?;

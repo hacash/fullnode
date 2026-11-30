@@ -4,6 +4,94 @@ type IRNRef<'a> = &'a Box<dyn IRNode>;
 const JMP_INST_LEN: usize = 3; //u8 + u16
 const BLOCK_CODES_MAX_LEN: usize = i16::MAX as usize - JMP_INST_LEN - 64;
 
+/********** WP-R6: splice exit patch list — cross-buffer coordinates **********/
+
+thread_local! {
+    /// The splice blocks currently being emitted, innermost last. A
+    /// `JMPSL 0 0` placeholder recorded by an `IRNodeSpliceRet` lives in
+    /// whatever buffer its codegen ran into; when such a sub-buffer (a while
+    /// body, an if branch) is spliced into its parent, every placeholder
+    /// recorded during that window must be shifted by the splice base so the
+    /// enclosing `IRNodeSpliceBody` can backfill it in block-root
+    /// coordinates.
+    static ACTIVE_SPLICE_CTXS: std::cell::RefCell<Vec<std::rc::Rc<std::cell::RefCell<SpliceExitCtx>>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Set when an active (early-return) splice block is serialized — the
+    /// ircode backend checks it and rejects: the degraded early-return shape
+    /// (slot + placeholder jumps) has no serializable IR form.
+    static ACTIVE_SPLICE_SERIALIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn splice_body_active_push(ctx: &std::rc::Rc<std::cell::RefCell<SpliceExitCtx>>) {
+    ACTIVE_SPLICE_CTXS.with(|s| s.borrow_mut().push(ctx.clone()));
+}
+
+fn splice_body_active_pop() {
+    ACTIVE_SPLICE_CTXS.with(|s| {
+        s.borrow_mut().pop();
+    });
+}
+
+fn mark_active_splice_serialized() {
+    ACTIVE_SPLICE_SERIALIZED.with(|f| f.set(true));
+}
+
+pub fn take_active_splice_serialized() -> bool {
+    ACTIVE_SPLICE_SERIALIZED.with(|f| f.replace(false))
+}
+
+/// Snapshot of the pending-placeholder water level of every active splice
+/// block (same order as the active stack).
+fn splice_jumps_mark() -> Vec<usize> {
+    ACTIVE_SPLICE_CTXS.with(|s| s.borrow().iter().map(|c| c.borrow().jumps.len()).collect())
+}
+
+/// Close a window opened by `splice_jumps_mark` before any further
+/// placeholder is recorded: bounds the placeholders recorded in between.
+fn splice_jumps_window(start: &[usize]) -> Vec<(usize, usize)> {
+    ACTIVE_SPLICE_CTXS.with(|s| {
+        let stack = s.borrow();
+        stack
+            .iter()
+            .zip(start.iter())
+            .map(|(c, &st)| (st, c.borrow().jumps.len()))
+            .collect()
+    })
+}
+
+/// Shift the placeholders recorded inside the window by `base` (the offset
+/// at which the sub-buffer they live in is spliced into its parent).
+fn splice_jumps_shift(window: &[(usize, usize)], base: usize) {
+    ACTIVE_SPLICE_CTXS.with(|s| {
+        let stack = s.borrow();
+        for (c, &(start, end)) in stack.iter().zip(window.iter()) {
+            for j in &mut c.borrow_mut().jumps[start..end] {
+                *j += base;
+            }
+        }
+    });
+}
+
+/// Lower a spliced block inside a while body: same active-path emission as
+/// `IRNodeSpliceBody::codegen_into` but every sub goes through
+/// `lower_in_loop`, so the block's own break/continue still target the
+/// enclosing while (the splice exit patch list is orthogonal to the loop
+/// patch — "IRNodeSpliceRet is a non-leaf and passes through loop lowering automatically").
+fn lower_splice_body_in_loop(
+    body: &IRNodeSpliceBody,
+    buf: &mut Vec<u8>,
+    patch: &mut LoopPatch,
+) -> VmrtErr {
+    // Both modes go through the loop-lowering emission (each sub through
+    // `lower_in_loop`): a PassThrough block behaves exactly like the plain
+    // IRNodeArray it replaced (byte-identical), an early-return block
+    // additionally backfills its exit patch list at the block tail.
+    splice_body_active_push(&body.ctx);
+    let res = body.emit_active_with(buf, |node, buf| lower_in_loop(node, buf, patch));
+    splice_body_active_pop();
+    res
+}
+
 fn is_stmt_block(n: IRNRef) -> bool {
     // Statement blocks (IRBLOCK) discard their own children's return values; look through
     // IRNodeWrapOne so wrapped blocks are recognized, else compile_while/if would double-POP.
@@ -16,14 +104,15 @@ fn is_stmt_block(n: IRNRef) -> bool {
     false
 }
 
-
 fn compile_block_into(inst: Bytecode, list: &[Box<dyn IRNode>], codes: &mut Vec<u8>) -> VmrtErr {
     let is_expr = inst == Bytecode::IRBLOCKR;
     if is_expr {
         match list.last() {
             None => return itr_err_fmt!(CompileError, "block expression cannot be empty"),
-            Some(last) if !last.hasretval() => return itr_err_fmt!(CompileError, "block expression must return a value"),
-            _ => {},
+            Some(last) if !last.hasretval() => {
+                return itr_err_fmt!(CompileError, "block expression must return a value")
+            }
+            _ => {}
         }
     }
     for (idx, one) in list.iter().enumerate() {
@@ -60,12 +149,11 @@ fn compile_list(list: &[Box<dyn IRNode>]) -> VmrtRes<Vec<u8>> {
     Ok(codes)
 }
 
-
 fn compile_double(btcd: Bytecode, x: IRNRef, y: IRNRef) -> VmrtRes<Option<Vec<u8>>> {
     // I-12: IRWHILE must stay in IRNodeDouble shape (subx=cond, suby=body); fail loud otherwise.
     Ok(match btcd {
         IRWHILE => Some(compile_while(x, y)?),
-        _ => None
+        _ => None,
     })
 }
 
@@ -118,7 +206,7 @@ impl LoopPatch {
             // target = 0 (start of cond) in absolute coordinates;
             //         absolute pc = cond_len + JIL + slot + 2;
             let pc_abs = cond_len as i32 + JIL as i32 + slot as i32 + 2;
-            let offset = -(pc_abs as i32);
+            let offset = -pc_abs;
             write_i16_offset(body, slot, offset, "continue")?;
         }
         Ok(())
@@ -147,13 +235,18 @@ fn lower_in_loop(node: &dyn IRNode, body: &mut Vec<u8>, patch: &mut LoopPatch) -
     if let Some(wrap) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
         return lower_in_loop(&*wrap.node, body, patch);
     }
+    // WP-R6: a spliced block inside the loop body — emit through the splice
+    // exit lowering so its early returns target the splice block tail while
+    // its break/continue keep targeting this loop (orthogonal patch lists).
+    if let Some(sp) = node.as_any().downcast_ref::<IRNodeSpliceBody>() {
+        return lower_splice_body_in_loop(sp, body, patch);
+    }
     // Leaf IRBREAK / IRCONTINUE → JMPSL placeholder.
-    if let Some(leaf) = node.as_any().downcast_ref::<IRNodeLeaf>() {
-        if matches!(leaf.inst, IRBREAK | IRCONTINUE) {
+    if let Some(leaf) = node.as_any().downcast_ref::<IRNodeLeaf>()
+        && matches!(leaf.inst, IRBREAK | IRCONTINUE) {
             patch.emit_jump(leaf.inst, body);
             return Ok(());
         }
-    }
     // Container arrays: walk children. Mirrors compile_block_into /
     // compile_list_into but threads the patch list.
     if let Some(arr) = node.as_any().downcast_ref::<IRNodeArray>() {
@@ -161,17 +254,15 @@ fn lower_in_loop(node: &dyn IRNode, body: &mut Vec<u8>, patch: &mut LoopPatch) -
     }
     // IRIF (statement if): lower each branch with the same patch list. IRIFR (expression if)
     // falls through to default codegen — break/continue are invalid in expression contexts.
-    if let Some(tri) = node.as_any().downcast_ref::<IRNodeTriple>() {
-        if tri.inst == IRIF {
+    if let Some(tri) = node.as_any().downcast_ref::<IRNodeTriple>()
+        && tri.inst == IRIF {
             return lower_stmt_if_in_loop(tri, body, patch);
         }
-    }
     // Nested IRWHILE: opens its own scope, so delegate to regular codegen.
-    if let Some(dbl) = node.as_any().downcast_ref::<IRNodeDouble>() {
-        if dbl.inst == IRWHILE {
+    if let Some(dbl) = node.as_any().downcast_ref::<IRNodeDouble>()
+        && dbl.inst == IRWHILE {
             return dbl.codegen_into(body);
         }
-    }
     // Everything else: regular codegen. The sub-tree cannot contain a
     // surface-language break/continue.
     node.codegen_into(body)
@@ -225,17 +316,23 @@ fn lower_stmt_if_in_loop(
     tri.subx.codegen_into(&mut cond)?;
 
     // Lower then-branch with a sub-patch.
+    // WP-R6: window over the splice exit placeholders recorded in the
+    // branch sub-buffer (shifted to body coordinates after emit below).
+    let splice_mark_then = splice_jumps_mark();
     let mut then_patch = LoopPatch::default();
     let mut then_br = Vec::new();
     lower_in_loop(&*tri.suby, &mut then_br, &mut then_patch)?;
+    let splice_win_then = splice_jumps_window(&splice_mark_then);
     if tri.suby.hasretval() && !is_stmt_block(&tri.suby) {
         then_br.push(POP as u8);
     }
 
     // Lower else-branch with a sub-patch.
+    let splice_mark_else = splice_jumps_mark();
     let mut else_patch = LoopPatch::default();
     let mut else_br = Vec::new();
     lower_in_loop(&*tri.subz, &mut else_br, &mut else_patch)?;
+    let splice_win_else = splice_jumps_window(&splice_mark_else);
     if tri.subz.hasretval() && !is_stmt_block(&tri.subz) {
         else_br.push(POP as u8);
     }
@@ -252,14 +349,25 @@ fn lower_stmt_if_in_loop(
     outer_patch.breaks.extend(then_patch.breaks);
     outer_patch.continues.extend(else_patch.continues);
     outer_patch.continues.extend(then_patch.continues);
+    // WP-R6: same for the splice exit placeholder windows.
+    splice_jumps_shift(&splice_win_else, else_br_start);
+    splice_jumps_shift(&splice_win_then, then_br_start);
     Ok(())
 }
-
 
 fn definitely_exits(node: &dyn IRNode) -> bool {
     use Bytecode::*;
     if let Some(wrap) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
         return definitely_exits(&*wrap.node);
+    }
+    // WP-R6: a statement-position (early) return exits the spliced block —
+    // and the frame — on every path through it. The transparent value form
+    // (WP-C branch/tail value) is not an exit.
+    if let Some(sr) = node.as_any().downcast_ref::<IRNodeSpliceRet>() {
+        if sr.early && sr.ctx.borrow().mode != SpliceRetMode::PassThrough {
+            return true;
+        }
+        return definitely_exits(&*sr.node);
     }
     // CODE_CALL splices the frame (`prepare_splice` replaces codes and resets pc),
     // so the caller's following bytes do not run. Ordinary calls do resume.
@@ -271,9 +379,10 @@ fn definitely_exits(node: &dyn IRNode) -> bool {
             .downcast_ref::<IRNodeArray>()
             .and_then(|arr| arr.subs.last())
             .is_some_and(|last| definitely_exits(&**last)),
-        IRIF | IRIFR => node.as_any().downcast_ref::<IRNodeTriple>().is_some_and(|ifn| {
-            definitely_exits(&*ifn.suby) && definitely_exits(&*ifn.subz)
-        }),
+        IRIF | IRIFR => node
+            .as_any()
+            .downcast_ref::<IRNodeTriple>()
+            .is_some_and(|ifn| definitely_exits(&*ifn.suby) && definitely_exits(&*ifn.subz)),
         _ => false,
     }
 }
@@ -309,7 +418,6 @@ fn emit_if_branches(
     Ok(skip_len)
 }
 
-
 fn compile_while(x: IRNRef, y: IRNRef) -> VmrtRes<Vec<u8>> {
     const JIL: usize = JMP_INST_LEN;
     const MAXL: usize = BLOCK_CODES_MAX_LEN;
@@ -318,11 +426,16 @@ fn compile_while(x: IRNRef, y: IRNRef) -> VmrtRes<Vec<u8>> {
     let mut cond = Vec::new();
     x.codegen_into(&mut cond)?;
 
-    // Lower body through the patch-list lowering, which intercepts any
+    // Lower the body through the patch-list lowering, which intercepts any
     // IRBREAK/IRCONTINUE as JMPSL placeholders.
+    // WP-R6: window over the splice exit placeholders recorded while the
+    // body sub-buffer is compiled — they must be shifted to codes coordinates
+    // when the body is spliced in below.
+    let splice_mark = splice_jumps_mark();
     let mut patch = LoopPatch::default();
     let mut body = Vec::new();
     lower_in_loop(&**y, &mut body, &mut patch)?;
+    let splice_win = splice_jumps_window(&splice_mark);
 
     // IRBLOCK already discards return values internally. Only append POP
     // when the body is NOT a statement block container.
@@ -344,35 +457,40 @@ fn compile_while(x: IRNRef, y: IRNRef) -> VmrtRes<Vec<u8>> {
     debug_assert!(alls_l as i32 <= i16::MAX as i32);
     debug_assert!(body_l as i32 <= i16::MAX as i32);
 
-    // Emit the loop frame.
+    // Emit the loop frame. The body sub-buffer is spliced in at
+    // cond.len() + BRSL opcode + i16 displacement — shift the window of
+    // splice exit placeholders recorded inside it to codes coordinates.
     let mut codes = Vec::with_capacity(cond.len() + 1 + 2 + body.len() + 1 + 2);
     codes.extend_from_slice(&cond);
     codes.push(BRSLN as u8);
     codes.extend_from_slice(&(body_l as i16).to_be_bytes());
+    splice_jumps_shift(&splice_win, codes.len());
     codes.extend_from_slice(&body);
     codes.push(JMPSL as u8);
     codes.extend_from_slice(&(-(alls_l as i16)).to_be_bytes());
     Ok(codes)
 }
 
-
 /**************************************************/
-
 
 fn compile_triple(btcd: Bytecode, x: IRNRef, y: IRNRef, z: IRNRef) -> VmrtRes<Option<Vec<u8>>> {
     Ok(match btcd {
         IRIF | IRIFR => Some(compile_if(btcd, x, y, z)?),
-        _ => None
+        _ => None,
     })
 }
-
 
 fn compile_if(btcd: Bytecode, x: IRNRef, y: IRNRef, z: IRNRef) -> VmrtRes<Vec<u8>> {
     const JIL: usize = JMP_INST_LEN;
     let mut cond = Vec::new();
     x.codegen_into(&mut cond)?;
+    // WP-R6: window over the splice exit placeholders recorded in each
+    // branch sub-buffer — shifted to codes coordinates when emit_if_branches
+    // splices the branches in.
+    let splice_mark_then = splice_jumps_mark();
     let mut if_br = Vec::new();
     y.codegen_into(&mut if_br)?;
+    let splice_win_then = splice_jumps_window(&splice_mark_then);
     let is_expr = btcd == Bytecode::IRIFR;
     if is_expr && !y.hasretval() {
         return itr_err_fmt!(CompileError, "if expression branch must return a value");
@@ -381,8 +499,10 @@ fn compile_if(btcd: Bytecode, x: IRNRef, y: IRNRef, z: IRNRef) -> VmrtRes<Vec<u8
     if !is_expr && y.hasretval() && !is_stmt_block(y) {
         if_br.push(POP as u8); // pop inst
     }
+    let splice_mark_else = splice_jumps_mark();
     let mut el_br = Vec::new();
     z.codegen_into(&mut el_br)?;
+    let splice_win_else = splice_jumps_window(&splice_mark_else);
     if is_expr && !z.hasretval() {
         return itr_err_fmt!(CompileError, "if expression branch must return a value");
     }
@@ -404,6 +524,13 @@ fn compile_if(btcd: Bytecode, x: IRNRef, y: IRNRef, z: IRNRef) -> VmrtRes<Vec<u8
         _ => return itr_err_fmt!(CompileError, "compiled IR code is too long"),
     }
     let mut codes = Vec::new();
+    // WP-R6: compute the branch splice bases with the same layout
+    // emit_if_branches produces (`cond | BRSL +else_span | else | [skip] | then`)
+    // and shift the placeholder windows before the buffers are appended.
+    let else_base = cond.len() + JIL;
+    let then_base = else_base + el_br.len() + skip_len;
+    splice_jumps_shift(&splice_win_else, else_base);
+    splice_jumps_shift(&splice_win_then, then_base);
     emit_if_branches(&mut codes, &cond, &el_br, &if_br, else_exits)?;
     Ok(codes)
 }

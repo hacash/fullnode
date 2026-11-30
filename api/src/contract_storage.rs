@@ -22,14 +22,11 @@ fn contract_storage_fee_handler(ctx: &ApiExecCtx, req: ApiRequest) -> ApiRespons
         Err(e) => return base::api_state_read_error(&e),
     };
     // Facts are computed as they will apply to the next executed block (§8.D).
-    let facts = match base::contract_storage_fee_facts(
-        snapshot.view(),
-        &vp,
-        snapshot.head_height + 1,
-    ) {
-        Ok(facts) => facts,
-        Err(e) => return base::api_state_read_error(&e),
-    };
+    let facts =
+        match base::contract_storage_fee_facts(snapshot.view(), &vp, snapshot.head_height + 1) {
+            Ok(facts) => facts,
+            Err(e) => return base::api_state_read_error(&e),
+        };
     // Fee quote for a concrete payload: full price and, when active, the discount
     // minimum. Both scale linearly with the transaction's fee purity over the
     // reported `fee_purity_floor` (see §3.4).

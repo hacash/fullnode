@@ -5,10 +5,12 @@
 #![cfg(test)]
 
 use crate::calc::container::{
-    CalcContainer, CalcSegment, CALC_PROFILE_RV64IM, CALC_PROFILE_RV64IM_B, CALC_PROFILE_RV64IMC,
-    CODE_BASE,
+    CALC_PROFILE_RV64IM, CALC_PROFILE_RV64IM_B, CALC_PROFILE_RV64IMC, CODE_BASE, CalcContainer,
+    CalcSegment,
 };
-use crate::calc::decode::{decode_at, BrKind, ImmAluOp, Inst, LoadOp, RegAluOp, ShiftKind, StoreOp};
+use crate::calc::decode::{
+    BrKind, ImmAluOp, Inst, LoadOp, RegAluOp, ShiftKind, StoreOp, decode_at,
+};
 use crate::calc::verify::verify_container_with_cap;
 use crate::rt::VmrtRes;
 
@@ -44,86 +46,201 @@ fn decode_32bit_vectors() {
     // -march=rv64imc (see research report §4).
     assert_eq!(
         d(&hexw("123457b7")),
-        Inst::Lui { rd: 15, val: 0x12345 << 12 }
+        Inst::Lui {
+            rd: 15,
+            val: 0x12345 << 12
+        }
     );
-    assert_eq!(d(&hexw("00001717")), Inst::Auipc { rd: 14, val: 0x1000 });
+    assert_eq!(
+        d(&hexw("00001717")),
+        Inst::Auipc {
+            rd: 14,
+            val: 0x1000
+        }
+    );
     assert_eq!(d(&hexw("008000ef")), Inst::Jal { rd: 1, target: 8 });
-    assert_eq!(d(&hexw("ffc582e7")), Inst::Jalr { rd: 5, rs1: 11, imm: -4 });
+    assert_eq!(
+        d(&hexw("ffc582e7")),
+        Inst::Jalr {
+            rd: 5,
+            rs1: 11,
+            imm: -4
+        }
+    );
     assert_eq!(
         d(&hexw("00b50863")),
-        Inst::Branch { kind: BrKind::Eq, rs1: 10, rs2: 11, target: 16 }
+        Inst::Branch {
+            kind: BrKind::Eq,
+            rs1: 10,
+            rs2: 11,
+            target: 16
+        }
     );
     assert_eq!(
         d(&hexw("00b57863")),
-        Inst::Branch { kind: BrKind::Geu, rs1: 10, rs2: 11, target: 16 }
+        Inst::Branch {
+            kind: BrKind::Geu,
+            rs1: 10,
+            rs2: 11,
+            target: 16
+        }
     );
     assert_eq!(
         d(&hexw("ffd58603")),
-        Inst::Load { op: LoadOp::Lb, rd: 12, rs1: 11, imm: -3 }
+        Inst::Load {
+            op: LoadOp::Lb,
+            rd: 12,
+            rs1: 11,
+            imm: -3
+        }
     );
     assert_eq!(
         d(&hexw("1005a603")),
-        Inst::Load { op: LoadOp::Lw, rd: 12, rs1: 11, imm: 0x100 }
+        Inst::Load {
+            op: LoadOp::Lw,
+            rd: 12,
+            rs1: 11,
+            imm: 0x100
+        }
     );
     assert_eq!(
         d(&hexw("ff85b603")),
-        Inst::Load { op: LoadOp::Ld, rd: 12, rs1: 11, imm: -8 }
+        Inst::Load {
+            op: LoadOp::Ld,
+            rd: 12,
+            rs1: 11,
+            imm: -8
+        }
     );
     assert_eq!(
         d(&hexw("00c580a3")),
-        Inst::Store { op: StoreOp::Sb, rs1: 11, rs2: 12, imm: 1 }
+        Inst::Store {
+            op: StoreOp::Sb,
+            rs1: 11,
+            rs2: 12,
+            imm: 1
+        }
     );
     assert_eq!(
         d(&hexw("04c5a023")),
-        Inst::Store { op: StoreOp::Sw, rs1: 11, rs2: 12, imm: 64 }
+        Inst::Store {
+            op: StoreOp::Sw,
+            rs1: 11,
+            rs2: 12,
+            imm: 64
+        }
     );
     assert_eq!(
         d(&hexw("00c5b823")),
-        Inst::Store { op: StoreOp::Sd, rs1: 11, rs2: 12, imm: 16 }
+        Inst::Store {
+            op: StoreOp::Sd,
+            rs1: 11,
+            rs2: 12,
+            imm: 16
+        }
     );
     assert_eq!(
         d(&hexw("ffb58613")),
-        Inst::ImmAlu { op: ImmAluOp::Addi, rd: 12, rs1: 11, imm: -5 }
+        Inst::ImmAlu {
+            op: ImmAluOp::Addi,
+            rd: 12,
+            rs1: 11,
+            imm: -5
+        }
     );
     assert_eq!(
         d(&hexw("02459613")),
-        Inst::ShiftImm { kind: ShiftKind::Sll, rd: 12, rs1: 11, shamt: 36, word: false }
+        Inst::ShiftImm {
+            kind: ShiftKind::Sll,
+            rd: 12,
+            rs1: 11,
+            shamt: 36,
+            word: false
+        }
     );
     assert_eq!(
         d(&hexw("0145d613")),
-        Inst::ShiftImm { kind: ShiftKind::Srl, rd: 12, rs1: 11, shamt: 20, word: false }
+        Inst::ShiftImm {
+            kind: ShiftKind::Srl,
+            rd: 12,
+            rs1: 11,
+            shamt: 20,
+            word: false
+        }
     );
     assert_eq!(
         d(&hexw("43f5d613")),
-        Inst::ShiftImm { kind: ShiftKind::Sra, rd: 12, rs1: 11, shamt: 63, word: false }
+        Inst::ShiftImm {
+            kind: ShiftKind::Sra,
+            rd: 12,
+            rs1: 11,
+            shamt: 63,
+            word: false
+        }
     );
     assert_eq!(
         d(&hexw("0075861b")),
-        Inst::ImmAlu { op: ImmAluOp::Addiw, rd: 12, rs1: 11, imm: 7 }
+        Inst::ImmAlu {
+            op: ImmAluOp::Addiw,
+            rd: 12,
+            rs1: 11,
+            imm: 7
+        }
     );
     assert_eq!(
         d(&hexw("41f5d61b")),
-        Inst::ShiftImm { kind: ShiftKind::Sra, rd: 12, rs1: 11, shamt: 31, word: true }
+        Inst::ShiftImm {
+            kind: ShiftKind::Sra,
+            rd: 12,
+            rs1: 11,
+            shamt: 31,
+            word: true
+        }
     );
     assert_eq!(
         d(&hexw("00a58633")),
-        Inst::RegAlu { op: RegAluOp::Add, rd: 12, rs1: 11, rs2: 10 }
+        Inst::RegAlu {
+            op: RegAluOp::Add,
+            rd: 12,
+            rs1: 11,
+            rs2: 10
+        }
     );
     assert_eq!(
         d(&hexw("40a5d633")),
-        Inst::RegAlu { op: RegAluOp::Sra, rd: 12, rs1: 11, rs2: 10 }
+        Inst::RegAlu {
+            op: RegAluOp::Sra,
+            rd: 12,
+            rs1: 11,
+            rs2: 10
+        }
     );
     assert_eq!(
         d(&hexw("02a59633")),
-        Inst::RegAlu { op: RegAluOp::Mulh, rd: 12, rs1: 11, rs2: 10 }
+        Inst::RegAlu {
+            op: RegAluOp::Mulh,
+            rd: 12,
+            rs1: 11,
+            rs2: 10
+        }
     );
     assert_eq!(
         d(&hexw("02a5f633")),
-        Inst::RegAlu { op: RegAluOp::Remu, rd: 12, rs1: 11, rs2: 10 }
+        Inst::RegAlu {
+            op: RegAluOp::Remu,
+            rd: 12,
+            rs1: 11,
+            rs2: 10
+        }
     );
     assert_eq!(
         d(&hexw("02a5c63b")),
-        Inst::RegAlu { op: RegAluOp::Divw, rd: 12, rs1: 11, rs2: 10 }
+        Inst::RegAlu {
+            op: RegAluOp::Divw,
+            rd: 12,
+            rs1: 11,
+            rs2: 10
+        }
     );
     assert_eq!(d(&hexw("00000073")), Inst::Ecall);
 }
@@ -153,7 +270,6 @@ fn profile0_rejects_bitmanip() {
     assert!(decode_at(&bytes, 0, CALC_PROFILE_RV64IM_B).is_ok());
     let _ = clz;
 }
-
 
 fn hex(s: &str) -> Vec<u8> {
     (0..s.len())
@@ -228,7 +344,10 @@ fn container_roundtrip_and_malicious() {
     for p in [1u8, 2, 3] {
         let mut ok = enc.clone();
         ok[5] = p;
-        assert!(CalcContainer::decode(&ok).is_ok(), "profile {p} must be admitted");
+        assert!(
+            CalcContainer::decode(&ok).is_ok(),
+            "profile {p} must be admitted"
+        );
     }
     let mut bad = enc.clone();
     bad[28] = 1;
@@ -330,7 +449,7 @@ fn concat_hex(parts: &[&str]) -> Vec<u8> {
 
 #[test]
 fn interp_tiny_kernel() {
-    use crate::calc::interp::{run, CalcAbort};
+    use crate::calc::interp::{CalcAbort, run};
     // lbu t0,0(a0) ; sd t0,0(a2) ; halt with a1=8
     let mut code = concat_hex(&["83420500", "23305600"]);
     // addi a0,x0,0 ; addi a1,x0,8 ; addi a7,x0,0 ; ecall
@@ -374,7 +493,6 @@ fn interp_tiny_kernel() {
     assert!(res.is_ok(), "misaligned load must execute, got {res:?}");
 }
 
-
 #[test]
 fn interp_div_rem_by_zero_matches_qemu() {
     // qemu-riscv64 8.2.2 oracle (remtest.s): rem(7,0)=7 remu(7,0)=7
@@ -385,23 +503,29 @@ fn interp_div_rem_by_zero_matches_qemu() {
         op | ((rd as u32) << 7) | ((rs1 as u32) << 15) | (f3 << 12) | (((imm as u32) & 0xFFF) << 20)
     }
     fn enc_r(op: u32, f7: u32, f3: u32, rd: u8, rs1: u8, rs2: u8) -> u32 {
-        op | ((rd as u32) << 7) | (f3 << 12) | ((rs1 as u32) << 15)
-            | ((rs2 as u32) << 20) | (f7 << 25)
+        op | ((rd as u32) << 7)
+            | (f3 << 12)
+            | ((rs1 as u32) << 15)
+            | ((rs2 as u32) << 20)
+            | (f7 << 25)
     }
     fn enc_s(f3: u32, rs1: u8, rs2: u8, imm: i32) -> u32 {
         let imm = (imm as u32) & 0xFFF;
-        0x23 | (f3 << 12) | ((rs1 as u32) << 15) | ((rs2 as u32) << 20)
-            | ((imm & 0x1F) << 7) | (imm >> 5 << 25)
+        0x23 | (f3 << 12)
+            | ((rs1 as u32) << 15)
+            | ((rs2 as u32) << 20)
+            | ((imm & 0x1F) << 7)
+            | (imm >> 5 << 25)
     }
     // x19 = a2 (entry-provided output base)
     let w: Vec<u32> = vec![
         enc_r(0x33, 0, 0, 19, 12, 0),
-        enc_i(0x13, 0, 6, 0, 7),          // x6 = 7
-        enc_r(0x33, 1, 6, 7, 6, 0),        // rem  x7
-        enc_r(0x33, 1, 7, 28, 6, 0),       // remu x28
-        enc_r(0x33, 1, 4, 29, 6, 0),       // div  x29
-        enc_r(0x3B, 1, 4, 30, 6, 0),       // divw x30
-        enc_r(0x3B, 1, 6, 31, 6, 0),       // remw x31
+        enc_i(0x13, 0, 6, 0, 7),     // x6 = 7
+        enc_r(0x33, 1, 6, 7, 6, 0),  // rem  x7
+        enc_r(0x33, 1, 7, 28, 6, 0), // remu x28
+        enc_r(0x33, 1, 4, 29, 6, 0), // div  x29
+        enc_r(0x3B, 1, 4, 30, 6, 0), // divw x30
+        enc_r(0x3B, 1, 6, 31, 6, 0), // remw x31
         enc_s(3, 19, 7, 0),
         enc_s(3, 19, 28, 8),
         enc_s(3, 19, 29, 16),
@@ -413,14 +537,7 @@ fn interp_div_rem_by_zero_matches_qemu() {
         0x0000_0073,
     ];
     let code: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
-    let c = CalcContainer::from_code(
-        CALC_PROFILE_RV64IM,
-        16,
-        CODE_BASE as u32,
-        code,
-        512,
-        512,
-    );
+    let c = CalcContainer::from_code(CALC_PROFILE_RV64IM, 16, CODE_BASE as u32, code, 512, 512);
     let module = verify_container(&c).expect("verify");
     for (i, inst) in module.insts.iter().enumerate() {
         println!("inst[{i}] @ {:#x}: {:?}", module.addrs[i], inst);
@@ -450,12 +567,27 @@ fn reg_alu_div_rem_units() {
     assert_eq!(reg_alu_test(Divuw, 7, 0), u64::MAX);
     assert_eq!(reg_alu_test(Remw, 7, 0), 7);
     assert_eq!(reg_alu_test(Remuw, 7, 0), 7);
-    assert_eq!(reg_alu_test(Div, i64::MIN as u64, u64::MAX), i64::MIN as u64);
+    assert_eq!(
+        reg_alu_test(Div, i64::MIN as u64, u64::MAX),
+        i64::MIN as u64
+    );
     assert_eq!(reg_alu_test(Rem, i64::MIN as u64, u64::MAX), 0);
-    assert_eq!(reg_alu_test(Mulh, i64::MIN as u64, i64::MIN as u64), 1u64 << 62); // (2^63)^2 >> 64 = 2^62
-    assert_eq!(reg_alu_test(Mulh, -3i64 as u64, 5), (((-3i64 as i128) * 5i128) >> 64) as u64);
-    assert_eq!(reg_alu_test(Mulhu, u64::MAX, u64::MAX), (((u64::MAX as u128) * (u64::MAX as u128)) >> 64) as u64);
-    assert_eq!(reg_alu_test(Mulhsu, -1i64 as u64, u64::MAX), (((-1i64 as i128) * (u64::MAX as i128)) >> 64) as u64);
+    assert_eq!(
+        reg_alu_test(Mulh, i64::MIN as u64, i64::MIN as u64),
+        1u64 << 62
+    ); // (2^63)^2 >> 64 = 2^62
+    assert_eq!(
+        reg_alu_test(Mulh, -3i64 as u64, 5),
+        (((-3i64 as i128) * 5i128) >> 64) as u64
+    );
+    assert_eq!(
+        reg_alu_test(Mulhu, u64::MAX, u64::MAX),
+        (((u64::MAX as u128) * (u64::MAX as u128)) >> 64) as u64
+    );
+    assert_eq!(
+        reg_alu_test(Mulhsu, -1i64 as u64, u64::MAX),
+        (((-1i64 as i128) * (u64::MAX as i128)) >> 64) as u64
+    );
 }
 
 #[test]
@@ -478,16 +610,18 @@ fn pack_container_roundtrip() {
     assert_eq!(used, enc.len());
     assert_eq!(c, c2);
     // non-fitting layout must be rejected
-    assert!(crate::calc::pack_code(
-        &crate::rt::SpaceCap::new(0),
-        CALC_PROFILE_RV64IM,
-        4,
-        CODE_BASE as u32,
-        4096,
-        4096,
-        code.clone(),
-    )
-    .is_err());
+    assert!(
+        crate::calc::pack_code(
+            &crate::rt::SpaceCap::new(0),
+            CALC_PROFILE_RV64IM,
+            4,
+            CODE_BASE as u32,
+            4096,
+            4096,
+            code.clone(),
+        )
+        .is_err()
+    );
 }
 
 // --------------------------------------------------------------------
@@ -504,7 +638,14 @@ fn slliw_reserved_bit25_rejected() {
     let legal: u32 = (8u32 << 20) | (5 << 15) | (1 << 12) | (28 << 7) | 0x1B;
     assert!(matches!(
         decode_at(&legal.to_le_bytes(), 0, CALC_PROFILE_RV64IM),
-        Ok((Inst::ShiftImm { word: true, shamt: 8, .. }, 4))
+        Ok((
+            Inst::ShiftImm {
+                word: true,
+                shamt: 8,
+                ..
+            },
+            4
+        ))
     ));
     assert!(decode_at(&(legal | (1 << 25)).to_le_bytes(), 0, CALC_PROFILE_RV64IM).is_err());
 }
@@ -516,7 +657,14 @@ fn zexth_requires_op32_encoding() {
     let rv64 = (0b0000100u32 << 25) | (5 << 15) | (0b100 << 12) | (28 << 7) | 0b0111011;
     assert!(matches!(
         decode_at(&rv64.to_le_bytes(), 0, CALC_PROFILE_RV64IM_B),
-        Ok((Inst::UnAlu { op: crate::calc::decode::UnAluOp::Zexth, rd: 28, rs1: 5 }, 4))
+        Ok((
+            Inst::UnAlu {
+                op: crate::calc::decode::UnAluOp::Zexth,
+                rd: 28,
+                rs1: 5
+            },
+            4
+        ))
     ));
     let rv32 = (0b0000100u32 << 25) | (5 << 15) | (0b100 << 12) | (28 << 7) | 0b0110011;
     assert!(decode_at(&rv32.to_le_bytes(), 0, CALC_PROFILE_RV64IM_B).is_err());
@@ -712,10 +860,8 @@ fn ecall_oob_length_abort_class_is_budget_dependent() {
             "budget {budget} -> hash-undeclared trap, got {r:?}"
         );
     }
-    let hashed = make_container_profile(
-        CALC_PROFILE_RV64IM_B | crate::calc::CALC_PROFILE_HASH,
-        prog,
-    );
+    let hashed =
+        make_container_profile(CALC_PROFILE_RV64IM_B | crate::calc::CALC_PROFILE_HASH, prog);
     assert!(
         verify_container(&hashed).is_err(),
         "HASH / bitmanip profiles are not admitted"
@@ -724,7 +870,7 @@ fn ecall_oob_length_abort_class_is_budget_dependent() {
 
 #[test]
 fn image_id_and_receipt_are_deterministic() {
-    use crate::calc::{sha256_bytes, CalcFnObj, CalcRunLimits, CALC_IMAGE_ID_DOMAIN};
+    use crate::calc::{CALC_IMAGE_ID_DOMAIN, CalcFnObj, CalcRunLimits, sha256_bytes};
     let c = make_container(halt_empty());
     let id = c.image_id();
     let mut buf = Vec::from(CALC_IMAGE_ID_DOMAIN);
@@ -767,11 +913,20 @@ fn w_lui(rd: u8, imm20: u32) -> u32 {
     0x37u32 | ((rd as u32) << 7) | ((imm20 & 0xFFFFF) << 12)
 }
 fn w_load(f3: u32, rd: u8, rs1: u8, imm: i32) -> u32 {
-    0x03u32 | ((rd as u32) << 7) | (f3 << 12) | ((rs1 as u32) << 15) | (((imm as u32) & 0xFFF) << 20)
+    0x03u32
+        | ((rd as u32) << 7)
+        | (f3 << 12)
+        | ((rs1 as u32) << 15)
+        | (((imm as u32) & 0xFFF) << 20)
 }
 fn w_store(f3: u32, rs1: u8, rs2: u8, imm: i32) -> u32 {
     let imm = (imm as u32) & 0xFFF;
-    0x23u32 | (f3 << 12) | ((rs1 as u32) << 15) | ((rs2 as u32) << 20) | ((imm & 0x1F) << 7) | ((imm >> 5) << 25)
+    0x23u32
+        | (f3 << 12)
+        | ((rs1 as u32) << 15)
+        | ((rs2 as u32) << 20)
+        | ((imm & 0x1F) << 7)
+        | ((imm >> 5) << 25)
 }
 fn w_jalr(rd: u8, rs1: u8, imm: i32) -> u32 {
     0x67u32 | ((rd as u32) << 7) | ((rs1 as u32) << 15) | (((imm as u32) & 0xFFF) << 20)
@@ -796,7 +951,11 @@ fn halt_exit(p: &mut Vec<u8>, exit: i32, out_len: i32) {
     push_w(p, 0x0000_0073);
 }
 
-fn run_interp(c: &CalcContainer, input: &[u8], budget: u64) -> Result<crate::calc::interp::CalcRun, (crate::calc::interp::CalcAbort, u64)> {
+fn run_interp(
+    c: &CalcContainer,
+    input: &[u8],
+    budget: u64,
+) -> Result<crate::calc::interp::CalcRun, (crate::calc::interp::CalcAbort, u64)> {
     let module = verify_container(c).unwrap();
     crate::calc::interp::run(&module, c, input, budget, None)
 }
@@ -819,7 +978,9 @@ fn assert_aot_parity(c: &CalcContainer, input: &[u8], budget: u64) {
             assert_eq!(out.abort, None);
             assert_eq!(out.output.as_deref().unwrap_or(&[]), r.output.as_slice());
         }
-        Err((interp::CalcAbort::OutOfGas, _)) => assert_eq!(out.abort, Some(crate::calc::CalcAbort2::OutOfGas)),
+        Err((interp::CalcAbort::OutOfGas, _)) => {
+            assert_eq!(out.abort, Some(crate::calc::CalcAbort2::OutOfGas))
+        }
         Err((interp::CalcAbort::GuestExit(code), _)) => {
             // A guest nonzero HALT is a trap class carrying the exit code.
             assert_eq!(out.abort, Some(crate::calc::CalcAbort2::Trap));
@@ -865,7 +1026,10 @@ fn region_segments_and_hole_is_unmapped() {
     );
     assert_eq!(c.guest_end(), data_base + 8);
     let res = run_interp(&c, &[], 10_000).expect("init load");
-    assert_eq!(u64::from_le_bytes(res.output[..8].try_into().unwrap()), word);
+    assert_eq!(
+        u64::from_le_bytes(res.output[..8].try_into().unwrap()),
+        word
+    );
 
     let hole_code_len = 28u64;
     let hole_ro_base = (CODE_BASE + hole_code_len + 15) & !15;
@@ -886,10 +1050,7 @@ fn region_segments_and_hole_is_unmapped() {
     );
     match run_interp(&c2, &[], 10_000) {
         Err((CalcAbort::Trap(t), _)) => {
-            assert!(
-                t.contains("unmapped") || t.contains("read-only"),
-                "{t}"
-            );
+            assert!(t.contains("unmapped") || t.contains("read-only"), "{t}");
         }
         other => panic!("store into hole must trap, got {other:?}"),
     }
@@ -1003,13 +1164,16 @@ fn unmapped_low_page_traps_load_store_ecall_jalr() {
 #[test]
 fn halt_nonzero_exit_is_guest_exit_and_charges_cycles() {
     use crate::calc::interp::CalcAbort;
-    use crate::calc::{CalcFnObj, CalcRunLimits, CalcAbort2};
+    use crate::calc::{CalcAbort2, CalcFnObj, CalcRunLimits};
     let mut code = Vec::new();
     halt_exit(&mut code, 7, 0);
     let c = make_container(code);
     match run_interp(&c, &[], 10_000) {
         Err((CalcAbort::GuestExit(7), used)) => {
-            assert!(used > 0, "nonzero HALT must charge consumed cycles, used={used}");
+            assert!(
+                used > 0,
+                "nonzero HALT must charge consumed cycles, used={used}"
+            );
         }
         other => panic!("expected GuestExit(7), got {other:?}"),
     }
@@ -1095,8 +1259,16 @@ fn c_ebreak_is_a_two_byte_trap() {
     }
     #[cfg(all(feature = "calc-aot", target_arch = "x86_64"))]
     {
-        assert_aot_parity(&make_container_profile(CALC_PROFILE_RV64IMC, vec![0x02, 0x90]), &[], 10_000);
-        assert_aot_parity(&make_container_profile(CALC_PROFILE_RV64IMC, vec![0x00, 0x00]), &[], 10_000);
+        assert_aot_parity(
+            &make_container_profile(CALC_PROFILE_RV64IMC, vec![0x02, 0x90]),
+            &[],
+            10_000,
+        );
+        assert_aot_parity(
+            &make_container_profile(CALC_PROFILE_RV64IMC, vec![0x00, 0x00]),
+            &[],
+            10_000,
+        );
     }
 }
 
@@ -1105,11 +1277,11 @@ fn c_ebreak_is_a_two_byte_trap() {
 /// cycles, and `CalcFnObj` setup/resource charges.
 #[test]
 fn mem_cap_is_config_and_v1_layout_stays_pinned() {
-    use crate::calc::container::{compute_layout, CALC_MEM_KIB_MAX};
+    use crate::calc::container::{CALC_MEM_KIB_MAX, compute_layout};
     use crate::calc::interp::{self, CalcRun};
     use crate::calc::{
-        CalcFnObj, CalcRunLimits, CALC_MEM_RESOURCE_PER_KIB, CALC_SETUP_BASE_CYCLES,
-        CALC_SETUP_PER_KIB_CYCLES,
+        CALC_MEM_RESOURCE_PER_KIB, CALC_SETUP_BASE_CYCLES, CALC_SETUP_PER_KIB_CYCLES, CalcFnObj,
+        CalcRunLimits,
     };
     use crate::rt::SpaceCap;
 
@@ -1119,16 +1291,18 @@ fn mem_cap_is_config_and_v1_layout_stays_pinned() {
     assert!(over.validate_header(&v1).is_err());
     assert!(verify_container(&over).is_err());
     assert!(CalcFnObj::build_v1(over.clone()).is_err());
-    assert!(crate::calc::pack_code(
-        &v1,
-        CALC_PROFILE_RV64IM,
-        CALC_MEM_KIB_MAX + 1,
-        CODE_BASE as u32,
-        16,
-        16,
-        halt_empty(),
-    )
-    .is_err());
+    assert!(
+        crate::calc::pack_code(
+            &v1,
+            CALC_PROFILE_RV64IM,
+            CALC_MEM_KIB_MAX + 1,
+            CODE_BASE as u32,
+            16,
+            16,
+            halt_empty(),
+        )
+        .is_err()
+    );
     let mut bytes = make_container_profile(CALC_PROFILE_RV64IM, halt_empty())
         .encode()
         .unwrap();
@@ -1173,7 +1347,13 @@ fn mem_cap_is_config_and_v1_layout_stays_pinned() {
     assert_eq!(consensus.layout_snapshot(), lay);
     let (r1, _, mem1, _) = interp::run_with_state(&consensus, &c, &[], 10_000);
     assert_eq!(mem1.len() as u64, lay.mem_len);
-    assert_eq!(r1, Ok(CalcRun { output: vec![], cycles_used: 4 }));
+    assert_eq!(
+        r1,
+        Ok(CalcRun {
+            output: vec![],
+            cycles_used: 4
+        })
+    );
 
     let obj = CalcFnObj::build_v1(c).unwrap();
     let exec = obj.run(
@@ -1192,4 +1372,3 @@ fn mem_cap_is_config_and_v1_layout_stays_pinned() {
     assert_eq!(exec.resource, 64 * CALC_MEM_RESOURCE_PER_KIB);
     assert_eq!(exec.resource, 128);
 }
-

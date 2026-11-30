@@ -37,10 +37,10 @@ impl Knowledge {
         if dt.set.contains(&key) {
             return;
         }
-        if dt.order.len() >= self.size {
-            if let Some(old) = dt.order.pop_back() {
-                dt.set.remove(&old);
-            }
+        if dt.order.len() >= self.size
+            && let Some(old) = dt.order.pop_back()
+        {
+            dt.set.remove(&old);
         }
         dt.order.push_front(key);
         dt.set.insert(key);

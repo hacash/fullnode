@@ -91,14 +91,14 @@ impl Stack {
     }
 
     #[inline(always)]
-    pub fn peek<'a>(&'a mut self) -> VmrtRes<&'a mut Value> {
+    pub fn peek(&mut self) -> VmrtRes<&mut Value> {
         self.datas
             .last_mut()
             .ok_or_else(|| ItrErr::new(StackError, "Read empty stack"))
     }
 
     #[inline(always)]
-    pub fn peek_with_size<'a>(&'a mut self) -> VmrtRes<(&'a mut Value, usize)> {
+    pub fn peek_with_size(&mut self) -> VmrtRes<(&mut Value, usize)> {
         let v = self.peek()?;
         let sz = v.val_size();
         Ok((v, sz))
@@ -130,7 +130,7 @@ impl Stack {
         }
     }
 
-    pub fn compo<'a>(&'a mut self) -> VmrtRes<&'a mut CompoItem> {
+    pub fn compo(&mut self) -> VmrtRes<&mut CompoItem> {
         let pk = self.peek()?;
         let Some(compo) = pk.match_compo_mut() else {
             return itr_err_code!(CompoOpNotMatch);
@@ -139,7 +139,7 @@ impl Stack {
     }
 
     #[inline(always)]
-    pub fn slot_mut<'a>(&'a mut self, idx: u8) -> VmrtRes<&'a mut Value> {
+    pub fn slot_mut(&mut self, idx: u8) -> VmrtRes<&mut Value> {
         self.get_mut_at(idx as usize)
     }
 

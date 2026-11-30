@@ -2,7 +2,7 @@
 
 use crate::ir::IRNodeParams;
 
-pub(crate) fn decode_pbuf_params_borrow<'b>(params: &'b IRNodeParams) -> Option<&'b [u8]> {
+pub(crate) fn decode_pbuf_params_borrow(params: &IRNodeParams) -> Option<&[u8]> {
     let para = &params.para;
     let header_len = match params.inst {
         crate::rt::Bytecode::PBUF => 1,

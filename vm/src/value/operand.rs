@@ -62,7 +62,7 @@ impl Value {
     pub fn cutright(&mut self, n: u16) -> VmrtErr {
         let buf = self.extract_bytes_with_error_code(BytesHandle)?;
         let spx = buf.len().checked_sub(n as usize).ok_or_else(|| ItrErr::new(StackError, "cut buf right overflow"))?;
-        *self = Self::Bytes(buf[spx as usize..].to_vec());
+        *self = Self::Bytes(buf[spx..].to_vec());
         Ok(())
     }
 
@@ -93,7 +93,7 @@ impl Value {
     pub fn dropright(&mut self, n: u16) -> VmrtErr {
         let buf = self.extract_bytes_with_error_code(BytesHandle)?;
         let spx = buf.len().checked_sub(n as usize).ok_or_else(|| ItrErr::new(StackError, "drop buf right overflow"))?;
-        *self = Self::Bytes(buf[0..spx as usize].to_vec());
+        *self = Self::Bytes(buf[0..spx].to_vec());
         Ok(())
     }
 
@@ -150,7 +150,7 @@ impl Value {
         let mut v = Vec::with_capacity(total);
         v.extend_from_slice(&av);
         v.extend_from_slice(&bv);
-        Ok(Value::bytes(v).valid(cap)?)
+        Value::bytes(v).valid(cap)
     }
 }
 
@@ -170,7 +170,7 @@ pub(crate) fn bit_shl(x: &Value, y: &Value) -> VmrtRes<Value> {
     let res = match (x, y) {
         (U8(l), U8(r)) => <u8>::checked_shl(*l, *r as u32).map(Value::U8),
         (U16(l), U16(r)) => <u16>::checked_shl(*l, *r as u32).map(Value::U16),
-        (U32(l), U32(r)) => <u32>::checked_shl(*l, *r as u32).map(Value::U32),
+        (U32(l), U32(r)) => <u32>::checked_shl(*l, *r ).map(Value::U32),
         (U64(l), U64(r)) => {
             let s = u32::try_from(*r).map_err(|_| bit_shift_overflow("left", x, y))?;
             <u64>::checked_shl(*l, s).map(Value::U64)
@@ -190,7 +190,7 @@ pub(crate) fn bit_shr(x: &Value, y: &Value) -> VmrtRes<Value> {
     let res = match (x, y) {
         (U8(l), U8(r)) => <u8>::checked_shr(*l, *r as u32).map(Value::U8),
         (U16(l), U16(r)) => <u16>::checked_shr(*l, *r as u32).map(Value::U16),
-        (U32(l), U32(r)) => <u32>::checked_shr(*l, *r as u32).map(Value::U32),
+        (U32(l), U32(r)) => <u32>::checked_shr(*l, *r ).map(Value::U32),
         (U64(l), U64(r)) => {
             let s = u32::try_from(*r).map_err(|_| bit_shift_overflow("right", x, y))?;
             <u64>::checked_shr(*l, s).map(Value::U64)

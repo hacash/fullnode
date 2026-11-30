@@ -122,7 +122,7 @@ impl SpaceCap {
             kv_key_size: 128,
             status_pure_size: 128,
             log_size: 9600,
-            contract_size: U16M * 1, // 65535*1
+            contract_size: U16M, // 65535
             function_size: U16M / 4, // 65535/4
             inherit: 12,
             library: 64,

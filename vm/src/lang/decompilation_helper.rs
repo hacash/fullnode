@@ -78,21 +78,19 @@ impl<'a> DecompilationHelper<'a> {
             // suppress the covered slot names — the review channel's proven
             // byte-identical shape. (`n` counts every local slot: without a
             // sourcemap the true param count is not recoverable from the IR.)
-            if let Some(ai) = alloc_index {
-                if let Some(count) = Self::canonical_unpack_prelude_slots(arr, ai) {
+            if let Some(ai) = alloc_index
+                && let Some(count) = Self::canonical_unpack_prelude_slots(arr, ai) {
                     for slot in 0..count {
                         self.opt.suppress_slot_name(slot);
                     }
                     return (ai, None);
                 }
-            }
         }
 
-        if self.opt.trim_head_alloc {
-            if let Some(ai) = alloc_index {
+        if self.opt.trim_head_alloc
+            && let Some(ai) = alloc_index {
                 return (ai + 1, None);
             }
-        }
 
         (first_real_idx, None)
     }

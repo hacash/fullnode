@@ -71,7 +71,7 @@ pub(crate) fn check_addr_set(_: super::NativeFnEnv<'_>, argv: Value) -> VmrtRes<
 }
 
 fn addr_set_ok_bytes(raw: &[u8], min: u64, max: u64) -> bool {
-    if min > max || max > ADDR_SET_CAP || raw.len() % field::Address::SIZE != 0 {
+    if min > max || max > ADDR_SET_CAP || !raw.len().is_multiple_of(field::Address::SIZE) {
         return false;
     }
     let n = (raw.len() / field::Address::SIZE) as u64;
@@ -200,20 +200,62 @@ mod tests {
     #[test]
     fn version_predicates_partition_supported_versions() {
         let cases: [(u8, NativeFunc, bool); 9] = [
-            (field::Address::VERSION_PRIVAKEY, NativeFunc::is_privkey, true),
-            (field::Address::VERSION_PRIVAKEY, NativeFunc::is_contract, false),
-            (field::Address::VERSION_PRIVAKEY, NativeFunc::is_scriptmh, false),
-            (field::Address::VERSION_CONTRACT, NativeFunc::is_privkey, false),
-            (field::Address::VERSION_CONTRACT, NativeFunc::is_contract, true),
-            (field::Address::VERSION_CONTRACT, NativeFunc::is_scriptmh, false),
-            (field::Address::VERSION_SCRIPTMH, NativeFunc::is_privkey, false),
-            (field::Address::VERSION_SCRIPTMH, NativeFunc::is_contract, false),
-            (field::Address::VERSION_SCRIPTMH, NativeFunc::is_scriptmh, true),
+            (
+                field::Address::VERSION_PRIVAKEY,
+                NativeFunc::is_privkey,
+                true,
+            ),
+            (
+                field::Address::VERSION_PRIVAKEY,
+                NativeFunc::is_contract,
+                false,
+            ),
+            (
+                field::Address::VERSION_PRIVAKEY,
+                NativeFunc::is_scriptmh,
+                false,
+            ),
+            (
+                field::Address::VERSION_CONTRACT,
+                NativeFunc::is_privkey,
+                false,
+            ),
+            (
+                field::Address::VERSION_CONTRACT,
+                NativeFunc::is_contract,
+                true,
+            ),
+            (
+                field::Address::VERSION_CONTRACT,
+                NativeFunc::is_scriptmh,
+                false,
+            ),
+            (
+                field::Address::VERSION_SCRIPTMH,
+                NativeFunc::is_privkey,
+                false,
+            ),
+            (
+                field::Address::VERSION_SCRIPTMH,
+                NativeFunc::is_contract,
+                false,
+            ),
+            (
+                field::Address::VERSION_SCRIPTMH,
+                NativeFunc::is_scriptmh,
+                true,
+            ),
         ];
         for (version, cty, want) in cases {
             let a = addr_with_version(version, 1);
             let r = call(cty, vec![addr_value(a)]).unwrap();
-            assert_eq!(r, Value::Bool(want), "{} on version {}", cty.name(), version);
+            assert_eq!(
+                r,
+                Value::Bool(want),
+                "{} on version {}",
+                cty.name(),
+                version
+            );
         }
     }
 
@@ -235,7 +277,11 @@ mod tests {
         ];
         for (version, supported) in cases {
             assert!(addr_with_version(version, 1).is_supported() == supported);
-            let r = call(NativeFunc::address_version, vec![addr_value(addr_with_version(version, 1))]).unwrap();
+            let r = call(
+                NativeFunc::address_version,
+                vec![addr_value(addr_with_version(version, 1))],
+            )
+            .unwrap();
             assert_eq!(r, Value::U8(version), "version {version}");
         }
     }
@@ -247,7 +293,10 @@ mod tests {
         assert_eq!(r, Value::U8(field::Address::VERSION_CONTRACT));
 
         // non-21-byte input cannot be an address
-        let r = call(NativeFunc::address_version, vec![Value::Bytes(vec![0u8; 20])]);
+        let r = call(
+            NativeFunc::address_version,
+            vec![Value::Bytes(vec![0u8; 20])],
+        );
         assert!(matches!(r, Err(ItrErr(ItrErrCode::NativeFuncError, _))));
 
         // unsupported version byte is rejected at the Address boundary
@@ -289,7 +338,10 @@ mod tests {
         assert_eq!(r, Value::Bool(true));
 
         // contract / scriptmh versions are not privkey at all
-        for v in [field::Address::VERSION_CONTRACT, field::Address::VERSION_SCRIPTMH] {
+        for v in [
+            field::Address::VERSION_CONTRACT,
+            field::Address::VERSION_SCRIPTMH,
+        ] {
             let a = addr_with_version(v, 3);
             let r = call(NativeFunc::is_privkey_unknown, vec![addr_value(a)]).unwrap();
             assert_eq!(r, Value::Bool(false));
@@ -306,10 +358,18 @@ mod tests {
             raw[2] = 0xBB;
             raw
         });
-        let r = call(NativeFunc::is_privkey_not_unknown, vec![bytes21_value(normal)]).unwrap();
+        let r = call(
+            NativeFunc::is_privkey_not_unknown,
+            vec![bytes21_value(normal)],
+        )
+        .unwrap();
         assert_eq!(r, Value::Bool(true));
         let blackhole = field::Address::default();
-        let r = call(NativeFunc::is_privkey_unknown, vec![bytes21_value(blackhole)]).unwrap();
+        let r = call(
+            NativeFunc::is_privkey_unknown,
+            vec![bytes21_value(blackhole)],
+        )
+        .unwrap();
         assert_eq!(r, Value::Bool(true));
     }
 }

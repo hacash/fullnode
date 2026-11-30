@@ -1,8 +1,7 @@
 use super::*;
 
-
-pub(crate) fn plan<'a>(
-    nodes: &'a [Box<dyn IRNode>],
+pub(crate) fn plan(
+    nodes: &[Box<dyn IRNode>],
     has_input: bool,
     heap_seg_max: usize,
     containers: bool,
@@ -10,7 +9,10 @@ pub(crate) fn plan<'a>(
     let mut slot: Vec<SlotTy> = Vec::new();
     let mut needs_zero: Vec<bool> = Vec::new();
     let mut seen: Vec<bool> = Vec::new();
-    let mut lst = ListSt { containers, ..Default::default() };
+    let mut lst = ListSt {
+        containers,
+        ..Default::default()
+    };
     // P3-PAIRPKG: pair marks collected by the statement-sequence walk
     let mut pairs = PairPlan::default();
     // T11/T9: the interpreter's local frame is sized by ALLOC's immediate —
@@ -21,10 +23,10 @@ pub(crate) fn plan<'a>(
     let local_frame = {
         let mut n = 0usize;
         for s in nodes {
-            if let Some(a) = s.as_any().downcast_ref::<IRNodeParam1>() {
-                if a.inst == Bytecode::ALLOC {
-                    n = n.max(a.para as usize);
-                }
+            if let Some(a) = s.as_any().downcast_ref::<IRNodeParam1>()
+                && a.inst == Bytecode::ALLOC
+            {
+                n = n.max(a.para as usize);
             }
         }
         n
@@ -184,11 +186,14 @@ pub(crate) fn plan<'a>(
                      fixes one scalar species per map)"
                 );
             };
+            // Index doubles as the union-find key (self.map_root); keep the
+            // index loop so the rebase stays one pass with no alias juggling.
+            #[allow(clippy::needless_range_loop)]
             for i in 0..slot.len() {
-                if self.map_root(i) == r {
-                    if let SlotTy::Map(_) = slot[i] {
-                        slot[i] = SlotTy::Map(j);
-                    }
+                if self.map_root(i) == r
+                    && let SlotTy::Map(_) = slot[i]
+                {
+                    slot[i] = SlotTy::Map(j);
                 }
             }
             Ok(())
@@ -217,11 +222,14 @@ pub(crate) fn plan<'a>(
                 self.map_parent[ra] = rb;
             }
             let r = self.map_root(a);
+            // Index doubles as the union-find key (self.map_root); keep the
+            // index loop so the rebase stays one pass with no alias juggling.
+            #[allow(clippy::needless_range_loop)]
             for i in 0..slot.len() {
-                if self.map_root(i) == r {
-                    if let SlotTy::Map(_) = slot[i] {
-                        slot[i] = SlotTy::Map(j);
-                    }
+                if self.map_root(i) == r
+                    && let SlotTy::Map(_) = slot[i]
+                {
+                    slot[i] = SlotTy::Map(j);
                 }
             }
             Ok(())
@@ -319,7 +327,17 @@ pub(crate) fn plan<'a>(
                 let mut all_lit = true;
                 let mut nested = false;
                 for (i, e) in arr.subs[..n as usize].iter().enumerate() {
-                    walk(&**e, slot, seen, needs_zero, lst, pairs, false, has_input, local_frame)?;
+                    walk(
+                        &**e,
+                        slot,
+                        seen,
+                        needs_zero,
+                        lst,
+                        pairs,
+                        false,
+                        has_input,
+                        local_frame,
+                    )?;
                     let ty = node_res_ty(&**e, slot)?;
                     if ty == Ty::List {
                         // the element expression must be a plain list GET
@@ -539,8 +557,15 @@ pub(crate) fn plan<'a>(
                 // and types the elements.
                 for e in arr.subs[..n as usize].iter() {
                     walk(
-                        &**e, slot, seen, needs_zero, lst, pairs,
-                        false, has_input, local_frame,
+                        &**e,
+                        slot,
+                        seen,
+                        needs_zero,
+                        lst,
+                        pairs,
+                        false,
+                        has_input,
+                        local_frame,
                     )?;
                 }
                 // value species: every v (odd index) joins
@@ -578,6 +603,8 @@ pub(crate) fn plan<'a>(
             ),
         }
     }
+    // P1 exception (clippy::too_many_arguments): rv64 emitter hot-path direct-call params (registers/spans/immediates); struct-ifying adds emit-time overhead and widens the change surface
+    #[allow(clippy::too_many_arguments)]
     fn walk<'b>(
         node: &'b dyn IRNode,
         slot: &mut Vec<SlotTy>,
@@ -590,47 +617,61 @@ pub(crate) fn plan<'a>(
         local_frame: usize,
     ) -> Ret<()> {
         if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
-            return walk(&*w.node, slot, seen, needs_zero, lst, pairs, conditional, has_input, local_frame);
+            return walk(
+                &*w.node,
+                slot,
+                seen,
+                needs_zero,
+                lst,
+                pairs,
+                conditional,
+                has_input,
+                local_frame,
+            );
         }
-        let op = Bytecode::try_from_u8(node.bytecode())
-            .map_err(|e| format!("rv64 lower: {e}"))?;
+        let op = Bytecode::try_from_u8(node.bytecode()).map_err(|e| format!("rv64 lower: {e}"))?;
         // Writes under IRIF/CHOOSE/IRWHILE do not dominate later reads.
-        let inner_cond = conditional || matches!(op, Bytecode::IRIF | Bytecode::IRIFR | Bytecode::CHOOSE | Bytecode::IRWHILE);
+        let inner_cond = conditional
+            || matches!(
+                op,
+                Bytecode::IRIF | Bytecode::IRIFR | Bytecode::CHOOSE | Bytecode::IRWHILE
+            );
         // P3-V2IMPL: list-CREATING PUTs bypass the generic child walk (see
         // walk_list_put). Other list-valued PUT sources (GET alias, choose
         // arms, append results) walk their children first — the deeper
         // consumer gets named — and then the PUT arm below rejects.
-        if op == Bytecode::PUT {
-            if let Some(pn) = node.as_any().downcast_ref::<IRNodeParam1Single>() {
-                if !(has_input && pn.para == 0) && list_create_src(&*pn.subx).is_some() {
-                    return walk_list_put(
-                        &*pn.subx,
-                        pn.para as usize,
-                        slot,
-                        seen,
-                        needs_zero,
-                        lst,
-                        pairs,
-                        conditional,
-has_input, local_frame,
-                    );
-                }
-                // T16: map-creating PUTs (new_map / map{..}) — same routing
-                // reason: the PACKMAP marker/count subs are not values.
-                if !(has_input && pn.para == 0) && map_create_src(&*pn.subx).is_some() {
-                    return walk_map_put(
-                        &*pn.subx,
-                        pn.para as usize,
-                        slot,
-                        seen,
-                        needs_zero,
-                        lst,
-                        pairs,
-                        conditional,
-                        has_input,
-                        local_frame,
-                    );
-                }
+        if op == Bytecode::PUT
+            && let Some(pn) = node.as_any().downcast_ref::<IRNodeParam1Single>()
+        {
+            if !(has_input && pn.para == 0) && list_create_src(&*pn.subx).is_some() {
+                return walk_list_put(
+                    &*pn.subx,
+                    pn.para as usize,
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    conditional,
+                    has_input,
+                    local_frame,
+                );
+            }
+            // T16: map-creating PUTs (new_map / map{..}) — same routing
+            // reason: the PACKMAP marker/count subs are not values.
+            if !(has_input && pn.para == 0) && map_create_src(&*pn.subx).is_some() {
+                return walk_map_put(
+                    &*pn.subx,
+                    pn.para as usize,
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    conditional,
+                    has_input,
+                    local_frame,
+                );
             }
         }
         // B2 task 5: the compound item assignment `l[i] op= v` — intercepted
@@ -655,8 +696,28 @@ has_input, local_frame,
                          subset (the compound-assignment value must be a u64 value)"
                     );
                 }
-                walk(value, slot, seen, needs_zero, lst, pairs, inner_cond, has_input, local_frame)?;
-                walk(index, slot, seen, needs_zero, lst, pairs, inner_cond, has_input, local_frame)?;
+                walk(
+                    value,
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    inner_cond,
+                    has_input,
+                    local_frame,
+                )?;
+                walk(
+                    index,
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    inner_cond,
+                    has_input,
+                    local_frame,
+                )?;
                 // B2 task 4: the compound's value width must not exceed the
                 // slot's fixed element stride (the interpreter's result
                 // element is the widened join of element and value, which
@@ -691,10 +752,20 @@ has_input, local_frame,
                         return errf!(
                             "rv64 lower: local slot {idx} mixes bytes with int (slot type {})",
                             slot_ty_name(other)
-                        )
+                        );
                     }
                 };
-                walk(value, slot, seen, needs_zero, lst, pairs, inner_cond, has_input, local_frame)?;
+                walk(
+                    value,
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    inner_cond,
+                    has_input,
+                    local_frame,
+                )?;
                 return Ok(());
             }
         }
@@ -724,16 +795,37 @@ has_input, local_frame,
                     lst,
                     pairs,
                     inner_cond,
-has_input, local_frame,
+                    has_input,
+                    local_frame,
                 )?;
             } else {
                 for c in children(node) {
-                    walk(c, slot, seen, needs_zero, lst, pairs, inner_cond, has_input, local_frame)?;
+                    walk(
+                        c,
+                        slot,
+                        seen,
+                        needs_zero,
+                        lst,
+                        pairs,
+                        inner_cond,
+                        has_input,
+                        local_frame,
+                    )?;
                 }
             }
         } else {
             for c in children(node) {
-                walk(c, slot, seen, needs_zero, lst, pairs, inner_cond, has_input, local_frame)?;
+                walk(
+                    c,
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    inner_cond,
+                    has_input,
+                    local_frame,
+                )?;
             }
         }
         match op {
@@ -742,7 +834,7 @@ has_input, local_frame,
                     .as_any()
                     .downcast_ref::<IRNodeParam1Single>()
                     .ok_or("rv64 lower: PUT node shape unexpected")?;
-                if has_input && n.para == 0 && matches!(slot.get(0), Some(SlotTy::None) | None) {
+                if has_input && n.para == 0 && matches!(slot.first(), Some(SlotTy::None) | None) {
                     // The prelude `PUT 0 (ROLL0)` param binding (always the
                     // body's first statement): slot 0 IS the calc input; the
                     // ROLL0 source is stack machinery.
@@ -752,7 +844,7 @@ has_input, local_frame,
                     needs_zero[0] = false;
                     return Ok(());
                 }
-                if has_input && n.para == 0 && matches!(slot.get(0), Some(SlotTy::Input)) {
+                if has_input && n.para == 0 && matches!(slot.first(), Some(SlotTy::Input)) {
                     // T15: a user `data = <bytes>` reassignment (the first
                     // PUT 0 after the prelude). The interpreter rebinds slot
                     // 0 to the value; the kernel models slot 0 as a bytes
@@ -834,9 +926,7 @@ has_input, local_frame,
                         .as_any()
                         .downcast_ref::<IRNodeSingle>()
                         .and_then(|sn| slot_get_index(&*sn.subx))
-                        .map(|i| {
-                            is_map_slot(slot.get(i as usize).copied().unwrap_or(SlotTy::None))
-                        })
+                        .map(|i| is_map_slot(slot.get(i as usize).copied().unwrap_or(SlotTy::None)))
                         .unwrap_or(false);
                     if receiver_is_map
                         && matches!(src_op, Some(Bytecode::KEYS) | Some(Bytecode::VALUES))
@@ -856,8 +946,7 @@ has_input, local_frame,
                             );
                         }
                         let kind = map_slot_kind(slot, ms);
-                        let bytes = src_op == Some(Bytecode::KEYS)
-                            || kind == MapValKind::Bytes;
+                        let bytes = src_op == Some(Bytecode::KEYS) || kind == MapValKind::Bytes;
                         let ew = match kind {
                             MapValKind::Uint(w) if src_op == Some(Bytecode::VALUES) => w,
                             _ => 64,
@@ -997,14 +1086,17 @@ has_input, local_frame,
                     (SlotTy::Address, Ty::Address) => SlotTy::Address,
                     (a, b)
                         if (a == SlotTy::Int && b == Ty::Int)
-                            || (a == SlotTy::Bytes && b == Ty::Bytes) => a,
+                            || (a == SlotTy::Bytes && b == Ty::Bytes) =>
+                    {
+                        a
+                    }
                     (a, b) => {
                         // GT-c T8-style: named types instead of Debug
                         return errf!(
                             "rv64 lower: local slot {idx} used with conflicting types {} vs {}",
                             slot_ty_name(a),
                             ty_name(b)
-                        )
+                        );
                     }
                 };
                 Ok(())
@@ -1019,15 +1111,15 @@ has_input, local_frame,
                 // falls through to the type-conflict reject below (the
                 // interpreter's arithmetic on the bytes old value faults
                 // CastFail 71 — the kernel refuses up front instead)
-                if has_input && idx == 0 && matches!(slot.get(0), Some(SlotTy::Input)) {
+                if has_input && idx == 0 && matches!(slot.first(), Some(SlotTy::Input)) {
                     // GT-c: asserted core substring "input parameter cannot be assigned"
-                        // stays contiguous (rv64_gen_corpus.rs P2 message pin);
-                        // the hint appends after it
-                        return errf!(
-                            "rv64 lower: the input parameter cannot be assigned; the call-data \
+                    // stays contiguous (rv64_gen_corpus.rs P2 message pin);
+                    // the hint appends after it
+                    return errf!(
+                        "rv64 lower: the input parameter cannot be assigned; the call-data \
                              argument is read-only — copy it into a local first \
                              (e.g. `var t = data`) and assign to that"
-                        );
+                    );
                 }
                 let idx = idx as usize;
                 grow(slot, seen, needs_zero, lst, idx);
@@ -1053,7 +1145,7 @@ has_input, local_frame,
                         return errf!(
                             "rv64 lower: local slot {idx} mixes bytes with int (slot type {})",
                             slot_ty_name(other)
-                        )
+                        );
                     }
                 };
                 Ok(())
@@ -1070,7 +1162,9 @@ has_input, local_frame,
                     // T15: once slot 0 transitioned to a bytes local (a user
                     // `data = <bytes>` / a BUFSET on `data`), reads must not
                     // stamp the Input marker back over it
-                    Bytecode::GET0 => (0, has_input && !matches!(slot.get(0), Some(SlotTy::Bytes))),
+                    Bytecode::GET0 => {
+                        (0, has_input && !matches!(slot.first(), Some(SlotTy::Bytes)))
+                    }
                     Bytecode::GET1 => (1, false),
                     Bytecode::GET2 => (2, false),
                     _ => (3, false),
@@ -1177,7 +1271,7 @@ has_input, local_frame,
                             "rv64 lower: local slot {idx} used with conflicting types {} vs {}",
                             slot_ty_name(a),
                             ty_name(b)
-                        )
+                        );
                     }
                 };
                 Ok(())
@@ -1215,7 +1309,7 @@ has_input, local_frame,
                             "rv64 lower: opcode XLG is outside the translatable kernel \
                              subset (slot {idx} is a {}; XLG needs an int local)",
                             slot_ty_name(other)
-                        )
+                        );
                     }
                 };
                 Ok(())
@@ -1247,7 +1341,7 @@ has_input, local_frame,
                                 "rv64 lower: opcode {op:?} is outside the translatable kernel \
                                  subset (the map key must be a uint or bytes scalar, got {})",
                                 ty_name(other)
-                            )
+                            );
                         }
                     }
                     lst.grow_to(ms);
@@ -1327,14 +1421,15 @@ has_input, local_frame,
                                 "rv64 lower: opcode ITEMSET is outside the translatable kernel \
                                  subset (the map key must be a uint or bytes scalar, got {})",
                                 ty_name(other)
-                            )
+                            );
                         }
                     }
                     let kind = map_val_kind_at(&*n.subz, slot, Bytecode::ITEMSET)?;
                     lst.grow_to(ms);
                     lst.map_join_kind(slot.as_mut_slice(), ms, kind, Bytecode::ITEMSET)?;
                     lst.map_key_ops.push((Bytecode::ITEMSET, &*n.suby));
-                    lst.map_val_writes.push((ms, &*n.subz, Bytecode::ITEMSET, kind));
+                    lst.map_val_writes
+                        .push((ms, &*n.subz, Bytecode::ITEMSET, kind));
                     return Ok(());
                 }
                 let rs = list_receiver_slot(&*n.subx, slot, op)?;
@@ -1398,7 +1493,7 @@ has_input, local_frame,
                 // writes the slot back, and reads keep seeing the input).
                 if has_input
                     && slot_get_index(&*n.subx) == Some(0)
-                    && matches!(slot.get(0), Some(SlotTy::Input))
+                    && matches!(slot.first(), Some(SlotTy::Input))
                 {
                     grow(slot, seen, needs_zero, lst, 0);
                     slot[0] = SlotTy::Bytes;
@@ -1559,14 +1654,15 @@ has_input, local_frame,
                                 "rv64 lower: opcode INSERT is outside the translatable kernel \
                                  subset (the map key must be a uint or bytes scalar, got {})",
                                 ty_name(other)
-                            )
+                            );
                         }
                     }
                     let kind = map_val_kind_at(&*n.subz, slot, Bytecode::INSERT)?;
                     lst.grow_to(ms);
                     lst.map_join_kind(slot.as_mut_slice(), ms, kind, Bytecode::INSERT)?;
                     lst.map_key_ops.push((Bytecode::INSERT, &*n.suby));
-                    lst.map_val_writes.push((ms, &*n.subz, Bytecode::INSERT, kind));
+                    lst.map_val_writes
+                        .push((ms, &*n.subz, Bytecode::INSERT, kind));
                     return Ok(());
                 }
                 let rs = list_receiver_slot(&*n.subx, slot, op)?;
@@ -1619,7 +1715,7 @@ has_input, local_frame,
                                 "rv64 lower: opcode REMOVE is outside the translatable kernel \
                                  subset (the map key must be a uint or bytes scalar, got {})",
                                 ty_name(other)
-                            )
+                            );
                         }
                     }
                     lst.grow_to(ms);
@@ -1676,10 +1772,9 @@ has_input, local_frame,
                 let lx = expr_is_list_valued(&*n.subx, slot);
                 let ly = expr_is_list_valued(&*n.suby, slot);
                 if lx || ly {
-                    let (Some(sx), Some(sy)) = (
-                        list_slot_get(&*n.subx, slot),
-                        list_slot_get(&*n.suby, slot),
-                    ) else {
+                    let (Some(sx), Some(sy)) =
+                        (list_slot_get(&*n.subx, slot), list_slot_get(&*n.suby, slot))
+                    else {
                         return errf!(
                             "rv64 lower: opcode {op:?} is outside the translatable kernel \
                              subset (a list value cannot be used by {op:?})"
@@ -1708,15 +1803,14 @@ has_input, local_frame,
                     .as_any()
                     .downcast_ref::<IRNodeDouble>()
                     .ok_or("rv64 lower: binary node shape unexpected")?;
-                if expr_is_list_valued(&*n.subx, slot) || expr_is_list_valued(&*n.suby, slot) {
-                    if list_slot_get(&*n.subx, slot).is_none()
-                        || list_slot_get(&*n.suby, slot).is_none()
-                    {
-                        return errf!(
-                            "rv64 lower: opcode {op:?} is outside the translatable kernel \
+                if (expr_is_list_valued(&*n.subx, slot) || expr_is_list_valued(&*n.suby, slot))
+                    && (list_slot_get(&*n.subx, slot).is_none()
+                        || list_slot_get(&*n.suby, slot).is_none())
+                {
+                    return errf!(
+                        "rv64 lower: opcode {op:?} is outside the translatable kernel \
                              subset (a list value cannot be used by {op:?})"
-                        );
-                    }
+                    );
                 }
                 // T16: a MAP value cannot be ordered-compared either.
                 if expr_is_map_valued(&*n.subx, slot) || expr_is_map_valued(&*n.suby, slot) {
@@ -1738,9 +1832,7 @@ has_input, local_frame,
                     .as_any()
                     .downcast_ref::<IRNodeSingle>()
                     .ok_or("rv64 lower: cast node shape unexpected")?;
-                if expr_is_list_valued(&*n.subx, slot)
-                    && list_slot_get(&*n.subx, slot).is_none()
-                {
+                if expr_is_list_valued(&*n.subx, slot) && list_slot_get(&*n.subx, slot).is_none() {
                     return errf!(
                         "rv64 lower: opcode {op:?} is outside the translatable kernel \
                          subset (a list value cannot be used by {op:?})"
@@ -1793,17 +1885,14 @@ has_input, local_frame,
             | Bytecode::PACKTUPLE
             | Bytecode::TUPLE2LIST
             | Bytecode::UNPACK => {
-                errf!(
-                    "rv64 lower: opcode {op:?} is outside the translatable kernel subset"
-                )
+                errf!("rv64 lower: opcode {op:?} is outside the translatable kernel subset")
             }
             // ---- escape check: a list value flowing into any other op ----
             _ => {
                 // The `[..]` creation wrapper itself is not an escape — its
                 // legality is decided by its consumer (the PUT arm above or
                 // the positional checks of the five admitted ops).
-                let is_packlist_wrapper = op == Bytecode::IRLIST
-                    && list_create_src(node).is_some();
+                let is_packlist_wrapper = op == Bytecode::IRLIST && list_create_src(node).is_some();
                 // Statement blocks (IRLIST/IRBLOCK/IRBLOCKR) DROP their
                 // children's values — an append/clear/item-set there is the
                 // admitted mutation statement form, its list result is not
@@ -1886,7 +1975,7 @@ has_input, local_frame,
                                 // admitted mutation form — its list result is
                                 // not consumed by the block (the fused form
                                 // has no value at all)
-                                let cu = fuse_unwrap(&*c);
+                                let cu = fuse_unwrap(c);
                                 let marked = pairs.skip.contains(&node_addr(cu))
                                     || pairs.root.contains_key(&node_addr(cu));
                                 compound || cop || wrapped || marked || choose_drop
@@ -1902,7 +1991,7 @@ has_input, local_frame,
                         // T16: a MAP value flowing into a non-map consumer.
                         if expr_is_map_valued(c, slot) {
                             let dropped_map_mutation = is_block
-                                && Bytecode::try_from_u8(fuse_unwrap(&*c).bytecode())
+                                && Bytecode::try_from_u8(fuse_unwrap(c).bytecode())
                                     .map(|o| {
                                         matches!(
                                             o,
@@ -1957,12 +2046,23 @@ has_input, local_frame,
                 lst,
                 pairs,
                 conditional,
-has_input, local_frame,
+                has_input,
+                local_frame,
             )? {
                 i += consumed;
                 continue;
             }
-            walk(&*subs[i], slot, seen, needs_zero, lst, pairs, conditional, has_input, local_frame)?;
+            walk(
+                &*subs[i],
+                slot,
+                seen,
+                needs_zero,
+                lst,
+                pairs,
+                conditional,
+                has_input,
+                local_frame,
+            )?;
             i += 1;
         }
         Ok(())
@@ -1994,13 +2094,9 @@ has_input, local_frame,
         // post-WRAP shapes (the statement dispatch sees the same nodes)
         let rm = fuse_unwrap(&*subs[i]);
         let ins = fuse_unwrap(&*subs[i + 1]);
-        if !matches!(
-            Bytecode::try_from_u8(rm.bytecode()),
-            Ok(Bytecode::REMOVE)
-        ) || !matches!(
-            Bytecode::try_from_u8(ins.bytecode()),
-            Ok(Bytecode::INSERT)
-        ) {
+        if !matches!(Bytecode::try_from_u8(rm.bytecode()), Ok(Bytecode::REMOVE))
+            || !matches!(Bytecode::try_from_u8(ins.bytecode()), Ok(Bytecode::INSERT))
+        {
             return Ok(None);
         }
         // A pair at a kept tail is refused: remove/insert yield the
@@ -2071,16 +2167,52 @@ has_input, local_frame,
         // constant index if the (equal) index expressions fold to a
         // literal — the emission takes the direct-offset form
         let const_idx = fuse_const(&*rn.suby);
-        pairs.root.insert(node_addr(rm), PairRec { slot: rs, const_idx });
+        pairs.root.insert(
+            node_addr(rm),
+            PairRec {
+                slot: rs,
+                const_idx,
+            },
+        );
         pairs.skip.insert(node_addr(ins));
         lst.grow_to(rs);
         lst.paired[rs] = true;
         lst.width_ops.push(WidthOp::Store(rs, &*nn.subz));
         // walk the receiver GET + the index subtree (the remove side owns
         // both — the insert's are the same shapes) and the value subtree
-        walk(&*rn.subx, slot, seen, needs_zero, lst, pairs, conditional, has_input, local_frame)?;
-        walk(&*rn.suby, slot, seen, needs_zero, lst, pairs, conditional, has_input, local_frame)?;
-        walk(&*nn.subz, slot, seen, needs_zero, lst, pairs, conditional, has_input, local_frame)?;
+        walk(
+            &*rn.subx,
+            slot,
+            seen,
+            needs_zero,
+            lst,
+            pairs,
+            conditional,
+            has_input,
+            local_frame,
+        )?;
+        walk(
+            &*rn.suby,
+            slot,
+            seen,
+            needs_zero,
+            lst,
+            pairs,
+            conditional,
+            has_input,
+            local_frame,
+        )?;
+        walk(
+            &*nn.subz,
+            slot,
+            seen,
+            needs_zero,
+            lst,
+            pairs,
+            conditional,
+            has_input,
+            local_frame,
+        )?;
         Ok(Some(2))
     }
     // P3-PAIRPKG: the body itself is a statement sequence (pair recognition
@@ -2094,7 +2226,8 @@ has_input, local_frame,
         &mut lst,
         &mut pairs,
         false,
-has_input, local_frame,
+        has_input,
+        local_frame,
     )?;
     // B2 task 4: replay the recorded element stores to a fixpoint — a
     // store value's width can depend on the per-slot width join, which in
@@ -2110,7 +2243,10 @@ has_input, local_frame,
         let nslots = slot.len();
         let mut grp = vec![usize::MAX; nslots];
         for &(a, b) in &lst.alias_pairs {
-            let (mut ra, mut rb) = (a.min(nslots.saturating_sub(1)), b.min(nslots.saturating_sub(1)));
+            let (mut ra, mut rb) = (
+                a.min(nslots.saturating_sub(1)),
+                b.min(nslots.saturating_sub(1)),
+            );
             while grp[ra] != usize::MAX && grp[ra] != ra {
                 ra = grp[ra];
             }
@@ -2147,7 +2283,7 @@ has_input, local_frame,
     };
     let mut ew_fix: Vec<u32> = vec![0; slot.len()];
     for _ in 0..=slot.len() {
-        let (slotw, _) = join_slot_widths(nodes, &slot, &ew_fix);
+        let slotw = join_slot_widths(nodes, &slot, &ew_fix).slot_w;
         let mut next = vec![0u32; slot.len()];
         for op in &width_ops {
             let _ = apply_width_op(op, &slot, &slotw, &ew_fix, &mut next, &lst.arena);
@@ -2158,7 +2294,7 @@ has_input, local_frame,
         ew_fix = next;
     }
     {
-        let (slotw, _) = join_slot_widths(nodes, &slot, &ew_fix);
+        let slotw = join_slot_widths(nodes, &slot, &ew_fix).slot_w;
         let mut next = vec![0u32; slot.len()];
         for op in &width_ops {
             apply_width_op(op, &slot, &slotw, &ew_fix, &mut next, &lst.arena)?;
@@ -2209,12 +2345,14 @@ has_input, local_frame,
     if !slot.is_empty() {
         lst.grow_to(slot.len() - 1);
     }
+    // idx addresses three parallel plan arrays (appended/cleared/...); the
+    // slot kind guard reads a fourth — index form keeps the row identity.
+    #[allow(clippy::needless_range_loop)]
     for idx in 0..slot.len() {
         if !matches!(slot[idx], SlotTy::List) {
             continue;
         }
-        let mutated =
-            lst.appended[idx] || lst.cleared[idx] || lst.paired[idx] || lst.itemset[idx];
+        let mutated = lst.appended[idx] || lst.cleared[idx] || lst.paired[idx] || lst.itemset[idx];
         lst.kind[idx] = match lst.kind[idx] {
             ListKind::Empty if mutated => ListKind::Growable { init_n: 0 },
             ListKind::Rodata { n } if mutated => ListKind::Growable { init_n: n },
@@ -2367,7 +2505,6 @@ has_input, local_frame,
         }
     }
 
-
     // Task-1 width model: the fixpoint slot-width join over every static
     // write (after the slot types are final). B2 task 4: List slots answer
     // with their fixed element width. The second table flags the narrow-PUT
@@ -2375,7 +2512,11 @@ has_input, local_frame,
     // carry mixed static widths — the interpreter's view follows the LAST
     // assignment's width, the one-width cell cannot, so the lowering plays
     // the width back from a runtime shadow byte (FramePlan::dyn_w).
-    let (slot_w, put_view_mixed) = join_slot_widths(nodes, &slot, &lst.ew);
+    let SlotWidths {
+        slot_w,
+        put_view_mixed,
+        mixed_read,
+    } = join_slot_widths(nodes, &slot, &lst.ew);
     // T16: the deferred map checks. (a) every key expression must be a uint
     // of statically known width or a bytes/address scalar (Bool keys are
     // admitted here — the lowering traps 73 exactly where the interpreter
@@ -2418,14 +2559,35 @@ has_input, local_frame,
     // compute (and overflow-check) at 128 bits once the join widens the
     // cell. Compile-reject (the interpreter accepts these bodies; a compile
     // rejection is the iron-rule-legal stance).
-    if slot.iter().enumerate().any(|(i, s)| {
-        matches!(s, SlotTy::Int) && slot_w.get(i).copied().flatten() == Some(0)
-    }) {
+    if slot
+        .iter()
+        .enumerate()
+        .any(|(i, s)| matches!(s, SlotTy::Int) && slot_w.get(i).copied().flatten() == Some(0))
+    {
         return errf!(
             "rv64 lower: opcode PUT is outside the translatable kernel subset (a local \
              slot mixes u128 and narrower values; the kernel subset needs one static \
              width per slot — pin the narrower flows with `as u128` or keep the u128 \
              flow in its own slot)"
+        );
+    }
+    // D1①: a slot that lands two different sub-128 static widths and is
+    // read outside an `as bytes` view is the narrow sibling of the u128
+    // mixing above: the interpreter reads the slot at its runtime tag width,
+    // the kernel at the joined width, so one body would compute two
+    // different result widths (corpus g12 measured u32-tag 4 B vs join 8 B).
+    // The view channel keeps its runtime replay (`dyn_w` below); every other
+    // read face is compile-rejected, exactly like the mixed-u128 sentinel.
+    if let Some((i, lo, hi)) = mixed_read
+        .iter()
+        .enumerate()
+        .find_map(|(i, m)| m.map(|(lo, hi)| (i, lo, hi)))
+    {
+        return errf!(
+            "rv64 lower: opcode PUT is outside the translatable kernel subset \
+             (local slot #{i} mixes sub-128 static widths {lo} and {hi}; the \
+             kernel subset needs one static width per slot — keep each width \
+             in its own slot or pin the slot with an explicit `$<n>` alias)"
         );
     }
     // narrow-PUT face: flag (not reject) the slots that need the runtime
@@ -2443,12 +2605,24 @@ has_input, local_frame,
                 && put_view_mixed.get(i).copied().unwrap_or(false)
         })
         .collect();
-    let list = ListPlanData { kind: lst.kind, lits: lst.lits, ew: lst.ew, bytes_elem: lst.bytes_elem };
+    let list = ListPlanData {
+        kind: lst.kind,
+        lits: lst.lits,
+        ew: lst.ew,
+        bytes_elem: lst.bytes_elem,
+    };
     let pair = pairs;
     // task 7: the heap face — the reachability analysis over the whole IR
     // (exactly one constant HGROW, never inside a loop; the segment count
     // is checked against the caller-supplied SpaceCap field number)
     let heap = heap_plan(nodes, heap_seg_max)?;
-    Ok(FramePlan { slot, needs_zero, list, pair, slot_w, dyn_w, heap })
-
+    Ok(FramePlan {
+        slot,
+        needs_zero,
+        list,
+        pair,
+        slot_w,
+        dyn_w,
+        heap,
+    })
 }

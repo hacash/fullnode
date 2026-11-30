@@ -104,7 +104,7 @@ fn check_bidding_step(
     pending_height: u64,
     bidding_number: &mut u32,
 ) {
-    if pending_height % 5 == 0 {
+    if pending_height.is_multiple_of(5) {
         return;
     }
 

@@ -1,0 +1,29 @@
+[package]
+name = "fitshc"
+version.workspace = true
+edition.workspace = true
+description = "fitshc — FitSH contract compiler CLI with rustc-backed rv64im calc kernel builds"
+
+[[bin]]
+name = "fitshc"
+path = "src/bin/fitshc/main.rs"
+
+[dependencies]
+sys = { workspace = true }
+field = { workspace = true }
+base = { workspace = true }
+hacash-params = { workspace = true }
+protocol = { workspace = true }
+# Simulation core (SimChain/posjson/test contexts) lives here, free of the
+# `app` composition root — the fitshc release artifact stays independent of
+# the node stack (release.sh keeps fitshc in its own package).
+simcore = { workspace = true }
+vm = { workspace = true }
+dyn-clone = "1.0"
+hex = "0.4"
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = "0.8"
+
+[features]
+default = []

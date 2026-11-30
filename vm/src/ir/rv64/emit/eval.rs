@@ -1,7 +1,6 @@
 use super::super::*;
 
 impl<'a> Lower<'a> {
-
     /// C3: the value of `a OP b` computed the way the interpreter computes
     /// a double-literal integer binop: both sides widened to the common
     /// width `w` (the `cast_same_uint_width2` max-join, already applied by
@@ -29,9 +28,9 @@ impl<'a> Lower<'a> {
             MOD => (b != 0).then(|| a % b)?,
             // div_up: ceil quotient — `num/div + (rem != 0)`; the quotient
             // never exceeds the dividend (divisor >= 1), so no width face
-            DIVUP => (b != 0).then(|| a / b + u128::from(a % b != 0))?,
+            DIVUP => (b != 0).then(|| a / b + u128::from(!a.is_multiple_of(b)))?,
             // div_exact: the interpreter faults 90 on a nonzero remainder
-            DIVEXACT => (b != 0 && a % b == 0).then(|| a / b)?,
+            DIVEXACT => (b != 0 && a.is_multiple_of(b)).then(|| a / b)?,
             MAX => a.max(b),
             MIN => a.min(b),
             ABSDIFF => a.abs_diff(b),
@@ -65,14 +64,14 @@ impl<'a> Lower<'a> {
         if let Some(FuseMark::Root { form, .. }) = self.fuse.get(&node_addr(node)) {
             return self.emit_fused_root(node, *form);
         }
-        let op = Bytecode::try_from_u8(node.bytecode())
-            .map_err(|e| format!("rv64 lower: {e}"))?;
+        let op = Bytecode::try_from_u8(node.bytecode()).map_err(|e| format!("rv64 lower: {e}"))?;
         use Bytecode::*;
         match op {
             /* ---- literals ---- */
             P0 | P1 | P2 | P3 => {
                 let r = self.push_vreg();
-                self.asm.addi(r, ZERO, (op as u8).wrapping_sub(P0 as u8) as i32);
+                self.asm
+                    .addi(r, ZERO, (op as u8).wrapping_sub(P0 as u8) as i32);
             }
             PU8 => {
                 let p = node
@@ -143,21 +142,18 @@ impl<'a> Lower<'a> {
                     CU32 => Some(0xFFFF_FFFF),
                     _ => None, // CU64 takes the full u64 range
                 };
-                if let Ok(Some(v)) = crate::lang::ir_literal_value(node) {
-                    if let Ok(n) = v.extract_u128() {
-                        if n <= u64::MAX as u128 {
-                            if let Some(lim) = limit {
-                                if n > lim as u128 {
-                                    return errf!(
-                                        "rv64 lower: literal {n} overflows the cast target"
-                                    );
-                                }
-                            }
-                            let r = self.push_vreg();
-                            self.li_k(r, n as u64);
-                            return Ok(());
-                        }
+                if let Ok(Some(v)) = crate::lang::ir_literal_value(node)
+                    && let Ok(n) = v.extract_u128()
+                    && n <= u64::MAX as u128
+                {
+                    if let Some(lim) = limit
+                        && n > lim as u128
+                    {
+                        return errf!("rv64 lower: literal {n} overflows the cast target");
                     }
+                    let r = self.push_vreg();
+                    self.li_k(r, n as u64);
+                    return Ok(());
                 }
                 // T13: a bytes/address operand takes the interpreter's
                 // `bytes_to_uint_width` face — BE-trim the leading zero
@@ -165,10 +161,7 @@ impl<'a> Lower<'a> {
                 // CastFail(71) (fit_be_bytes). A may-Nil bytes slot reads
                 // len 0 when unassigned → 0, the interpreter's
                 // to_u128(Nil) = 0.
-                if matches!(
-                    node_res_ty(&*sub.subx, self.slot)?,
-                    Ty::Bytes | Ty::Address
-                ) {
+                if matches!(node_res_ty(&*sub.subx, self.slot)?, Ty::Bytes | Ty::Address) {
                     let nb = match op {
                         CU8 => 1,
                         CU16 => 2,
@@ -210,7 +203,8 @@ impl<'a> Lower<'a> {
                         CU16 => 16,
                         _ => 32,
                     };
-                    if !matches!(self.int_width(&*sub.subx), Some(w) if (1..=target_w).contains(&w)) {
+                    if !matches!(self.int_width(&*sub.subx), Some(w) if (1..=target_w).contains(&w))
+                    {
                         let r = self.pop_own_replace();
                         self.li_k(self.a0, limit);
                         // trap iff r > limit (r == limit is IN range: 255
@@ -241,20 +235,17 @@ impl<'a> Lower<'a> {
                     let _ = self.push_vreg();
                     return Ok(());
                 }
-                if let Ok(Some(v)) = crate::lang::ir_literal_value(node) {
-                    if let Ok(n) = v.extract_u128() {
-                        let lo = self.push_vreg();
-                        let hi = self.push_vreg();
-                        self.li_k(lo, n as u64);
-                        self.li_k(hi, (n >> 64) as u64);
-                        return Ok(());
-                    }
+                if let Ok(Some(v)) = crate::lang::ir_literal_value(node)
+                    && let Ok(n) = v.extract_u128()
+                {
+                    let lo = self.push_vreg();
+                    let hi = self.push_vreg();
+                    self.li_k(lo, n as u64);
+                    self.li_k(hi, (n >> 64) as u64);
+                    return Ok(());
                 }
                 let sw = self.int_width(&*sub.subx);
-                if matches!(
-                    node_res_ty(&*sub.subx, self.slot)?,
-                    Ty::Bytes | Ty::Address
-                ) {
+                if matches!(node_res_ty(&*sub.subx, self.slot)?, Ty::Bytes | Ty::Address) {
                     // T13: the bytes→u128 face (trim + fit 16, 71 on a
                     // longer non-zero prefix) — same helper, 16-byte target
                     self.eval_bytes(&*sub.subx)?;
@@ -274,10 +265,10 @@ impl<'a> Lower<'a> {
                 // zero-extend: the single value becomes (lo, hi=0)
                 let src = self.pop_vreg();
                 let lo = self.push_vreg();
-                if let VLoc::Ref(r) = src {
-                    if lo != r {
-                        self.asm.mv(lo, r);
-                    }
+                if let VLoc::Ref(r) = src
+                    && lo != r
+                {
+                    self.asm.mv(lo, r);
                 }
                 let hi = self.push_vreg();
                 self.asm.addi(hi, ZERO, 0);
@@ -302,8 +293,8 @@ impl<'a> Lower<'a> {
                     let _ = self.push_vreg();
                     return Ok(());
                 }
-                if let Ok(Some(v)) = crate::lang::ir_literal_value(&*sub.subx) {
-                    if matches!(
+                if let Ok(Some(v)) = crate::lang::ir_literal_value(&*sub.subx)
+                    && matches!(
                         &v,
                         Value::Bool(_)
                             | Value::U8(_)
@@ -311,14 +302,13 @@ impl<'a> Lower<'a> {
                             | Value::U32(_)
                             | Value::U64(_)
                             | Value::Bytes(_)
-                    ) {
-                        if let Some(be) = v.scalar_bytes() {
-                            // C12: fresh pool pair, or a still-live
-                            // descriptor re-issued as Refs
-                            self.eval_lit_bytes_pair(&be);
-                            return Ok(());
-                        }
-                    }
+                    )
+                    && let Some(be) = v.scalar_bytes()
+                {
+                    // C12: fresh pool pair, or a still-live
+                    // descriptor re-issued as Refs
+                    self.eval_lit_bytes_pair(&be);
+                    return Ok(());
                 }
                 let m = self.nil_val(&*sub.subx);
                 // T13: a bytes/address operand is the identity — the
@@ -419,8 +409,9 @@ impl<'a> Lower<'a> {
                         other => {
                             return errf!(
                                 "rv64 lower: `as bool` is outside the translatable kernel \
-                                 subset (operand type {})", ty_name(other)
-                            )
+                                 subset (operand type {})",
+                                ty_name(other)
+                            );
                         }
                     }
                 }
@@ -475,18 +466,20 @@ impl<'a> Lower<'a> {
                 } else {
                     return errf!(
                         "rv64 lower: opcode CTO is outside the translatable kernel subset \
-                         (target type id {})", p.para
+                         (target type id {})",
+                        p.para
                     );
                 }
             }
             /* ---- locals ---- */
             GET | GET0 | GET1 | GET2 | GET3 => {
                 let idx = match op {
-                    GET => node
-                        .as_any()
+                    GET => {
+                        node.as_any()
                             .downcast_ref::<IRNodeParam1>()
                             .ok_or("rv64 lower: GET node shape unexpected")?
-                            .para,
+                            .para
+                    }
                     GET0 => 0,
                     GET1 => 1,
                     GET2 => 2,
@@ -537,13 +530,13 @@ impl<'a> Lower<'a> {
                 let (lxop, idx) = decode_local_operand_mark(n.para);
                 if matches!(self.slot.get(idx as usize), Some(SlotTy::Input)) {
                     // GT-c: asserted core substring "input parameter cannot be assigned"
-                        // stays contiguous (rv64_gen_corpus.rs P2 message pin);
-                        // the hint appends after it
-                        return errf!(
-                            "rv64 lower: the input parameter cannot be assigned; the call-data \
+                    // stays contiguous (rv64_gen_corpus.rs P2 message pin);
+                    // the hint appends after it
+                    return errf!(
+                        "rv64 lower: the input parameter cannot be assigned; the call-data \
                              argument is read-only — copy it into a local first \
                              (e.g. `var t = data`) and assign to that"
-                        );
+                    );
                 }
                 // T17: the old value is a Compo — the interpreter's
                 // local_binop extract faults CastFail(71) AFTER the RHS
@@ -676,8 +669,8 @@ impl<'a> Lower<'a> {
                 }
             }
             /* ---- binary ints (checked) ---- */
-            ADD | SUB | MUL | DIV | MOD | MAX | MIN | ABSDIFF | DIVUP | DIVEXACT | BSHL
-            | BSHR | BXOR | BOR | BAND | EQ | NEQ | LT | GT | LE | GE => {
+            ADD | SUB | MUL | DIV | MOD | MAX | MIN | ABSDIFF | DIVUP | DIVEXACT | BSHL | BSHR
+            | BXOR | BOR | BAND | EQ | NEQ | LT | GT | LE | GE => {
                 let n = node
                     .as_any()
                     .downcast_ref::<IRNodeDouble>()
@@ -687,28 +680,27 @@ impl<'a> Lower<'a> {
                 // compares on a Compo fault Arithmetic(90) before touching
                 // either value. Both admitted forms are plain list GETs, so
                 // no operand needs an evaluation replay.
-                if matches!(op, EQ | NEQ) {
-                    if let (Some(sx), Some(sy)) = (
+                if matches!(op, EQ | NEQ)
+                    && let (Some(sx), Some(sy)) = (
                         list_slot_get(&*n.subx, self.slot),
                         list_slot_get(&*n.suby, self.slot),
-                    ) {
-                        return self.emit_list_eq(op, sx, sy);
-                    }
-                    // fall through: the int/bytes paths below name a
-                    // non-list operand (plan() keeps a mixed list compare
-                    // a compile reject)
+                    )
+                {
+                    return self.emit_list_eq(op, sx, sy);
                 }
-                if matches!(op, LT | GT | LE | GE) {
-                    if list_slot_get(&*n.subx, self.slot).is_some()
-                        && list_slot_get(&*n.suby, self.slot).is_some()
-                    {
-                        // the interpreter faults Arithmetic(90) — the
-                        // unconditional trap; the dead value-stack shape
-                        // stays one int entry for downstream dead code
-                        self.trap(90);
-                        let _ = self.push_vreg();
-                        return Ok(());
-                    }
+                // fall through: the int/bytes paths below name a
+                // non-list operand (plan() keeps a mixed list compare
+                // a compile reject)
+                if matches!(op, LT | GT | LE | GE)
+                    && list_slot_get(&*n.subx, self.slot).is_some()
+                    && list_slot_get(&*n.suby, self.slot).is_some()
+                {
+                    // the interpreter faults Arithmetic(90) — the
+                    // unconditional trap; the dead value-stack shape
+                    // stays one int entry for downstream dead code
+                    self.trap(90);
+                    let _ = self.push_vreg();
+                    return Ok(());
                 }
                 // T13: EQ/NEQ on bytes/address operands is the
                 // `value_content_eq` face — byte equality (Address shares
@@ -773,18 +765,16 @@ impl<'a> Lower<'a> {
                     // u128 literals fold fine only because their result is
                     // a pure bool, but the uniform ≤64 gate is simpler and
                     // the corpus never relied on the 128-compare fold).
-                    if wx >= 8 && wy >= 8 && wx.max(wy) <= 64 {
-                        if let (Some(ax), Some(ay)) =
-                            (int_literal(&*n.subx), int_literal(&*n.suby))
-                        {
-                            if let Some(v) =
-                                Self::fold_const_pair_value(op, ax as u128, ay as u128, wx.max(wy))
-                            {
-                                let r = self.push_vreg();
-                                self.li_k(r, v as u64);
-                                return Ok(());
-                            }
-                        }
+                    if wx >= 8
+                        && wy >= 8
+                        && wx.max(wy) <= 64
+                        && let (Some(ax), Some(ay)) = (int_literal(&*n.subx), int_literal(&*n.suby))
+                        && let Some(v) =
+                            Self::fold_const_pair_value(op, ax as u128, ay as u128, wx.max(wy))
+                    {
+                        let r = self.push_vreg();
+                        self.li_k(r, v as u64);
+                        return Ok(());
                     }
                 }
                 // task-1 A3: the interpreter computes the pair at the
@@ -816,21 +806,19 @@ impl<'a> Lower<'a> {
                     }
                     return Ok(());
                 }
-                if matches!(op, ADD | MUL) {
-                    if let Some(k) =
-                        int_literal(&*n.subx).filter(|k| Self::arith_k_handles(op, *k))
-                    {
-                        let ly = self.nil_val(&*n.suby);
-                        self.eval_int(&*n.suby)?;
-                        if ly {
-                            self.nil_guard_tag(self.vstack.len() - 1, 71);
-                        }
-                        let d = self.pop_own_replace();
-                        if !self.emit_arith_k(op, d, k, w) {
-                            unreachable!("arith_k_handles said yes");
-                        }
-                        return Ok(());
+                if matches!(op, ADD | MUL)
+                    && let Some(k) = int_literal(&*n.subx).filter(|k| Self::arith_k_handles(op, *k))
+                {
+                    let ly = self.nil_val(&*n.suby);
+                    self.eval_int(&*n.suby)?;
+                    if ly {
+                        self.nil_guard_tag(self.vstack.len() - 1, 71);
                     }
+                    let d = self.pop_own_replace();
+                    if !self.emit_arith_k(op, d, k, w) {
+                        unreachable!("arith_k_handles said yes");
+                    }
+                    return Ok(());
                 }
                 let lx = self.nil_val(&*n.subx);
                 let ly = self.nil_val(&*n.suby);
@@ -889,27 +877,27 @@ impl<'a> Lower<'a> {
                     // emitted chain (same stance as the binop C3 hook).
                     let wb = self.int_width(&*n.subx);
                     let we = self.int_width(&*n.suby);
-                    if let (Some(wb), Some(we)) = (wb, we) {
-                        if wb >= 8 && we >= 8 {
-                            if let Some(ab) = int_literal(&*n.subx) {
-                                let wc = wb.max(we);
-                                let mut acc: u128 = 1;
-                                let mut fits = true;
-                                for _ in 0..e {
-                                    match acc.checked_mul(ab as u128) {
-                                        Some(v) if v < 1u128 << wc => acc = v,
-                                        _ => {
-                                            fits = false;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if fits {
-                                    let r = self.push_vreg();
-                                    self.li_k(r, acc as u64);
-                                    return Ok(());
+                    if let (Some(wb), Some(we)) = (wb, we)
+                        && wb >= 8
+                        && we >= 8
+                        && let Some(ab) = int_literal(&*n.subx)
+                    {
+                        let wc = wb.max(we);
+                        let mut acc: u128 = 1;
+                        let mut fits = true;
+                        for _ in 0..e {
+                            match acc.checked_mul(ab as u128) {
+                                Some(v) if v < 1u128 << wc => acc = v,
+                                _ => {
+                                    fits = false;
+                                    break;
                                 }
                             }
+                        }
+                        if fits {
+                            let r = self.push_vreg();
+                            self.li_k(r, acc as u64);
+                            return Ok(());
                         }
                     }
                     let mb = self.nil_val(&*n.subx);
@@ -1103,10 +1091,10 @@ impl<'a> Lower<'a> {
                 let lo = self.pop_reg();
                 let x = self.pop_vreg();
                 let d = self.push_vreg();
-                if let VLoc::Ref(r) = x {
-                    if d != r {
-                        self.asm.mv(d, r);
-                    }
+                if let VLoc::Ref(r) = x
+                    && d != r
+                {
+                    self.asm.mv(d, r);
                 }
                 // clamp_checked rejects lo > hi BEFORE clamping
                 // (interpreter Arithmetic 90, instruction.rs clamp_checked);
@@ -1515,13 +1503,16 @@ impl<'a> Lower<'a> {
                                 "rv64 lower: CUT literal [{ost}..{ost}+{len}] is out of \
                                  bounds for a {}-byte literal",
                                 buf.len()
-                            )
+                            );
                         }
                     };
                     return self.emit_lit_bytes(&buf[ost..end]);
                 }
-                let (mx, my, mz) =
-                    (self.nil_val(&*n.subx), self.nil_val(&*n.suby), self.nil_val(&*n.subz));
+                let (mx, my, mz) = (
+                    self.nil_val(&*n.subx),
+                    self.nil_val(&*n.suby),
+                    self.nil_val(&*n.subz),
+                );
                 self.eval_bytes(&*n.subx)?;
                 self.eval_int(&*n.suby)?; // ost
                 self.eval_int(&*n.subz)?; // len
@@ -1747,7 +1738,8 @@ impl<'a> Lower<'a> {
                     // shape up front, cleanly.
                     return errf!(
                         "rv64 lower: choose arms must have the same result type (yes {:?}, no {:?})",
-                        ty, ty_no
+                        ty,
+                        ty_no
                     );
                 }
                 // C10 (impl/eval-folding): a Bool/uint LITERAL condition
@@ -1945,19 +1937,23 @@ impl<'a> Lower<'a> {
                     // Static-length classes (Empty/Rodata/FrameStatic) prove
                     // the bounds at compile time: in-range loads stay
                     // guard-free, out-of-range rejects above.
-                    if let Some(sl) = static_len {
-                        if k >= sl as u128 {
-                            return errf!(
-                                "rv64 lower: ITEMGET constant index {k} is out of bounds \
+                    if let Some(sl) = static_len
+                        && k >= sl as u128
+                    {
+                        return errf!(
+                            "rv64 lower: ITEMGET constant index {k} is out of bounds \
                                  for a list of length {sl}"
-                            );
-                        }
+                        );
                     }
                     let step = self.list_step(s);
                     // T19: a u128 element loads as a (lo, hi) pair — two
                     // fresh pool registers, low half first
                     let r = self.push_vreg();
-                    let r2 = if step == 16 { Some(self.push_vreg()) } else { None };
+                    let r2 = if step == 16 {
+                        Some(self.push_vreg())
+                    } else {
+                        None
+                    };
                     // B2 task 4: the element-count capacity is the block
                     // budget divided by the element stride
                     let capacity = (LIST_BLOCK_MAX / step as u64) as u128;
@@ -2415,18 +2411,17 @@ impl<'a> Lower<'a> {
                 return errf!(
                     "rv64 lower: opcode {op:?} is outside the translatable kernel subset \
                      (a list value cannot be used as a value)"
-                )
+                );
             }
             other => {
                 return errf!(
                     "rv64 lower: opcode {:?} is outside the translatable kernel subset",
                     other
-                )
+                );
             }
         }
         Ok(())
     }
-
 
     pub(crate) fn eval_int(&mut self, node: &dyn IRNode) -> Ret<()> {
         let ty = node_res_ty(node, self.slot)?;

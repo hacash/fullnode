@@ -135,7 +135,7 @@ impl P2shEntryPayload {
         }
         desc
     })]
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, Clone)]
 pub struct P2SHScriptProve {
     // calc hash: script + calibs
     pub argvkey: BytesW2,            // unlock witness bytes (not executed)
@@ -172,7 +172,7 @@ impl P2SHScriptProve {
         merkels: &MerkelStuffs,
     ) -> Ret<ScriptmhCalc> {
         let mut h = Hash::from(p2sh_sha3(
-            vec![
+            [
                 "p2sh_leaf_".as_bytes().to_vec(), // domain separator for safety
                 adrlibs.encode(),
                 vec![codeconf.raw()],
@@ -226,6 +226,8 @@ impl P2SHScriptProve {
     }
 
     #[cfg(feature = "execute")]
+    // P1 exception (clippy::too_many_arguments): p2sh script derivation (consensus wire shape)
+    #[allow(clippy::too_many_arguments)]
     pub fn verify_unlock_inputs(
         block_height: u64,
         gst: &GasExtra,

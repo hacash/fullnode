@@ -55,11 +55,10 @@ impl<'a> Formater<'a> {
         }
         if let Some(map) = self.opt.map {
             let param_count = map.param_names().map(|v| v.len()).unwrap_or(0);
-            if slot as usize >= param_count || self.opt.trim_param_unpack {
-                if let Some(name) = map.slot(slot) {
+            if (slot as usize >= param_count || self.opt.trim_param_unpack)
+                && let Some(name) = map.slot(slot) {
                     return name.clone();
                 }
-            }
         }
         format!("${}", slot)
     }
@@ -133,16 +132,14 @@ impl<'a> Formater<'a> {
                 _ => None,
             };
         }
-        if let Some(param1) = node.as_any().downcast_ref::<IRNodeParam1>() {
-            if param1.inst == PU8 {
+        if let Some(param1) = node.as_any().downcast_ref::<IRNodeParam1>()
+            && param1.inst == PU8 {
                 return Some(param1.para as usize);
             }
-        }
-        if let Some(param2) = node.as_any().downcast_ref::<IRNodeParam2>() {
-            if param2.inst == PU16 {
+        if let Some(param2) = node.as_any().downcast_ref::<IRNodeParam2>()
+            && param2.inst == PU16 {
                 return Some(u16::from_be_bytes(param2.para) as usize);
             }
-        }
         if let Some(single) = node.as_any().downcast_ref::<IRNodeSingle>() {
             match single.inst {
                 CU32 | CU64 | CU128 => {
@@ -319,13 +316,12 @@ impl<'a> Formater<'a> {
             if parts.len() > expect {
                 return None;
             }
-            if let Some(double) = current.as_any().downcast_ref::<IRNodeDouble>() {
-                if double.inst == CAT {
+            if let Some(double) = current.as_any().downcast_ref::<IRNodeDouble>()
+                && double.inst == CAT {
                     parts.push(&*double.subx);
                     current = &*double.suby;
                     continue;
                 }
-            }
             parts.push(current);
             break;
         }
@@ -373,13 +369,11 @@ impl<'a> Formater<'a> {
         // list/map literals. Concat-argv *system* calls (native/action) take
         // the `system_call` branch above, where the compiler re-applies
         // `ArgPackMode::Concat`; printing those flat is required and faithful.
-        if self.opt.flatten_call_list {
-            if let Some(list) = node.as_any().downcast_ref::<IRNodeArray>() {
-                if let Some(elements) = self.extract_packed_call_elements(list.inst, &list.subs) {
+        if self.opt.flatten_call_list
+            && let Some(list) = node.as_any().downcast_ref::<IRNodeArray>()
+                && let Some(elements) = self.extract_packed_call_elements(list.inst, &list.subs) {
                     return elements;
                 }
-            }
-        }
         vec![self.print_inline(node)]
     }
 
@@ -638,13 +632,12 @@ impl<'a> Formater<'a> {
             }
 
             for (i, a) in arr.subs.iter().enumerate() {
-                if let (Some(pidx), Some(line)) = (param_rewrite_idx, &param_rewrite_line) {
-                    if i == pidx {
+                if let (Some(pidx), Some(line)) = (param_rewrite_idx, &param_rewrite_line)
+                    && i == pidx {
                         buf.push_str(line);
                         buf.push('\n');
                         continue;
                     }
-                }
                 buf.push_str(&self.child().print(&**a));
                 buf.push('\n');
             }
@@ -690,18 +683,16 @@ impl<'a> Formater<'a> {
                 // `Name.f(args)` parses as an expression in any context
                 // (identifier receiver, see call.rs), so the alias sugar is
                 // context-independent; only alias resolution gates it.
-                if let (CallTarget::Ext(idx), EffectMode::Edit) = (target, effect) {
-                    if let Some(name) = self.resolve_lib_name(idx) {
+                if let (CallTarget::Ext(idx), EffectMode::Edit) = (target, effect)
+                    && let Some(name) = self.resolve_lib_name(idx) {
                         return format!("{}.{}({})", name, self.format_func_sig(&selector), args);
                     }
-                }
-                if short {
-                    if let Some(body) =
+                if short
+                    && let Some(body) =
                         self.render_invoke_short(target, effect, &selector, args)
                     {
                         return body;
                     }
-                }
                 format!(
                     "call {} {}.{}({})",
                     self.format_call_effect(effect),
@@ -1047,14 +1038,13 @@ impl<'a> Formater<'a> {
     /// RET/ERR/AST statement arm so a const renders uniformly (`return MAX`,
     /// not `return 100` next to `let y = MAX`).
     fn const_substituted_text(&self, text: &str) -> String {
-        if let Some(map) = self.opt.map {
-            if let Some(name) = map.get_const_name(text) {
+        if let Some(map) = self.opt.map
+            && let Some(name) = map.get_const_name(text) {
                 if !self.opt.is_const_printed(name) {
                     self.opt.add_pending_const(name.clone());
                 }
                 return name.clone();
             }
-        }
         text.to_owned()
     }
 
@@ -1116,9 +1106,9 @@ impl<'a> Formater<'a> {
     /// form is a statement (no return value), like the local `XOP` path.
     ///
     /// Returns `(value, receiver, index, op)`.
-    fn compound_item_assign_parts<'n>(
-        node: &'n dyn IRNode,
-    ) -> Option<(&'n dyn IRNode, &'n dyn IRNode, &'n dyn IRNode, Bytecode)> {
+    fn compound_item_assign_parts(
+        node: &dyn IRNode,
+    ) -> Option<(&dyn IRNode, &dyn IRNode, &dyn IRNode, Bytecode)> {
         let arr = node.as_any().downcast_ref::<IRNodeArray>()?;
         if arr.inst != Bytecode::IRLIST || arr.subs.len() != 5 {
             return None;
@@ -1140,9 +1130,9 @@ impl<'a> Formater<'a> {
     /// no `XOP` encoding (idx >= 64): `IRLIST[value, IRNodeBytecodes]` whose
     /// raw payload is exactly `GET idx; SWAP; op; PUT idx` (6 bytes) with `op`
     /// in ADD/SUB/MUL/DIV. Returns `(value, slot_idx, op)`.
-    fn compound_local_assign_parts<'n>(
-        node: &'n dyn IRNode,
-    ) -> Option<(&'n dyn IRNode, u8, Bytecode)> {
+    fn compound_local_assign_parts(
+        node: &dyn IRNode,
+    ) -> Option<(&dyn IRNode, u8, Bytecode)> {
         let arr = node.as_any().downcast_ref::<IRNodeArray>()?;
         if arr.inst != Bytecode::IRLIST || arr.subs.len() != 2 {
             return None;
@@ -1185,8 +1175,8 @@ impl<'a> Formater<'a> {
                 _ => None,
             };
         }
-        if let Some(inner) = node.as_any().downcast_ref::<IRNodeParam1Single>() {
-            if inner.inst == TIS {
+        if let Some(inner) = node.as_any().downcast_ref::<IRNodeParam1Single>()
+            && inner.inst == TIS {
                 let target = self.format_is_target(&*inner.subx);
                 if let Some(name) = self.resolve_type_check_name(inner.para) {
                     return Some((target, name.to_string()));
@@ -1194,7 +1184,6 @@ impl<'a> Formater<'a> {
                     return Some((target, format!("{}", inner.para)));
                 }
             }
-        }
         None
     }
 
@@ -1285,7 +1274,7 @@ impl<'a> Formater<'a> {
             ACTVIEW => self.format_action_call(node, &ACTION_VIEW_DEFS),
             ACTION => self.format_action_call(node, &ACTION_DEFS),
             NTCTL => {
-                let expect = NativeCtl::argv_len(node.para).map(|n| n as usize);
+                let expect = NativeCtl::argv_len(node.para);
                 let argv = self.build_call_args(&*node.subx, true, expect);
                 let Ok(ntfn) = NativeCtl::try_from_u8(node.para) else {
                     return format!("__unknown_native_ctl_{}({})", node.para, argv);
@@ -1646,11 +1635,10 @@ impl<'a> Formater<'a> {
                 let prefix = self.line_prefix();
                 if let Some(map) = self.opt.map {
                     for name in pending {
-                        if self.opt.mark_const_printed(name.clone()) {
-                            if let Some(value) = map.get_const_value(&name) {
+                        if self.opt.mark_const_printed(name.clone())
+                            && let Some(value) = map.get_const_value(&name) {
                                 defs.push_str(&format!("{}const {} = {}\n", prefix, name, value));
                             }
-                        }
                     }
                 }
                 format!("{}{}{}", prelude, defs, res)
@@ -1784,7 +1772,7 @@ impl<'a> Formater<'a> {
             let t = substr.trim();
             // Preserve block braces for expression blocks.
             // Stripping `{ ... }` breaks roundtrip for multi-statement blocks
-            // used in inline contexts (e.g. `var x = { print 1; 0 }`).
+            // used in inline contexts (e.g. `var x = { log('t', 1); 0 }`).
             if t.starts_with('{') && t.ends_with('}') && t.len() >= 2 {
                 return t.to_owned();
             }
@@ -1816,7 +1804,7 @@ impl<'a> Formater<'a> {
         let child = self.child();
         let sub = child.print(node);
         let emp = sub.replace(" ", "").replace("\n", "");
-        if emp.len() > 0 {
+        if !emp.is_empty() {
             let mut buf = String::from("\n") + &sub;
             buf += &(String::from("\n") + &self.opt.indent.repeat(self.opt.tab));
             buf

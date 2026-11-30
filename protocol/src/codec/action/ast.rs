@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use base::{Action, ActionRef, AddrOrPtr, BinaryCodecs, CodecRegistry};
 use field::{
-    json_decode_value, json_object_fields, json_split_array, Encode, Reader, Uint1, Uint2,
+    Encode, Reader, Uint1, Uint2, json_decode_value, json_object_fields, json_split_array,
 };
 use sys::Ret;
 
@@ -504,11 +504,7 @@ mod tests {
         let yes = AstSelect::create_by(0, 2, vec![]).unwrap();
         let no = AstSelect::create_by(1, 1, vec![]).unwrap();
         let first = AstIf::create_by(cond.clone(), yes.clone(), no.clone());
-        let changed = AstIf::create_by(
-            AstSelect::create_by(0, 1, vec![]).unwrap(),
-            yes,
-            no,
-        );
+        let changed = AstIf::create_by(AstSelect::create_by(0, 1, vec![]).unwrap(), yes, no);
         let first_desc = (&first as &dyn Action).description();
         let changed_desc = (&changed as &dyn Action).description();
         assert!(first_desc.contains("condition select executes 1..1 of 0 actions"));
@@ -562,12 +558,14 @@ mod tests {
             ActionListW1::from_vec((0..u8::MAX).map(|_| Arc::new(child()) as _).collect()).unwrap();
         assert_eq!(max.length(), u8::MAX as usize);
         assert_eq!(max.size(), max.encode().len());
-        assert!(ActionListW1::from_vec(
-            (0..u8::MAX as usize + 1)
-                .map(|_| Arc::new(child()) as _)
-                .collect()
-        )
-        .is_err());
+        assert!(
+            ActionListW1::from_vec(
+                (0..u8::MAX as usize + 1)
+                    .map(|_| Arc::new(child()) as _)
+                    .collect()
+            )
+            .is_err()
+        );
         let mut list =
             ActionListW1::from_vec((0..u8::MAX).map(|_| Arc::new(child()) as _).collect()).unwrap();
         assert!(list.push(Arc::new(child())).is_err());

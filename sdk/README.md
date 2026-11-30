@@ -267,9 +267,16 @@ build.
 
 ## Testing
 
+The src unit tests run in-repo (`cargo test -p sdk`; the golden seed at
+`tests/golden_seed.json` feeds `build::tests::golden_wire_specs_build`). The
+integration tests (`flow.rs`, `action_descriptions.rs`) live in the carrier
+crate `sdk-tests` of the fullnodetest workspace (`cargo test -p sdk-tests`
+there). The wasm build smoke test runs against the packaged artifact:
+
 ```sh
 cargo test -p sdk
-node ./sdk/tests/raw_build_test.mjs   # after ./sdk/pack.sh
+./pack.sh                                       # in sdk/, then:
+node ../fullnodetest/sdk-tests/scripts/raw_build_test.mjs
 ```
 
 ## Status

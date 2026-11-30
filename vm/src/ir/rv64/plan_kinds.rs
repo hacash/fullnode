@@ -1,6 +1,5 @@
 use super::*;
 
-
 /* ------------------------------------------------------------------ */
 /* Nil-tracking pre-pass (BUG-012).                                    */
 /*                                                                     */
@@ -58,20 +57,23 @@ pub(crate) fn nil_plan(nodes: &[Box<dyn IRNode>], slot: &[SlotTy], has_input: bo
     // Nil until first written; the `data` param slot never is.
     let mut st: Vec<bool> = slot.iter().map(|s| !matches!(s, SlotTy::Input)).collect();
     let n_slots = slot.len();
-    let mut plan = NilPlan { tracked: vec![false; n_slots], occ: HashMap::new(), tag_bytes: false };
+    let mut plan = NilPlan {
+        tracked: vec![false; n_slots],
+        occ: HashMap::new(),
+        tag_bytes: false,
+    };
     if n_slots == 0 {
         return plan;
     }
     // `has_input` only names slot 0 as the param when the kernel takes one
-    if !has_input {
-        if let Some(first) = st.first_mut() {
-            if matches!(slot[0], SlotTy::Input) {
-                *first = false;
-            }
-        }
+    if !has_input
+        && let Some(first) = st.first_mut()
+        && matches!(slot[0], SlotTy::Input)
+    {
+        *first = false;
     }
 
-    fn join(a: &mut Vec<bool>, b: &[bool]) {
+    fn join(a: &mut [bool], b: &[bool]) {
         for (x, y) in a.iter_mut().zip(b.iter()) {
             *x = *x || *y;
         }
@@ -83,7 +85,11 @@ pub(crate) fn nil_plan(nodes: &[Box<dyn IRNode>], slot: &[SlotTy], has_input: bo
     }
     impl<'a> W<'a> {
         fn occ_val(&self, node: &dyn IRNode) -> bool {
-            self.plan.occ.get(&node_addr(node)).map(|o| o.val).unwrap_or(false)
+            self.plan
+                .occ
+                .get(&node_addr(node))
+                .map(|o| o.val)
+                .unwrap_or(false)
         }
         /// may-Nil of an operand subtree: reads the children's recorded
         /// bits (they were walked before the consumer processes them)
@@ -107,7 +113,10 @@ pub(crate) fn nil_plan(nodes: &[Box<dyn IRNode>], slot: &[SlotTy], has_input: bo
                         .as_any()
                         .downcast_ref::<IRNodeArray>()
                         .expect("array shape checked in walk");
-                    arr.subs.last().map(|s| self.expr_may_nil(&**s)).unwrap_or(false)
+                    arr.subs
+                        .last()
+                        .map(|s| self.expr_may_nil(&**s))
+                        .unwrap_or(false)
                 }
                 _ => self.occ_val(node),
             }
@@ -119,7 +128,9 @@ pub(crate) fn nil_plan(nodes: &[Box<dyn IRNode>], slot: &[SlotTy], has_input: bo
                 self.plan.occ.entry(node_addr(node)).or_default().val = v;
                 return;
             }
-            let Ok(op) = Bytecode::try_from_u8(node.bytecode()) else { return };
+            let Ok(op) = Bytecode::try_from_u8(node.bytecode()) else {
+                return;
+            };
             use Bytecode::*;
             match op {
                 PUT => {
@@ -157,7 +168,7 @@ pub(crate) fn nil_plan(nodes: &[Box<dyn IRNode>], slot: &[SlotTy], has_input: bo
                     if node
                         .as_any()
                         .downcast_ref::<IRNodeArray>()
-                        .map(|a| local_compound_assign_parts(&*a).is_some())
+                        .map(|a| local_compound_assign_parts(a).is_some())
                         .unwrap_or(false) =>
                 {
                     let (value, idx, _) = local_compound_assign_parts(node).unwrap();
@@ -287,22 +298,19 @@ pub(crate) fn nil_plan(nodes: &[Box<dyn IRNode>], slot: &[SlotTy], has_input: bo
                     }
                     // value-position blocks pass their LAST sub's value
                     // through (Nil included)
-                    if node.hasretval()
-                        && matches!(op, IRLIST | IRBLOCK | IRBLOCKR)
-                    {
+                    if node.hasretval() && matches!(op, IRLIST | IRBLOCK | IRBLOCKR) {
                         let arr = node.as_any().downcast_ref::<IRNodeArray>().unwrap();
-                        let v = arr
-                            .subs
-                            .last()
-                            .map(|s| self.occ_val(&**s))
-                            .unwrap_or(false);
+                        let v = arr.subs.last().map(|s| self.occ_val(&**s)).unwrap_or(false);
                         self.plan.occ.entry(node_addr(node)).or_default().val = v;
                     }
                 }
             }
         }
     }
-    let mut w = W { slot, plan: &mut plan };
+    let mut w = W {
+        slot,
+        plan: &mut plan,
+    };
     for n in nodes {
         w.walk(&**n, &mut st);
     }
@@ -390,11 +398,11 @@ pub(crate) fn fuse_unwrap(node: &dyn IRNode) -> &dyn IRNode {
             cur = &*w.node;
             continue;
         }
-        if matches!(Bytecode::try_from_u8(cur.bytecode()), Ok(Bytecode::CU64)) {
-            if let Some(c) = cur.as_any().downcast_ref::<IRNodeSingle>() {
-                cur = &*c.subx;
-                continue;
-            }
+        if matches!(Bytecode::try_from_u8(cur.bytecode()), Ok(Bytecode::CU64))
+            && let Some(c) = cur.as_any().downcast_ref::<IRNodeSingle>()
+        {
+            cur = &*c.subx;
+            continue;
         }
         return cur;
     }
@@ -463,7 +471,11 @@ pub(crate) fn fuse_struct_key(node: &dyn IRNode) -> String {
 }
 
 pub(crate) fn fuse_nil_ok(node: &dyn IRNode, nilp: &NilPlan) -> bool {
-    !nilp.occ.get(&node_addr(fuse_unwrap(node))).map(|o| o.val).unwrap_or(false)
+    !nilp
+        .occ
+        .get(&node_addr(fuse_unwrap(node)))
+        .map(|o| o.val)
+        .unwrap_or(false)
 }
 
 /// Try to recognize a byte-assembly group rooted at `node` (an
@@ -476,9 +488,7 @@ pub(crate) fn fuse_recognize_expr(
     let root = fuse_unwrap(node);
     let op = Bytecode::try_from_u8(root.bytecode()).ok()?;
     match op {
-        Bytecode::BOR | Bytecode::BXOR => {
-            fuse_recognize_le_expr(root, slot, nilp)
-        }
+        Bytecode::BOR | Bytecode::BXOR => fuse_recognize_le_expr(root, slot, nilp),
         Bytecode::ADD => fuse_recognize_be(root, slot, nilp),
         _ => None,
     }
@@ -628,7 +638,7 @@ pub(crate) fn fuse_recognize_be(
     if !matches!(n, 2 | 4) {
         return None;
     }
-    let (recv0, idx0, m0) = terms[0];
+    let (recv0, idx0, _m0) = terms[0];
     let rs = fuse_recv_slot(recv0, slot)?;
     if !fuse_nil_ok(recv0, nilp) {
         return None;
@@ -647,8 +657,7 @@ pub(crate) fn fuse_recognize_be(
         }
     }
     // const-index form: every index is a literal
-    let consts: Option<Vec<u64>> =
-        terms.iter().map(|(_, idx, _)| fuse_const(*idx)).collect();
+    let consts: Option<Vec<u64>> = terms.iter().map(|(_, idx, _)| fuse_const(*idx)).collect();
     if let Some(cs) = consts {
         let c0 = cs[0];
         for (k, c) in cs.iter().enumerate() {
@@ -702,7 +711,7 @@ pub(crate) fn fuse_try_chain(
     fn get_put<'a>(
         n: &'a dyn IRNode,
         slot: &[SlotTy],
-        tag: &str,
+        _tag: &str,
     ) -> Option<(usize, &'a dyn IRNode)> {
         let u = fuse_unwrap(n);
         if !matches!(Bytecode::try_from_u8(u.bytecode()), Ok(Bytecode::PUT)) {
@@ -720,38 +729,38 @@ pub(crate) fn fuse_try_chain(
         Some((s, &*p.subx))
     }
     // statement 0: PUT s, byte(recv, c0)
-    let Some((s_slot, v0)) = get_put(&*subs[start], slot, &format!("start{start}")) else {
-        return None;
-    };
+    let (s_slot, v0) = get_put(&*subs[start], slot, &format!("start{start}"))?;
     let Some((recv0, idx0)) = fuse_byte_leaf(v0) else {
-        let u = fuse_unwrap(v0);
+        let _u = fuse_unwrap(v0);
         return None;
     };
-    let Some(rs) = fuse_recv_slot(recv0, slot) else {
-        return None;
-    };
+    let rs = fuse_recv_slot(recv0, slot)?;
     if rs == s_slot {
         return None; // the byte receiver cannot be the accumulator slot itself
     }
     if !fuse_nil_ok(recv0, nilp) || !fuse_nil_ok(idx0, nilp) {
         return None;
     }
-    let Some(c0) = fuse_const(idx0) else {
-        return None;
-    };
+    let c0 = fuse_const(idx0)?;
     // extend: PUT s, BOR(GET s, BSHL(byte(recv, c0+k), 8k)) — both operand orders
     let mut k = 1u64;
     while start + (k as usize) < subs.len() {
         if keep_last && start + (k as usize) + 1 == subs.len() {
             break; // the chain tail must never be the kept value
         }
-        let Some((s2, v)) = get_put(&*subs[start + k as usize], slot, &format!("ext s{start}+{k}")) else {
+        let Some((s2, v)) = get_put(
+            &*subs[start + k as usize],
+            slot,
+            &format!("ext s{start}+{k}"),
+        ) else {
             break;
         };
         if s2 != s_slot {
             break;
         }
-        let Ok(bop) = Bytecode::try_from_u8(fuse_unwrap(v).bytecode()) else { break };
+        let Ok(bop) = Bytecode::try_from_u8(fuse_unwrap(v).bytecode()) else {
+            break;
+        };
         if bop != Bytecode::BOR {
             break;
         }
@@ -810,7 +819,11 @@ pub(crate) fn fuse_try_chain(
     let (_, vtop) = get_put(&*subs[start], slot, "mark")?;
     marks.insert(
         node_addr(fuse_unwrap(vtop)),
-        FuseMark::Root { form: FuseForm::LeChain, c0, n },
+        FuseMark::Root {
+            form: FuseForm::LeChain,
+            c0,
+            n,
+        },
     );
     for j in 1..n as usize {
         // Skip is keyed on the STATEMENT node (post-WRAP) — the node
@@ -854,10 +867,15 @@ pub(crate) fn fuse_scan_node(
         marks.insert(node_addr(u), FuseMark::Root { form, c0, n });
         return; // maximal-root: do not descend into the group
     }
-    let Ok(op) = Bytecode::try_from_u8(u.bytecode()) else { return };
+    let Ok(op) = Bytecode::try_from_u8(u.bytecode()) else {
+        return;
+    };
     // statement arrays carry the keep-last flag (IRLIST/IRBLOCKR keep
     // their tail value; a chain ending there is refused inside the scan)
-    if matches!(op, Bytecode::IRLIST | Bytecode::IRBLOCK | Bytecode::IRBLOCKR) {
+    if matches!(
+        op,
+        Bytecode::IRLIST | Bytecode::IRBLOCK | Bytecode::IRBLOCKR
+    ) {
         let keep = op != Bytecode::IRBLOCK;
         if let Some(arr) = u.as_any().downcast_ref::<IRNodeArray>() {
             // the PACKLIST creation wrapper ([elems…, count, PACKLIST]) has
@@ -884,7 +902,7 @@ pub(crate) fn fuse_scan(nodes: &[Box<dyn IRNode>], slot: &[SlotTy], nilp: &NilPl
     marks
 }
 
-/// Static result type of a node under the pinned subset.
+// Static result type of a node under the pinned subset.
 /* ------------------------------------------------------------------ */
 /* Task 7: the heap face.                                              */
 /*                                                                     */
@@ -941,12 +959,7 @@ pub(crate) fn heap_uint_len(uty: u64) -> Option<usize> {
 /// against `seg_max`). A body without HGROW lowers heap ops against a
 /// length-0 heap (every non-empty access traps 44 at runtime).
 pub(crate) fn heap_plan(nodes: &[Box<dyn IRNode>], seg_max: usize) -> Ret<Option<u8>> {
-    fn walk(
-        node: &dyn IRNode,
-        in_loop: bool,
-        found: &mut Option<u8>,
-        seg_max: usize,
-    ) -> Ret<()> {
+    fn walk(node: &dyn IRNode, in_loop: bool, found: &mut Option<u8>, seg_max: usize) -> Ret<()> {
         if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
             return walk(&*w.node, in_loop, found, seg_max);
         }
@@ -1014,8 +1027,7 @@ pub(crate) fn node_res_ty(node: &dyn IRNode, slot: &[SlotTy]) -> Ret<Ty> {
     if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
         return node_res_ty(&*w.node, slot);
     }
-    let op = Bytecode::try_from_u8(node.bytecode())
-        .map_err(|e| format!("rv64 lower: {e}"))?;
+    let op = Bytecode::try_from_u8(node.bytecode()).map_err(|e| format!("rv64 lower: {e}"))?;
     use Bytecode::*;
     let ty = match op {
         P0 | P1 | P2 | P3 | PU8 | PU16 | PTRUE | PFALSE | PNIL => Ty::Int,
@@ -1039,8 +1051,9 @@ pub(crate) fn node_res_ty(node: &dyn IRNode, slot: &[SlotTy]) -> Ret<Ty> {
                 _ => {
                     return errf!(
                         "rv64 lower: opcode CTO is outside the translatable kernel subset \
-                         (target type id {})", p.para
-                    )
+                         (target type id {})",
+                        p.para
+                    );
                 }
             }
         }
@@ -1115,7 +1128,7 @@ pub(crate) fn node_res_ty(node: &dyn IRNode, slot: &[SlotTy]) -> Ret<Ty> {
                         .map(|t| &*t.subx)
                 });
             match recv
-                .and_then(|r| slot_get_index(r))
+                .and_then(slot_get_index)
                 .and_then(|i| slot.get(i as usize).copied())
             {
                 Some(SlotTy::Map(_)) => Ty::Map,
@@ -1168,11 +1181,12 @@ pub(crate) fn node_res_ty(node: &dyn IRNode, slot: &[SlotTy]) -> Ret<Ty> {
         }
         GET | GET0 | GET1 | GET2 | GET3 => {
             let idx = match op {
-                GET => node
-                    .as_any()
-                    .downcast_ref::<IRNodeParam1>()
-                    .ok_or("rv64 lower: GET node shape unexpected")?
-                    .para,
+                GET => {
+                    node.as_any()
+                        .downcast_ref::<IRNodeParam1>()
+                        .ok_or("rv64 lower: GET node shape unexpected")?
+                        .para
+                }
                 GET0 => 0,
                 GET1 => 1,
                 GET2 => 2,
@@ -1221,7 +1235,7 @@ pub(crate) fn node_res_ty(node: &dyn IRNode, slot: &[SlotTy]) -> Ret<Ty> {
             return errf!(
                 "rv64 lower: opcode {:?} is outside the translatable kernel subset",
                 other
-            )
+            );
         }
     };
     Ok(ty)

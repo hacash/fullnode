@@ -71,24 +71,24 @@ impl ActionDispatcher {
         ctx.exec_from_set(prev);
         let (gas, ret) = res?;
 
-        if from != ExecFrom::Call {
-            if let Some(r) = resolve_transfer_routing(action.as_ref(), ctx)? {
-                if r.authorize {
-                    ctx.vm_call(VmEntry::TransferAuthorize {
-                        owner: r.from,
-                        to: r.to,
-                        action_kind: r.action_kind,
-                        payload: r.asset.clone(),
-                    })?;
-                }
-                if r.receive {
-                    ctx.vm_call(VmEntry::TransferReceive {
-                        from: r.from,
-                        to: r.to,
-                        action_kind: r.action_kind,
-                        payload: r.asset,
-                    })?;
-                }
+        if from != ExecFrom::Call
+            && let Some(r) = resolve_transfer_routing(action.as_ref(), ctx)?
+        {
+            if r.authorize {
+                ctx.vm_call(VmEntry::TransferAuthorize {
+                    owner: r.from,
+                    to: r.to,
+                    action_kind: r.action_kind,
+                    payload: r.asset.clone(),
+                })?;
+            }
+            if r.receive {
+                ctx.vm_call(VmEntry::TransferReceive {
+                    from: r.from,
+                    to: r.to,
+                    action_kind: r.action_kind,
+                    payload: r.asset,
+                })?;
             }
         }
         Ok((gas, ret))

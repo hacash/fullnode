@@ -51,7 +51,14 @@ impl ValueSto {
     }
 
     pub fn settle(&mut self, curhei: u64, gst: &GasExtra) -> VmrtErr {
-        let unit = self.unit(gst)?;
+        self.settle_with_unit(curhei, self.unit(gst)?)
+    }
+
+    /// [`Self::settle`] with the rent unit supplied directly (value byte size
+    /// plus the host's configured base size) — the read-only verdict path
+    /// that must not need a full `GasExtra`. Same burn law: elapsed blocks ×
+    /// unit come off live first, the remainder off recover.
+    pub fn settle_with_unit(&mut self, curhei: u64, unit: u64) -> VmrtErr {
         if unit == 0 {
             self.charge = BlockHeight::from(curhei);
             return Ok(());

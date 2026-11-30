@@ -1,6 +1,7 @@
 //! TEX authorization parsing and review facts. TEX bundles are independent
 //! signed authorizations; this module never accesses an account or private key.
 
+#[allow(unused_imports)]
 use base::ActionCodec;
 use field::{Decode, Encode, FromJSON, ToJSON};
 
@@ -280,35 +281,36 @@ pub fn verify_action(action_hex: &str) -> Result<String, SdkError> {
     // Kind 22 maker bundle or its kind-23 repeat wrapper: both carry the same
     // addr/cells/sign and verify the same maker signature over
     // hash(addr || cells); the wrapper's `times` is not part of the digest.
-    let (action_json, digest) = if let Ok((action, used)) =
-        protocol::action_std::TexCellExecute::decode(&wire)
-    {
-        if used != wire.len() {
+    let (action_json, digest) =
+        if let Ok((action, used)) = protocol::action_std::TexCellExecute::decode(&wire) {
+            if used != wire.len() {
+                return Err(jsonparse::parse_failed(
+                    "trailing bytes after signed TEX action",
+                ));
+            }
+            if action.encode() != wire {
+                return Err(jsonparse::parse_failed(
+                    "signed TEX action is not canonically encoded",
+                ));
+            }
+            (action.to_json(), action.sign_hash().0)
+        } else if let Ok((repeat, used)) = protocol::action_std::TexCellRepeat::decode(&wire) {
+            if used != wire.len() {
+                return Err(jsonparse::parse_failed(
+                    "trailing bytes after signed TEX action",
+                ));
+            }
+            if repeat.encode() != wire {
+                return Err(jsonparse::parse_failed(
+                    "signed TEX action is not canonically encoded",
+                ));
+            }
+            (repeat.to_json(), repeat.sign_hash().0)
+        } else {
             return Err(jsonparse::parse_failed(
-                "trailing bytes after signed TEX action",
+                "signed action is not TEX kind 22/23",
             ));
-        }
-        if action.encode() != wire {
-            return Err(jsonparse::parse_failed(
-                "signed TEX action is not canonically encoded",
-            ));
-        }
-        (action.to_json(), action.sign_hash().0)
-    } else if let Ok((repeat, used)) = protocol::action_std::TexCellRepeat::decode(&wire) {
-        if used != wire.len() {
-            return Err(jsonparse::parse_failed(
-                "trailing bytes after signed TEX action",
-            ));
-        }
-        if repeat.encode() != wire {
-            return Err(jsonparse::parse_failed(
-                "signed TEX action is not canonically encoded",
-            ));
-        }
-        (repeat.to_json(), repeat.sign_hash().0)
-    } else {
-        return Err(jsonparse::parse_failed("signed action is not TEX kind 22/23"));
-    };
+        };
     let fields = jsonparse::object_pairs(&action_json, "signed TEX action")?;
     let address = jsonparse::string_value(
         jsonparse::required(&fields, "addr", "signed TEX action")?,
@@ -358,8 +360,12 @@ pub fn verify_action(action_hex: &str) -> Result<String, SdkError> {
             "TEX action signature is invalid",
         ));
     }
-    Ok(format!("{{\"schema\":\"hacash.tex/verify-result@1\",\"ok\":true,\"address\":{},\"digest\":{},\"authorization\":{}}}",
-        field::json_escape(&auth.address), field::json_escape(&hex::encode(digest)), auth.to_json_string()))
+    Ok(format!(
+        "{{\"schema\":\"hacash.tex/verify-result@1\",\"ok\":true,\"address\":{},\"digest\":{},\"authorization\":{}}}",
+        field::json_escape(&auth.address),
+        field::json_escape(&hex::encode(digest)),
+        auth.to_json_string()
+    ))
 }
 
 /// Wrap an already-signed kind-22 action hex into a kind-23 `TexCellRepeat`
@@ -370,10 +376,12 @@ pub fn verify_action(action_hex: &str) -> Result<String, SdkError> {
 /// ceilings (`from_signed` default) are re-checked here. Returns plain hex,
 /// no `0x` prefix.
 pub fn repeat_of(signed_action_hex: &str, times: u16) -> Result<String, SdkError> {
-    let wire = hex::decode(signed_action_hex.strip_prefix("0x").unwrap_or(signed_action_hex))
-        .map_err(|error| {
-            jsonparse::parse_failed(format!("signed TEX action is not hex: {error}"))
-        })?;
+    let wire = hex::decode(
+        signed_action_hex
+            .strip_prefix("0x")
+            .unwrap_or(signed_action_hex),
+    )
+    .map_err(|error| jsonparse::parse_failed(format!("signed TEX action is not hex: {error}")))?;
     let (action, used) =
         protocol::action_std::TexCellExecute::decode(&wire).map_err(SdkError::from)?;
     if used != wire.len() {
@@ -589,25 +597,21 @@ mod tests {
         let auth = decode_authorization_json(&raw).unwrap();
         let review = inspect(&auth).unwrap();
         assert_eq!(
-            review
-                .payments
-                .iter()
-                .map(|c| c.cellid)
-                .collect::<Vec<_>>(),
+            review.payments.iter().map(|c| c.cellid).collect::<Vec<_>>(),
             vec![29, 31, 33, 35]
         );
         assert_eq!(
-            review
-                .receipts
-                .iter()
-                .map(|c| c.cellid)
-                .collect::<Vec<_>>(),
+            review.receipts.iter().map(|c| c.cellid).collect::<Vec<_>>(),
             vec![30, 32, 34, 36]
         );
         // Payments name the target; nothing may hide the counterparty.
         for pay in &review.payments {
             assert!(pay.description.contains(&target), "{}", pay.description);
-            assert!(pay.description.contains("directly to"), "{}", pay.description);
+            assert!(
+                pay.description.contains("directly to"),
+                "{}",
+                pay.description
+            );
         }
         // Receipts must warn that the source is a transaction signer and
         // render pointer sources as ptr:N.
@@ -826,17 +830,14 @@ fn canonical_cell_json(cell: &protocol::action_std::TexCell) -> String {
             integer(value.amount.uint())
         )
     };
-    let directed = |id: u8,
-                    endpoint_key: &str,
-                    endpoint: &field::AddrOrPtr,
-                    value_key: &str,
-                    value: u64| {
-        format!(
-            "{{\"cellid\":{id},\"{endpoint_key}\":{},\"{value_key}\":{}}}",
-            endpoint.to_json(),
-            integer(value)
-        )
-    };
+    let directed =
+        |id: u8, endpoint_key: &str, endpoint: &field::AddrOrPtr, value_key: &str, value: u64| {
+            format!(
+                "{{\"cellid\":{id},\"{endpoint_key}\":{},\"{value_key}\":{}}}",
+                endpoint.to_json(),
+                integer(value)
+            )
+        };
     let directed_dia = |id: u8,
                         endpoint_key: &str,
                         endpoint: &field::AddrOrPtr,
@@ -879,8 +880,8 @@ fn canonical_cell_json(cell: &protocol::action_std::TexCell) -> String {
         C::CondAssetAtMost { asset: value } => asset(20, value),
         C::CondAssetAtLeast { asset: value } => asset(21, value),
         C::CondAssetEq { asset: value } => asset(22, value),
-        C::CondHeightAtMost { height } => scalar(23, "height", height.uint() as u64),
-        C::CondHeightAtLeast { height } => scalar(24, "height", height.uint() as u64),
+        C::CondHeightAtMost { height } => scalar(23, "height", height.uint()),
+        C::CondHeightAtLeast { height } => scalar(24, "height", height.uint()),
         C::CondChainIdEq { chainid } => scalar(25, "chainid", chainid.uint() as u64),
         C::CondDiaProjectedAtMost { diamond } => scalar(26, "diamond", diamond.uint()),
         C::CondDiaProjectedAtLeast { diamond } => scalar(27, "diamond", diamond.uint()),
@@ -994,10 +995,11 @@ pub fn inspect(authorization: &Authorization) -> Result<Inspection, SdkError> {
                         .map(|(_, v)| v.trim_matches('"'))
                         .unwrap_or("")
                 };
-                let hac_text = |raw: &str| raw
-                    .parse::<u64>()
-                    .map(|zhu| field::Amount::zhu(zhu).to_hac_string())
-                    .unwrap_or_else(|_| raw.to_owned());
+                let hac_text = |raw: &str| {
+                    raw.parse::<u64>()
+                        .map(|zhu| field::Amount::zhu(zhu).to_hac_string())
+                        .unwrap_or_else(|_| raw.to_owned())
+                };
                 match cellid {
                     29 => format!(
                         "Pay {} HAC ({} zhu) directly to {}",
@@ -1109,10 +1111,9 @@ mod tex_repeat_tests {
         .unwrap();
         let bundle_hex = hex::encode(action.encode());
         let repeat_hex = repeat_of(&bundle_hex, 100).unwrap();
-        let (rep, used) = protocol::action_std::TexCellRepeat::decode(
-            &hex::decode(&repeat_hex).unwrap(),
-        )
-        .unwrap();
+        let (rep, used) =
+            protocol::action_std::TexCellRepeat::decode(&hex::decode(&repeat_hex).unwrap())
+                .unwrap();
         assert_eq!(used, repeat_hex.len() / 2);
         assert_eq!(rep.times(), 100);
         assert_eq!(rep.sign_hash(), action.sign_hash());

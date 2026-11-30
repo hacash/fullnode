@@ -119,7 +119,7 @@ fn timestamp_suffix() -> sys::Ret<String> {
         .map_err(|e| sys::Error::fault(format!("system clock pre-epoch: {e}")))?
         .as_secs();
     let days = (secs / 86400) as i64;
-    let rem = (secs % 86400) as u64;
+    let rem = secs % 86400;
     let hour = rem / 3600;
     let minute = (rem % 3600) / 60;
     let second = rem % 60;

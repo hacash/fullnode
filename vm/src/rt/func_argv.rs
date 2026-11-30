@@ -16,7 +16,7 @@ impl FuncArgvTypes {
 
     fn def_size(&self) -> usize {
         let n = bit4r!(self.typnum.uint()) as usize;
-        (n + 1) / 2
+        n.div_ceil(2)
     }
 
     pub fn param_count(&self) -> usize {
@@ -82,7 +82,7 @@ impl FuncArgvTypes {
                 define: vec![],
             });
         }
-        let z = (n + 1) / 2;
+        let z = n.div_ceil(2);
         let mut dfs = vec![0u8; z];
         for (i, ty) in tys.into_iter().enumerate() {
             ty.check_func_argv_type()?;
@@ -115,7 +115,7 @@ impl FuncArgvTypes {
             return Ok(vec![]);
         }
         let mut tys = vec![ValueTy::Nil; n];
-        let z = (n + 1) / 2;
+        let z = n.div_ceil(2);
         if z > self.define.len() {
             return errf!("FuncArgvTypes to bytes conversion error");
         }

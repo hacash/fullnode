@@ -365,6 +365,8 @@ pub(crate) use types_test::*;
 impl<'a> Lower<'a> {
     /// Carries the Nil-tracking plan (the ImcRemap probe must see the same
     /// guard/tag emission shapes as the real lowering).
+    // P1 exception (clippy::too_many_arguments): rv64 emitter hot-path direct-call params (registers/spans/immediates); struct-ifying adds emit-time overhead and widens the change surface
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_mode_arena_nil(
         slot: &'a [SlotTy],
         needs_zero: &'a [bool],
@@ -388,7 +390,13 @@ impl<'a> Lower<'a> {
             mode,
             arena_size,
             8,
-            WebPlan { banked: Vec::new(), homes: Vec::new(), init_zero: Vec::new(), segs_debug: Vec::new(), no_split_debug: Vec::new() },
+            WebPlan {
+                banked: Vec::new(),
+                homes: Vec::new(),
+                init_zero: Vec::new(),
+                segs_debug: Vec::new(),
+                no_split_debug: Vec::new(),
+            },
             None,
             &order,
             nilp,
@@ -514,9 +522,7 @@ impl<'a> Lower<'a> {
                 break;
             }
             let bytes = match lk {
-                ListKind::FrameStatic { n } => {
-                    (*n as usize) * step_of(lists.ew.get(i).copied())
-                }
+                ListKind::FrameStatic { n } => (*n as usize) * step_of(lists.ew.get(i).copied()),
                 ListKind::Growable { .. } => LIST_BLOCK_MAX as usize,
                 _ => continue,
             };
@@ -596,13 +602,14 @@ impl<'a> Lower<'a> {
         //               same D4 audit class as the mul128 routine's save
         //               set; sc1/sc2 stay unsaved — dead at every call
         //               site, the A9 premise)
-        let sqrt_save_off: i32 = if routine_gates.4 || routine_gates.5 || routine_gates.6 || routine_gates.7 {
-            let off = acc;
-            acc += 64;
-            off
-        } else {
-            -1
-        };
+        let sqrt_save_off: i32 =
+            if routine_gates.4 || routine_gates.5 || routine_gates.6 || routine_gates.7 {
+                let off = acc;
+                acc += 64;
+                off
+            } else {
+                -1
+            };
         // task 7: the heap block — the admitted single constant HGROW's
         // `seg × Heap::SEGLEN` bytes, plus the 8-byte grown-flag word in
         // front of it (0 = the heap is empty: the interpreter's heap
@@ -704,21 +711,22 @@ impl<'a> Lower<'a> {
         // [0, seg.end]) while their `Seg.start` is the first event index —
         // match on `g.init && *b == 0` too, otherwise the assertion is blind
         // to every init home.
-        let plan_reg_live: Vec<(u8, usize, usize, bool)> = {
-            let mut v = Vec::new();
-            for (s, hs) in plan.homes.iter().enumerate() {
-                for (b, regs_pair) in hs {
-                    if let Some(sg) = plan.segs_debug.get(s).and_then(|segs| {
-                        segs.iter().find(|g| g.start == *b || (g.init && *b == 0))
-                    }) {
-                        for &r in regs_pair.iter() {
-                            v.push((r, *b, sg.end, sg.init));
+        let plan_reg_live: Vec<(u8, usize, usize, bool)> =
+            {
+                let mut v = Vec::new();
+                for (s, hs) in plan.homes.iter().enumerate() {
+                    for (b, regs_pair) in hs {
+                        if let Some(sg) = plan.segs_debug.get(s).and_then(|segs| {
+                            segs.iter().find(|g| g.start == *b || (g.init && *b == 0))
+                        }) {
+                            for &r in regs_pair.iter() {
+                                v.push((r, *b, sg.end, sg.init));
+                            }
                         }
                     }
                 }
-            }
-            v
-        };
+                v
+            };
 
         Self {
             asm,
@@ -862,8 +870,11 @@ impl<'a> Lower<'a> {
             // Init segments carry the entry zero from the prologue — any
             // overlap kills it.
             for (reg, s0, s1, init) in &self.plan_reg_live {
-                let hit =
-                    if *init { *s0 <= self.web_idx && self.web_idx <= *s1 } else { *s0 < self.web_idx && self.web_idx <= *s1 };
+                let hit = if *init {
+                    *s0 <= self.web_idx && self.web_idx <= *s1
+                } else {
+                    *s0 < self.web_idx && self.web_idx <= *s1
+                };
                 if *reg == r && hit {
                     panic!(
                         "INV pool write clobbers bank home reg={} at stmt {} (seg [{},{}] init={})",
@@ -880,12 +891,12 @@ impl<'a> Lower<'a> {
             // excludes (the mid-expression re-hand would desync the
             // forwarded value from its slot).
             for (pos, loc) in self.vstack.iter().enumerate() {
-                if let VLoc::Ref(rr) = loc {
-                    if *rr == r {
-                        panic!(
-                            "INV push re-hands vreg {r} while a live Ref at pos {pos} still names it"
-                        );
-                    }
+                if let VLoc::Ref(rr) = loc
+                    && *rr == r
+                {
+                    panic!(
+                        "INV push re-hands vreg {r} while a live Ref at pos {pos} still names it"
+                    );
                 }
             }
         }
@@ -906,18 +917,18 @@ impl<'a> Lower<'a> {
             }
         }
         for f in self.fwd_bytes.iter_mut() {
-            if let Some((p, l)) = *f {
-                if p == r || l == r {
-                    *f = None;
-                }
+            if let Some((p, l)) = *f
+                && (p == r || l == r)
+            {
+                *f = None;
             }
         }
         // B9: a re-hand rewrites the register — a live arena-top fact
         // watching it loses its witness (same discipline as fwd_bytes).
-        if let Some((p, l)) = self.cat_top {
-            if p == r || l == r {
-                self.cat_top_kill();
-            }
+        if let Some((p, l)) = self.cat_top
+            && (p == r || l == r)
+        {
+            self.cat_top_kill();
         }
         // C12: a rewritten register invalidates a descriptor watching it
         // (same discipline as fwd_bytes — see `desc_fwd`).
@@ -953,14 +964,14 @@ impl<'a> Lower<'a> {
                 panic!("INV B9 arena-top fact: ptr and len registers coincide (x{p})");
             }
             for (pos, loc) in self.vstack.iter().enumerate() {
-                if let VLoc::Ref(rr) = loc {
-                    if *rr == p || *rr == l {
-                        panic!(
-                            "INV B9 arena-top fact: watched reg x{} still named by a live Ref at pos {}",
-                            if *rr == p { p } else { l },
-                            pos
-                        );
-                    }
+                if let VLoc::Ref(rr) = loc
+                    && (*rr == p || *rr == l)
+                {
+                    panic!(
+                        "INV B9 arena-top fact: watched reg x{} still named by a live Ref at pos {}",
+                        if *rr == p { p } else { l },
+                        pos
+                    );
                 }
             }
         }
@@ -992,14 +1003,17 @@ impl<'a> Lower<'a> {
     /// (bytes forwarding keeps its stricter bottom-pair rule — a
     /// generalization there must re-issue BOTH registers of the pair.)
     pub(crate) fn fwd_reg_reissuable(&self, r: u8) -> bool {
-        self.vregs.iter().take(self.vstack.len() + 1).any(|&v| v == r)
+        self.vregs
+            .iter()
+            .take(self.vstack.len() + 1)
+            .any(|&v| v == r)
     }
 
     pub(crate) fn fwd_enabled(&self) -> bool {
-        if !FWD_ENV_READ.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            if diag_env_enabled("RV64_NO_FWD") {
-                FWD_DISABLED.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
+        if !FWD_ENV_READ.swap(true, std::sync::atomic::Ordering::Relaxed)
+            && diag_env_enabled("RV64_NO_FWD")
+        {
+            FWD_DISABLED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         !FWD_DISABLED.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -1071,7 +1085,10 @@ impl<'a> Lower<'a> {
 
     /// May the value of `node` be Nil at this point (pre-pass verdict)?
     pub(crate) fn nil_val(&self, node: &dyn IRNode) -> bool {
-        self.nil_occ.get(&node_addr(node)).map(|o| o.val).unwrap_or(false)
+        self.nil_occ
+            .get(&node_addr(node))
+            .map(|o| o.val)
+            .unwrap_or(false)
     }
 
     /// Lazily create (or find) the fault thunk for a Nil-guard exit code.
@@ -1097,7 +1114,11 @@ impl<'a> Lower<'a> {
     /// a Root mark without the marked sibling right after it is an
     /// internal inconsistency (plan and the lowering walk the same
     /// sequence order).
-    pub(crate) fn pair_sibling<'s>(&self, subs: &'s [Box<dyn IRNode>], i: usize) -> Option<&'s dyn IRNode> {
+    pub(crate) fn pair_sibling<'s>(
+        &self,
+        subs: &'s [Box<dyn IRNode>],
+        i: usize,
+    ) -> Option<&'s dyn IRNode> {
         let root = fuse_unwrap(&*subs[i]);
         if !self.pair_root.contains_key(&node_addr(root)) {
             return None;
@@ -1247,7 +1268,6 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-
     /// Fault when the tag byte of the value at vstack position `depth`
     /// says Nil.
     pub(crate) fn nil_guard_tag(&mut self, depth: usize, code: u64) {
@@ -1282,13 +1302,13 @@ impl<'a> Lower<'a> {
     /// borrow (no compression at all), and Imc's vregs[0] (x5) sits
     /// outside the window — both keep the dedicated scratch.
     fn guard_scratch(&mut self) -> u8 {
-        if self.vstack.is_empty() && self.asm.rvc {
-            if let Some(&r) = self.vregs.first() {
-                if rvc_win(r) {
-                    self.kill_fwd_reg(r);
-                    return r;
-                }
-            }
+        if self.vstack.is_empty()
+            && self.asm.rvc
+            && let Some(&r) = self.vregs.first()
+            && rvc_win(r)
+        {
+            self.kill_fwd_reg(r);
+            return r;
         }
         self.asm.sc1
     }
@@ -1371,7 +1391,11 @@ impl<'a> Lower<'a> {
                 }
             }
             _ => {
-                let code = if matches!(op, EQ | NEQ | LT | GT | LE | GE) { 90 } else { 71 };
+                let code = if matches!(op, EQ | NEQ | LT | GT | LE | GE) {
+                    90
+                } else {
+                    71
+                };
                 if lx {
                     self.nil_guard_tag(n - 2, code);
                 }
@@ -1493,7 +1517,10 @@ impl<'a> Lower<'a> {
 
     pub(crate) fn slot_offset(&self, idx: u8) -> i32 {
         let off = self.frame_off.get(idx as usize).copied().unwrap_or(-1);
-        assert!(off >= 0, "rv64 lower: local slot {idx} not in the frame plan");
+        assert!(
+            off >= 0,
+            "rv64 lower: local slot {idx} not in the frame plan"
+        );
         off
     }
 
@@ -1599,7 +1626,6 @@ impl<'a> Lower<'a> {
         Some((h[0], h[1]))
     }
 
-
     /// Exit-code-1 trap (assert/abort): inline li+jal, rare enough. Sites
     /// with a fixed 90/71 exit code jump straight to the shared thunks.
     pub(crate) fn trap(&mut self, code: u64) {
@@ -1618,13 +1644,13 @@ impl<'a> Lower<'a> {
         // 8-byte pool literal amortized against 2 saved bytes per site is
         // a wash for ≤0xFFFF constants — HIP5's popcount masks lose money
         // pooling).
-        if v > 0xFFFF {
-            if let Some((b, bl)) = self.pool_base {
-                // little-endian: the load reads a raw 64-bit word
-                let (lbl, off) = self.lit_label_value(&v.to_le_bytes());
-                self.asm.ld_label_off(rd, b, bl, lbl, off);
-                return;
-            }
+        if v > 0xFFFF
+            && let Some((b, bl)) = self.pool_base
+        {
+            // little-endian: the load reads a raw 64-bit word
+            let (lbl, off) = self.lit_label_value(&v.to_le_bytes());
+            self.asm.ld_label_off(rd, b, bl, lbl, off);
+            return;
         }
         self.asm.li(rd, v);
     }
@@ -1670,8 +1696,8 @@ impl<'a> Lower<'a> {
     /// across a join is unsound — a CHOOSE arm re-materializing a
     /// different literal into the same registers would leave the entry
     /// stale on the first arm's path; the entry would need real
-    /// dominance tracking, out of C12's surveyed scope: "生命周期规则照搬
-    /// fwd_bytes（重发号/标签屏障即杀）").
+    /// dominance tracking, out of C12's surveyed scope: "lifecycle rules carry over from
+    /// fwd_bytes verbatim (re-emission renumbering / label barriers kill it)").
     pub(crate) fn eval_lit_bytes_pair(&mut self, data: &[u8]) -> (u8, u8) {
         let lbl = self.lit_label(data);
         if let Some(&(p, l)) = self.desc_fwd.get(&lbl) {
@@ -1762,7 +1788,11 @@ impl<'a> Lower<'a> {
         // growth).
         let pad = if value_entry && self.pool_base.is_some() {
             let aligned = (self.pool_bytes + 7) & !7;
-            if aligned <= 504 { aligned - self.pool_bytes } else { 0 }
+            if aligned <= 504 {
+                aligned - self.pool_bytes
+            } else {
+                0
+            }
         } else {
             0
         };
@@ -1778,7 +1808,6 @@ impl<'a> Lower<'a> {
         self.pool_bytes = off + bytes.len();
         (lbl, off)
     }
-
 
     /// Top of stack: bytes descriptor → copy to output, `a0 = len`, `ret`.
     /// (D1 keeps `ret` everywhere: routine calls link through the

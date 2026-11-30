@@ -19,12 +19,12 @@ include! {"ir_literal.rs"}
 
 #[cfg(feature = "syntax")]
 pub mod syntax;
-#[cfg(feature = "syntax")]
-pub use syntax::Syntax;
 /// P2-D03 T1: re-export the tokenizer's span sidecar type for external
 /// consumers (the `rt` module itself is `pub(crate)`).
 #[cfg(feature = "syntax")]
 pub use crate::rt::TokenSpan;
+#[cfg(feature = "syntax")]
+pub use syntax::{SpliceFn, Syntax};
 
 #[cfg(feature = "syntax")]
 include! {"const_literal.rs"}
@@ -36,9 +36,9 @@ include! {"test.rs"}
 
 pub mod asm;
 pub use asm::{
-    assemble_bytecode, assemble_bytecode_as, assemble_ircode, assemble_ircode_as, decode_bytecode,
-    disassemble_bytecode_asm, disassemble_bytecode_raw, disassemble_ircode_asm,
-    disassemble_ircode_raw, format_bytecode, format_ircode, AsmFormat, DecodedInst,
+    AsmFormat, DecodedInst, assemble_bytecode, assemble_bytecode_as, assemble_ircode,
+    assemble_ircode_as, decode_bytecode, disassemble_bytecode_asm, disassemble_bytecode_raw,
+    disassemble_ircode_asm, disassemble_ircode_raw, format_bytecode, format_ircode,
 };
 
 #[cfg(test)]
@@ -185,6 +185,23 @@ pub fn token_desc_opt(t: Option<&Token>) -> String {
         .unwrap_or_else(|| "end of input".to_string())
 }
 
+/// Source spelling of a token without the quotes [`token_desc`] adds
+/// (T2: rendering scanned declaration tokens for build-tool hints).
+#[cfg(feature = "syntax")]
+pub fn token_text(t: &Token) -> String {
+    match t {
+        Token::Keyword(k) => kw_desc(*k),
+        Token::Operator(o) => o.symbol().to_string(),
+        Token::Partition(c) => c.to_string(),
+        Token::Identifier(s) => s.clone(),
+        Token::Integer(n) => n.to_string(),
+        Token::IntegerWithSuffix(n, k) => format!("{}{}", n, kw_desc(*k)),
+        Token::Character(c) => (*c as char).to_string(),
+        Token::Bytes(b) => format!("0x{}", hex::encode(b)),
+        Token::Address(a) => a.to_readable(),
+    }
+}
+
 /// Source spelling of a keyword for error messages. Symbol-shaped keywords
 /// are table-driven; word-shaped ones derive from the Debug name (compound
 /// words lose the underscore: `CallExt` → `callext`, `Self_` → `self`).
@@ -230,13 +247,13 @@ pub fn lang_to_irnode(langscript: &str) -> Ret<IRNodeArray> {
 #[cfg(feature = "syntax")]
 pub fn lang_to_ircode(langscript: &str) -> Ret<Vec<u8>> {
     let ir = lang_to_irnode(langscript)?;
-    drop_irblock_wrap(ir.serialize())
+    drop_irblock_wrap(ir.serialize()?)
 }
 
 #[cfg(feature = "syntax")]
 pub fn lang_to_ircode_with_sourcemap(langscript: &str) -> Ret<(Vec<u8>, SourceMap)> {
     let (ir, smap) = lang_to_irnode_with_sourcemap(langscript)?;
-    Ok((drop_irblock_wrap(ir.serialize())?, smap))
+    Ok((drop_irblock_wrap(ir.serialize()?)?, smap))
 }
 
 pub fn irnode_to_lang_with_sourcemap(block: IRNodeArray, smap: &SourceMap) -> Ret<String> {
@@ -258,9 +275,19 @@ pub use crate::rt::SourceMap;
 /// functions, slots, consts) for maximum readability; `None` degrades to
 /// structural names. Codec-safe.
 pub fn format_ircode_to_lang(ircode: &[u8], map: Option<&SourceMap>) -> Ret<String> {
+    format_ircode_to_lang_indent(ircode, map, "  ")
+}
+
+/// T5: [`format_ircode_to_lang`] with an explicit indent unit (`fitshc show
+/// --tab` decompiles with tabs; the default remains two spaces).
+pub fn format_ircode_to_lang_indent(
+    ircode: &[u8],
+    map: Option<&SourceMap>,
+    indent: &str,
+) -> Ret<String> {
     let mut seek = 0;
     let block = parse_ir_block(ircode, &mut seek)?;
-    let mut opt = PrintOption::new("  ", 0);
+    let mut opt = PrintOption::new(indent, 0);
     if let Some(map) = map {
         opt.map = Some(map);
         // Named display mode: resolve lib aliases inline (`AMM.swap` instead of
@@ -295,13 +322,13 @@ pub fn format_ircode_to_review(ircode: &[u8]) -> Ret<String> {
     Ok(Formater::new(&opt).print(&block))
 }
 
-pub fn ircode_to_lang_with_sourcemap(ircode: &Vec<u8>, smap: &SourceMap) -> Ret<String> {
+pub fn ircode_to_lang_with_sourcemap(ircode: &[u8], smap: &SourceMap) -> Ret<String> {
     let mut seek = 0;
     let block = parse_ir_block(ircode, &mut seek)?;
     irnode_to_lang_with_sourcemap(block, smap)
 }
 
-pub fn ircode_to_lang(ircode: &Vec<u8>) -> Ret<String> {
+pub fn ircode_to_lang(ircode: &[u8]) -> Ret<String> {
     let mut seek = 0;
     let block = parse_ir_block(ircode, &mut seek)?;
     irnode_to_lang(block)

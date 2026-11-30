@@ -1,0 +1,233 @@
+//! `fitshc call` / `fitshc gas`: one function call in local simulation.
+
+use super::*;
+
+// ---------------------------------------------------------------------------
+// T6: fitshc call / fitshc gas
+// ---------------------------------------------------------------------------
+
+struct CallArgs {
+    file: String,
+    func: String,
+    args: Option<String>,
+    state: Option<String>,
+    deploys: Vec<(String, PathBuf)>,
+    gas_max: Option<u8>,
+    unbounded: bool,
+    messages: Vec<Vec<u8>>,
+    blobs: Vec<Vec<u8>>,
+}
+
+fn parse_call_args(args: &[String], _gas_mode: bool) -> Result<CallArgs, String> {
+    let mut me = CallArgs {
+        file: String::new(),
+        func: String::new(),
+        args: None,
+        state: None,
+        deploys: Vec::new(),
+        gas_max: None,
+        unbounded: false,
+        messages: Vec::new(),
+        blobs: Vec::new(),
+    };
+    let mut pos: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        macro_rules! val {
+            ($what:expr) => {{
+                i += 1;
+                args.get(i)
+                    .cloned()
+                    .ok_or_else(|| format!("missing value for {}", $what))?
+            }};
+        }
+        match a.as_str() {
+            "--args" => me.args = Some(val!("--args")),
+            "--state" => me.state = Some(val!("--state")),
+            "--deploy" => {
+                let v = val!("--deploy");
+                let (name, path) = v
+                    .split_once('=')
+                    .ok_or("--deploy expects Name=file.fitsh or Name=file.code")?;
+                me.deploys
+                    .push((name.trim().to_string(), PathBuf::from(path.trim())));
+            }
+            "--gas-max" => {
+                let v = val!("--gas-max");
+                let n: u8 = v
+                    .parse()
+                    .map_err(|_| format!("--gas-max expects 0..=99, got '{v}'"))?;
+                if n > 99 {
+                    return Err("--gas-max expects 0..=99".to_string());
+                }
+                me.gas_max = Some(n);
+            }
+            "--unbounded" => me.unbounded = true,
+            "--message" => {
+                let v = val!("--message");
+                let hexpart = v.strip_prefix("0x").ok_or("--message expects 0x.. bytes")?;
+                let bytes =
+                    hex::decode(hexpart).map_err(|e| format!("--message hex invalid: {e}"))?;
+                if bytes.is_empty() || bytes.len() > 255 {
+                    return Err("--message carries 1..=255 bytes".to_string());
+                }
+                me.messages.push(bytes);
+            }
+            "--blob" => {
+                let v = val!("--blob");
+                let hexpart = v.strip_prefix("0x").ok_or("--blob expects 0x.. bytes")?;
+                let bytes = hex::decode(hexpart).map_err(|e| format!("--blob hex invalid: {e}"))?;
+                if bytes.len() > 65535 {
+                    return Err("--blob carries at most 65535 bytes".to_string());
+                }
+                me.blobs.push(bytes);
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown flag '{other}' for this command"));
+            }
+            _ => pos.push(a.clone()),
+        }
+        i += 1;
+    }
+    // PLAN T8 positional resolution. Two positionals are `<file> <func>`.
+    // One positional is the file only when it looks like a path; a bare
+    // word is the function name of the [project] main entry
+    // (`fitshc call quote`). None → the entry comes from the toml.
+    match pos.len() {
+        0 => {
+            me.file = fitshcfg::main_from_cwd()?
+                .ok_or_else(|| {
+                    "usage: fitshc call|gas <file.fitsh> <func> [flags] — or a [project] \
+                     main in a fitsh.toml above the cwd"
+                        .to_string()
+                })?
+                .display()
+                .to_string();
+        }
+        1 => {
+            let p = pos.remove(0);
+            if fitshcfg::arg_claims_file(&p) {
+                me.file = p;
+            } else if let Some(m) = fitshcfg::main_from_cwd()? {
+                me.file = m.display().to_string();
+                me.func = p;
+            } else {
+                me.file = p;
+            }
+        }
+        2 => {
+            me.file = pos.remove(0);
+            me.func = pos.remove(0);
+        }
+        _ => {
+            return Err(format!("unexpected extra argument '{}'", pos[2]));
+        }
+    }
+    if me.file.is_empty() || me.func.is_empty() {
+        return Err(
+            "usage: fitshc call|gas <file.fitsh> <func> [flags] — or `fitshc call <func>` \
+             with a [project] main in a fitsh.toml above the cwd"
+                .to_string(),
+        );
+    }
+    if me.gas_max.is_some() && me.unbounded {
+        return Err("--gas-max and --unbounded are mutually exclusive".to_string());
+    }
+    Ok(me)
+}
+
+fn cmd_call_impl(args: &[String], gas_mode: bool) -> Result<(), String> {
+    let cargs = parse_call_args(args, gas_mode)?;
+    let entry = Path::new(&cargs.file);
+    let state_path = resolve_state_arg(entry, &cargs.state, fitshcfg::TomlFlavor::Release)?;
+    let state_text = match &state_path {
+        Some(p) => std::fs::read_to_string(p).map_err(|e| format!("reading {p}: {e}"))?,
+        None => "{}".to_string(),
+    };
+    let prepared = fitshc::callplan::prepare_call(
+        entry,
+        &state_text,
+        &cargs.func,
+        cargs.args.as_deref().unwrap_or(""),
+        &cargs.deploys,
+        cargs.gas_max,
+        cargs.unbounded,
+        &cargs.messages,
+        &cargs.blobs,
+    )?;
+
+    // Chain + prelude (BTP T6): the SAME executor the test track uses —
+    // deploys, balances, storages and advances in source order, one chain.
+    let mut names_map = std::collections::HashMap::new();
+    for (name, addr) in &prepared.state_names {
+        names_map.insert(name.clone(), *addr);
+    }
+    let exec = fitshc::simexec::SimExec::from_state_json(Some(&state_text), &names_map)?;
+    let mut exec = exec;
+    let mut ts = fitshc::plan::DEFAULT_BASE_TIMESTAMP;
+    {
+        fitshc::testrt_front::execute_prelude(
+            &mut exec,
+            &prepared.steps,
+            &prepared.names,
+            &prepared.fee,
+            &mut ts,
+            false,
+        )?;
+    }
+
+    // Driver transaction.
+    let tx = fitshc::txbuild::build_call_tx(
+        &prepared.names,
+        &prepared.by,
+        &[],
+        prepared.gas_max,
+        &prepared.fee,
+        &prepared.messages,
+        &prepared.blobs,
+        &[],
+        &[],
+        &[],
+        prepared.codes.clone(),
+        prepared.addrlist.clone(),
+        fitshc::plan::DEFAULT_BASE_TIMESTAMP + 100,
+    )?;
+    let receipt = fitshc::runner::ExecChain::execute_tx(&mut exec, tx);
+
+    if !receipt.ok {
+        return Err(format!(
+            "call failed: {}",
+            receipt.error.unwrap_or_default()
+        ));
+    }
+    // Output: logs; the fitshc.return topic prints as `return <value>`.
+    for log in &receipt.logs {
+        if let Some(line) = fitshc::callplan::format_driver_log(&log.parts) {
+            println!("{line}");
+        }
+    }
+    if gas_mode {
+        println!(
+            "gas: compute {} resource {} storage {} (total {})",
+            receipt.gas_compute,
+            receipt.gas_resource,
+            receipt.gas_storage,
+            receipt.gas_compute + receipt.gas_resource + receipt.gas_storage
+        );
+    } else {
+        println!(
+            "gas: compute {} resource {} storage {}",
+            receipt.gas_compute, receipt.gas_resource, receipt.gas_storage
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn cmd_call(args: &[String]) -> Result<(), String> {
+    cmd_call_impl(args, false)
+}
+
+pub(super) fn cmd_gas(args: &[String]) -> Result<(), String> {
+    cmd_call_impl(args, true)
+}

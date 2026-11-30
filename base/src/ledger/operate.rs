@@ -190,10 +190,10 @@ pub fn hac_check(ctx: &mut dyn Context, addr: &Address, amt: &Amount) -> Ret<Amo
     check_amount_is_positive(amt)?;
     check_supported_address(addr)?;
     let state = CoreState::wrap(ctx.layer());
-    if let Some(balance) = state.balance(addr)? {
-        if balance.hacash >= *amt {
-            return Ok(balance.hacash);
-        }
+    if let Some(balance) = state.balance(addr)?
+        && balance.hacash >= *amt
+    {
+        return Ok(balance.hacash);
     }
     revertf!(
         "address {} balance is insufficient, at least {}",
@@ -369,12 +369,11 @@ pub fn asset_check(ctx: &mut dyn Context, addr: &Address, asset: &AssetAmt) -> R
     check_asset_nonzero(asset, "check")?;
     check_supported_address(addr)?;
     let state = CoreState::wrap(ctx.layer());
-    if let Some(balance) = state.balance(addr)? {
-        if let Some(old) = balance.asset(asset.serial) {
-            if old >= *asset {
-                return Ok(old);
-            }
-        }
+    if let Some(balance) = state.balance(addr)?
+        && let Some(old) = balance.asset(asset.serial)
+        && old >= *asset
+    {
+        return Ok(old);
     }
     revertf!("address {} asset is insufficient", addr.to_json())
 }

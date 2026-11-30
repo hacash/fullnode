@@ -169,16 +169,14 @@ fn irnode_const_usize(node: &dyn IRNode) -> Option<usize> {
             _ => None,
         };
     }
-    if let Some(param1) = node.as_any().downcast_ref::<IRNodeParam1>() {
-        if param1.inst == PU8 {
+    if let Some(param1) = node.as_any().downcast_ref::<IRNodeParam1>()
+        && param1.inst == PU8 {
             return Some(param1.para as usize);
         }
-    }
-    if let Some(param2) = node.as_any().downcast_ref::<IRNodeParam2>() {
-        if param2.inst == PU16 {
+    if let Some(param2) = node.as_any().downcast_ref::<IRNodeParam2>()
+        && param2.inst == PU16 {
             return Some(u16::from_be_bytes(param2.para) as usize);
         }
-    }
     None
 }
 
@@ -250,7 +248,7 @@ fn parse_ir_node_must(
     }
 
     // parse
-    let irnode: Box<dyn IRNode>;
+    
     // mv sk
     *seek += 1;
 
@@ -352,7 +350,7 @@ fn parse_ir_node_must(
     }
     let hrtv = meta.output == 1;
     // parse
-    irnode = match inst {
+    let irnode: Box<dyn IRNode> = match inst {
         // BYTECODE LIST BLOCK IF WHILE
         IRBYTECODE => {
             let p = itrp2!();

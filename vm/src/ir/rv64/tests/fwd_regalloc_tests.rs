@@ -18,8 +18,8 @@
 /* `RV64_INV_CHECK=1` per the suite's standard commands.                 */
 /* ==================================================================== */
 
-use super::helpers::*;
 use super::super::*;
+use super::helpers::*;
 use crate::calc::decode::{BrKind, RegAluOp};
 use crate::calc::{CalcFnObj, CalcRunLimits};
 
@@ -29,8 +29,8 @@ const MODES: [Rv64Mode; 3] = [Rv64Mode::Im, Rv64Mode::Imc, Rv64Mode::ImcRemap];
 /// assert on the guest exit code).
 fn exec_input(body: &str, input: &[u8], mode: Rv64Mode) -> crate::calc::CalcExec {
     let (ir, _) = compile_with_input(body);
-    let lo = lower_body_mode(&ir, true, mode)
-        .unwrap_or_else(|e| panic!("lower failed ({mode:?}): {e}"));
+    let lo =
+        lower_body_mode(&ir, true, mode).unwrap_or_else(|e| panic!("lower failed ({mode:?}): {e}"));
     let cap = SpaceCap::new(0);
     let container = match mode {
         Rv64Mode::Im => lo.pack_segments(&cap, 64, 5120, 1280),
@@ -44,7 +44,14 @@ fn exec_input(body: &str, input: &[u8], mode: Rv64Mode) -> crate::calc::CalcExec
     }
     .unwrap_or_else(|e| panic!("pack failed: {e}"));
     let fno = CalcFnObj::build_v1(container).unwrap();
-    fno.run(input, CalcRunLimits { cycles: 50_000_000, resource: -1, deadline: None })
+    fno.run(
+        input,
+        CalcRunLimits {
+            cycles: 50_000_000,
+            resource: -1,
+            deadline: None,
+        },
+    )
 }
 
 fn assert_ok(body: &str, input: &[u8], want: u64, tag: &str) {
@@ -108,10 +115,20 @@ fn e9_xop_const_rhs_empty_stack_guard() {
         .iter()
         .filter(|(i, l)| {
             *l == 2
-                && matches!(i, Inst::Branch { kind: BrKind::Eq, rs2: 0, .. })
+                && matches!(
+                    i,
+                    Inst::Branch {
+                        kind: BrKind::Eq,
+                        rs2: 0,
+                        ..
+                    }
+                )
         })
         .count();
-    assert!(two_byte_zero_branches >= 1, "expected a compressed c.beqz guard site");
+    assert!(
+        two_byte_zero_branches >= 1,
+        "expected a compressed c.beqz guard site"
+    );
 }
 
 /// Same guard site, non-empty stack context (`t + x` with both operands
@@ -162,8 +179,8 @@ fn e3_commutative_ops_banked_left() {
     let body3 = head.to_string()
         + "var r = a == b\nvar s = a != b\nvar t = a == a\nreturn ((r as u64) * 100u64 + (s as u64) * 10u64 + (t as u64)) as bytes";
     assert_ok(&body3, &[7, 3, 0], 11, "eq/neq matrix");
-    let body4 = head.to_string()
-        + "var r = a == b\nreturn ((r as u64) * 100u64 + (b as u64)) as bytes";
+    let body4 =
+        head.to_string() + "var r = a == b\nreturn ((r as u64) * 100u64 + (b as u64)) as bytes";
     assert_ok(&body4, &[7, 7, 0], 107, "eq true");
 }
 
@@ -209,7 +226,10 @@ fn e3_structural_swapped_mul_no_mv() {
         }
         _ => false,
     });
-    assert!(hit, "expected a swapped-destination mul with no preceding mv");
+    assert!(
+        hit,
+        "expected a swapped-destination mul with no preceding mv"
+    );
 }
 
 /// SUB keeps the mv: a c.mv into the destination immediately feeding a
@@ -221,8 +241,18 @@ fn e3_structural_sub_keeps_mv() {
     let code = decoded_mode(&body, Rv64Mode::ImcRemap);
     let hit = code.windows(3).any(|w| match (&w[0].0, &w[2].0) {
         (
-            Inst::RegAlu { op: RegAluOp::Add, rd: mrd, rs1: 0, rs2: _ },
-            Inst::RegAlu { op: RegAluOp::Sub, rd, rs1, rs2: _ },
+            Inst::RegAlu {
+                op: RegAluOp::Add,
+                rd: mrd,
+                rs1: 0,
+                rs2: _,
+            },
+            Inst::RegAlu {
+                op: RegAluOp::Sub,
+                rd,
+                rs1,
+                rs2: _,
+            },
         ) => mrd == rd && rd == rs1,
         _ => false,
     });
@@ -264,7 +294,15 @@ fn e2_hit_bodies() -> (String, String) {
 fn e2_frame_lds(body: &str) -> usize {
     decoded_mode(body, Rv64Mode::ImcRemap)
         .iter()
-        .filter(|(i, _)| matches!(i, Inst::Load { op: crate::calc::decode::LoadOp::Ld, .. }))
+        .filter(|(i, _)| {
+            matches!(
+                i,
+                Inst::Load {
+                    op: crate::calc::decode::LoadOp::Ld,
+                    ..
+                }
+            )
+        })
         .count()
 }
 
@@ -282,7 +320,11 @@ fn e2_forwarded_get_at_depth_hits() {
     }
     let la = e2_frame_lds(&body_a);
     let lb = e2_frame_lds(&body_b);
-    assert_eq!(la, lb - 1, "depth-1 forwarded GET must skip exactly one c.ld");
+    assert_eq!(
+        la,
+        lb - 1,
+        "depth-1 forwarded GET must skip exactly one c.ld"
+    );
 }
 
 /// Semantic faces of the hit shape in all three modes: the re-issued
@@ -328,7 +370,11 @@ fn e2_stale_fwd_entries_killed() {
         for mode in MODES {
             let out = run_input_mode(body, &input, mode);
             let want = (5 * 1000 + 5 + b) as u64;
-            assert_eq!(out, want.to_be_bytes().to_vec(), "stale fwd probe mode {mode:?}");
+            assert_eq!(
+                out,
+                want.to_be_bytes().to_vec(),
+                "stale fwd probe mode {mode:?}"
+            );
         }
     }
 }
@@ -346,7 +392,8 @@ fn e2_join_barrier_faces() {
 /// forwarding; the byte-pair rule is untouched) — plain value faces.
 #[test]
 fn e2_u128_and_bytes_slots_unaffected() {
-    let u = "var x = 1u128\nx += byte(data, 0) as u128\nvar y = x * 2u128\nreturn (y as u64) as bytes";
+    let u =
+        "var x = 1u128\nx += byte(data, 0) as u128\nvar y = x * 2u128\nreturn (y as u64) as bytes";
     assert_ok(u, &[5], 12, "u128 slot read after XOP");
     let b = "var s = size(data)\nvar r = 0u64\nvar i = 0u64\nwhile i < s { r += byte(data, i); i += 1 }\nreturn (r as u64) as bytes";
     assert_ok(b, &[1, 2, 3], 6, "bytes-shaped loop reads");

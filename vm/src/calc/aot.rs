@@ -42,12 +42,12 @@
 // Windows the entry point and every helper are declared `extern "sysv64"`
 // so the Rust side matches that convention (Win64 `extern "C"` would not).
 
-use crate::calc::decode::{BitImmOp, BrKind, ImmAluOp, Inst, LoadOp, RegAluOp, ShiftKind, StoreOp, UnAluOp};
-use crate::calc::container::{perm_check, profile_has_hash, CalcContainer, CalcLayout, HALT_STUB};
-use crate::calc::verify::CalcModule;
-use crate::calc::{
-    run_hash, CalcAbort2, HashKind, ECALL_HALT, ECALL_HINT_MAX, ECALL_HINT_MIN,
+use crate::calc::container::{CalcContainer, CalcLayout, HALT_STUB, perm_check, profile_has_hash};
+use crate::calc::decode::{
+    BitImmOp, BrKind, ImmAluOp, Inst, LoadOp, RegAluOp, ShiftKind, StoreOp, UnAluOp,
 };
+use crate::calc::verify::CalcModule;
+use crate::calc::{CalcAbort2, ECALL_HALT, ECALL_HINT_MAX, ECALL_HINT_MIN, HashKind, run_hash};
 
 // Host register numbers (x86-64 encoding order).
 const RAX: u8 = 0;
@@ -76,7 +76,8 @@ impl Code {
         Code { b: Vec::new() }
     }
     fn rex(&mut self, w: bool, r: bool, x: bool, b: bool) {
-        self.b.push(0x40 | ((w as u8) << 3) | ((r as u8) << 2) | ((x as u8) << 1) | b as u8);
+        self.b
+            .push(0x40 | ((w as u8) << 3) | ((r as u8) << 2) | ((x as u8) << 1) | b as u8);
     }
     fn op(&mut self, o: u8) {
         self.b.push(o);
@@ -98,7 +99,8 @@ impl Code {
         self.b.push(((md & 3) << 6) | ((reg & 7) << 3) | (rm & 7));
     }
     fn sib(&mut self, scale: u8, index: u8, base: u8) {
-        self.b.push(((scale & 3) << 6) | ((index & 7) << 3) | (base & 7));
+        self.b
+            .push(((scale & 3) << 6) | ((index & 7) << 3) | (base & 7));
     }
     fn len(&self) -> usize {
         self.b.len()
@@ -363,11 +365,7 @@ pub fn alu_helper_op(op: u64, a: u64, b: u64) -> u64 {
         }
         1 => {
             // Divu
-            if b == 0 {
-                u64::MAX
-            } else {
-                a / b
-            }
+            if b == 0 { u64::MAX } else { a / b }
         }
         2 => {
             // Rem
@@ -381,11 +379,7 @@ pub fn alu_helper_op(op: u64, a: u64, b: u64) -> u64 {
         }
         3 => {
             // Remu
-            if b == 0 {
-                a
-            } else {
-                a % b
-            }
+            if b == 0 { a } else { a % b }
         }
         4 => {
             // Divw
@@ -421,8 +415,8 @@ pub fn alu_helper_op(op: u64, a: u64, b: u64) -> u64 {
         }
         // Zbc carryless multiplies (software loop mirroring interp::clmul128;
         // WEIGHTS.clmul charged either way — see decode::WEIGHTS).
-        8 => clmul128_(a, b) as u64,        // clmul
-        9 => (clmul128_(a, b) >> 64) as u64, // clmulh
+        8 => clmul128_(a, b) as u64,          // clmul
+        9 => (clmul128_(a, b) >> 64) as u64,  // clmulh
         10 => (clmul128_(a, b) >> 63) as u64, // clmulr
         // Zbb unary ops (b ignored) — same helper entry as div/rem so the
         // generated code needs no extra long-lived register.
@@ -668,7 +662,7 @@ impl Drop for AotFunc {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn map_code(bytes: &[u8]) -> Option<(*mut u8, usize)> {
-    let sz = (bytes.len() + 4095) / 4096 * 4096;
+    let sz = bytes.len().div_ceil(4096) * 4096;
     unsafe {
         let p = libc::mmap(
             std::ptr::null_mut(),
@@ -773,8 +767,7 @@ fn map_code(bytes: &[u8]) -> Option<(*mut u8, usize)> {
             flNewProtect: u32,
             lpflOldProtect: *mut u32,
         ) -> i32;
-        fn VirtualFree(lpAddress: *mut core::ffi::c_void, dwSize: usize, dwFreeType: u32)
-            -> i32;
+        fn VirtualFree(lpAddress: *mut core::ffi::c_void, dwSize: usize, dwFreeType: u32) -> i32;
         fn FlushInstructionCache(
             hProcess: *mut core::ffi::c_void,
             lpBaseAddress: *const core::ffi::c_void,
@@ -955,7 +948,11 @@ impl AotFunc {
                 output: None,
                 abort: Some(CalcAbort2::Trap),
                 cycles_used,
-                exit_code: if state.aborted == 4 { state.exit_code } else { 0 },
+                exit_code: if state.aborted == 4 {
+                    state.exit_code
+                } else {
+                    0
+                },
             },
         };
         (out, regs, mem)
@@ -1079,7 +1076,12 @@ pub fn aot_compile(module: &CalcModule) -> Option<AotFunc> {
                     c.op(0xFF);
                     c.modrm(3, 4, RAX); // jmp rax
                 }
-                Inst::Branch { kind, rs1, rs2, target } => {
+                Inst::Branch {
+                    kind,
+                    rs1,
+                    rs2,
+                    target,
+                } => {
                     c.ld_reg(RAX, rs1);
                     c.ld_reg(RCX, rs2);
                     c.cmp_rr(RAX, RCX);
@@ -1189,7 +1191,13 @@ pub fn aot_compile(module: &CalcModule) -> Option<AotFunc> {
                         }
                     }
                 }
-                Inst::ShiftImm { kind, rd, rs1, shamt, word } => {
+                Inst::ShiftImm {
+                    kind,
+                    rd,
+                    rs1,
+                    shamt,
+                    word,
+                } => {
                     if rd != 0 {
                         c.ld_reg(RAX, rs1);
                         let ext = match kind {
@@ -1469,19 +1477,20 @@ pub fn aot_compile(module: &CalcModule) -> Option<AotFunc> {
                 // bswap/popcnt on hosts that have them).
                 Inst::UnAlu { op, rd, rs1 } => {
                     if rd != 0 {
-                        let opid: u64 = 16 + match op {
-                            UnAluOp::Clz => 0,
-                            UnAluOp::Ctz => 1,
-                            UnAluOp::Cpop => 2,
-                            UnAluOp::Sextb => 3,
-                            UnAluOp::Sexth => 4,
-                            UnAluOp::Zexth => 5,
-                            UnAluOp::Orcb => 6,
-                            UnAluOp::Rev8 => 7,
-                            UnAluOp::Clzw => 8,
-                            UnAluOp::Ctzw => 9,
-                            UnAluOp::Cpopw => 10,
-                        };
+                        let opid: u64 = 16
+                            + match op {
+                                UnAluOp::Clz => 0,
+                                UnAluOp::Ctz => 1,
+                                UnAluOp::Cpop => 2,
+                                UnAluOp::Sextb => 3,
+                                UnAluOp::Sexth => 4,
+                                UnAluOp::Zexth => 5,
+                                UnAluOp::Orcb => 6,
+                                UnAluOp::Rev8 => 7,
+                                UnAluOp::Clzw => 8,
+                                UnAluOp::Ctzw => 9,
+                                UnAluOp::Cpopw => 10,
+                            };
                         c.movabs(RDI, opid);
                         c.ld_reg(RSI, rs1);
                         c.op(0xFF);
@@ -1544,8 +1553,13 @@ pub fn aot_compile(module: &CalcModule) -> Option<AotFunc> {
                     c.modrm(3, R13, RCX); // mov rcx, r13
                     c.movabs(
                         RAX,
-                        aot_ecall as extern "sysv64" fn(*const ResolveCtx, *mut u64, *mut u8, *mut AotState) -> u64
-                            as u64,
+                        aot_ecall
+                            as extern "sysv64" fn(
+                                *const ResolveCtx,
+                                *mut u64,
+                                *mut u8,
+                                *mut AotState,
+                            ) -> u64 as *const () as u64,
                     );
                     c.op(0xFF);
                     c.modrm(3, 2, RAX); // call rax
@@ -1652,7 +1666,10 @@ pub fn aot_compile(module: &CalcModule) -> Option<AotFunc> {
         c.patch32(at, rel);
     }
     let entry_blk = module.block_of_inst[module.entry as usize] as usize;
-    c.patch32(fix_entry, block_off[entry_blk] as i32 - (fix_entry as i32 + 4));
+    c.patch32(
+        fix_entry,
+        block_off[entry_blk] as i32 - (fix_entry as i32 + 4),
+    );
 
     // ---- build the resolver context and patch prologue constants BEFORE the
     // single copy (the mapping turns RX and must never be written again).
@@ -1668,20 +1685,21 @@ pub fn aot_compile(module: &CalcModule) -> Option<AotFunc> {
     c.patch64(fix_ctx, ctx.as_ref() as *const ResolveCtx as u64);
     c.patch64(
         fix_resolve,
-        resolve_jalr as extern "sysv64" fn(*const ResolveCtx, u64) -> u64 as u64,
+        resolve_jalr as extern "sysv64" fn(*const ResolveCtx, u64) -> u64 as *const () as u64,
     );
     c.patch64(
         fix_alu,
-        alu_helper as extern "sysv64" fn(u64, u64, u64) -> u64 as u64,
+        alu_helper as extern "sysv64" fn(u64, u64, u64) -> u64 as *const () as u64,
     );
 
     // ---- map RW, one copy, then RX
-    let map = match map_code(&c.b) {
-        Some(m) => m,
-        None => return None,
-    };
+    let map = map_code(&c.b)?;
     ctx.code = map.0 as *const u8;
-    Some(AotFunc { map, len: c.b.len(), ctx })
+    Some(AotFunc {
+        map,
+        len: c.b.len(),
+        ctx,
+    })
 }
 
 /// rax=addr, rcx=end. Traps unless `[addr, end)` has the requested perm.
@@ -1722,7 +1740,8 @@ fn emit_perm_check(c: &mut Code, fixups: &mut Vec<(usize, Fixup)>, write: bool) 
     }
     c.movabs(
         RAX,
-        aot_mem_ok as extern "sysv64" fn(*const ResolveCtx, u64, u64, u64) -> u64 as u64,
+        aot_mem_ok as extern "sysv64" fn(*const ResolveCtx, u64, u64, u64) -> u64 as *const ()
+            as u64,
     );
     c.op(0xFF);
     c.modrm(3, 2, RAX);
@@ -1826,7 +1845,11 @@ mod tests {
 
     impl Asm {
         fn new() -> Self {
-            Asm { off: Vec::new(), bytes: Vec::new(), fixups: Vec::new() }
+            Asm {
+                off: Vec::new(),
+                bytes: Vec::new(),
+                fixups: Vec::new(),
+            }
         }
 
         fn note(&mut self, _halfwords: usize) -> usize {
@@ -1960,14 +1983,7 @@ mod tests {
     }
 
     fn container_for_profile(code: Vec<u8>, profile: u8) -> CalcContainer {
-        CalcContainer::from_code(
-            profile,
-            8,
-            crate::calc::CALC_CODE_BASE as u32,
-            code,
-            64,
-            64,
-        )
+        CalcContainer::from_code(profile, 8, crate::calc::CALC_CODE_BASE as u32, code, 64, 64)
     }
 
     /// [`diff`] under a non-base profile (the fuzz uses it for programs
@@ -1997,14 +2013,9 @@ mod tests {
         diff_container(name, &container_for(code.to_vec()), input, budget)
     }
 
-    fn diff_container(
-        name: &str,
-        c: &CalcContainer,
-        input: &[u8],
-        budget: u64,
-    ) -> (u64, bool) {
-        let module = verify_container(&c)
-            .unwrap_or_else(|e| panic!("{name}: container rejected: {e:?}"));
+    fn diff_container(name: &str, c: &CalcContainer, input: &[u8], budget: u64) -> (u64, bool) {
+        let module =
+            verify_container(&c).unwrap_or_else(|e| panic!("{name}: container rejected: {e:?}"));
         let (ir, iregs, imem, _trace) = interp::run_with_state(&module, &c, input, budget);
         let f = aot_compile(&module)
             .unwrap_or_else(|| panic!("{name}: aot_compile declined a supported module"));
@@ -2120,7 +2131,10 @@ mod tests {
         a.raw(0x0000_0073); // ecall HALT
         let c = container_for(a.finish());
         let module = verify_container(&c).expect("ecall verifies");
-        assert!(aot_compile(&module).is_some(), "HALT ecall must AOT-compile");
+        assert!(
+            aot_compile(&module).is_some(),
+            "HALT ecall must AOT-compile"
+        );
         let (_, ok) = diff("ecall_halt", c.first_rx_data(), &[], 100_000);
         assert!(ok);
     }
@@ -2153,7 +2167,10 @@ mod tests {
             a.ret();
             a.finish()
         });
-        assert!(verify_container(&c0).is_err(), "B encodings rejected on profile 0");
+        assert!(
+            verify_container(&c0).is_err(),
+            "B encodings rejected on profile 0"
+        );
     }
 
     #[test]
@@ -2367,19 +2384,42 @@ mod tests {
             0xFFFF_0000_0000_0001,
         ];
         for v in vals {
-            assert_eq!(unalu_helper_op(0, v), v.leading_zeros() as u64, "clz {v:#x}");
-            assert_eq!(unalu_helper_op(1, v), v.trailing_zeros() as u64, "ctz {v:#x}");
+            assert_eq!(
+                unalu_helper_op(0, v),
+                v.leading_zeros() as u64,
+                "clz {v:#x}"
+            );
+            assert_eq!(
+                unalu_helper_op(1, v),
+                v.trailing_zeros() as u64,
+                "ctz {v:#x}"
+            );
             assert_eq!(unalu_helper_op(2, v), v.count_ones() as u64, "cpop {v:#x}");
             assert_eq!(unalu_helper_op(3, v), v as i8 as i64 as u64, "sextb {v:#x}");
-            assert_eq!(unalu_helper_op(4, v), v as i16 as i64 as u64, "sexth {v:#x}");
+            assert_eq!(
+                unalu_helper_op(4, v),
+                v as i16 as i64 as u64,
+                "sexth {v:#x}"
+            );
             assert_eq!(unalu_helper_op(5, v), v & 0xFFFF, "zexth {v:#x}");
             assert_eq!(unalu_helper_op(7, v), v.swap_bytes(), "rev8 {v:#x}");
-            assert_eq!(unalu_helper_op(8, v), (v as u32).leading_zeros() as u64, "clzw {v:#x}");
-            assert_eq!(unalu_helper_op(9, v), (v as u32).trailing_zeros() as u64, "ctzw {v:#x}");
-            assert_eq!(unalu_helper_op(10, v), (v as u32).count_ones() as u64, "cpopw {v:#x}");
+            assert_eq!(
+                unalu_helper_op(8, v),
+                (v as u32).leading_zeros() as u64,
+                "clzw {v:#x}"
+            );
+            assert_eq!(
+                unalu_helper_op(9, v),
+                (v as u32).trailing_zeros() as u64,
+                "ctzw {v:#x}"
+            );
+            assert_eq!(
+                unalu_helper_op(10, v),
+                (v as u32).count_ones() as u64,
+                "cpopw {v:#x}"
+            );
         }
     }
-
 
     /// One program touching every base instruction class: both engines
     /// must agree on the full stop-state. Stores/loads anchor at `sp` with
@@ -2763,7 +2803,11 @@ mod tests {
         // mulh(3, MIN) = high(3 * -2^63) = high(-1.5*2^64) = -2; +3 -> 1
         assert_eq!(iregs[9], 1, "mulhsu(3, MIN) high = 1");
         // mulh(MIN, MIN) = high(2^126) = 2^62; + MIN -> 2^62 - 2^63
-        assert_eq!(iregs[18], (1u64 << 62).wrapping_sub(1u64 << 63), "mulhsu(MIN, MIN)");
+        assert_eq!(
+            iregs[18],
+            (1u64 << 62).wrapping_sub(1u64 << 63),
+            "mulhsu(MIN, MIN)"
+        );
         let (_, ok) = diff("mulhsu", &code, &[], 100_000);
         assert!(ok);
     }
@@ -2906,13 +2950,34 @@ mod tests {
                 5 => {
                     // base RegAlu table (f7, f3, op)
                     let table: [(u32, u32, u32); 28] = [
-                        (0x00, 0, 0x33), (0x20, 0, 0x33), (0x00, 1, 0x33), (0x00, 2, 0x33),
-                        (0x00, 3, 0x33), (0x00, 4, 0x33), (0x00, 5, 0x33), (0x20, 5, 0x33),
-                        (0x00, 6, 0x33), (0x00, 7, 0x33), (0x01, 0, 0x33), (0x01, 1, 0x33),
-                        (0x01, 2, 0x33), (0x01, 3, 0x33), (0x01, 4, 0x33), (0x01, 5, 0x33),
-                        (0x01, 6, 0x33), (0x01, 7, 0x33), (0x00, 0, 0x3B), (0x20, 0, 0x3B),
-                        (0x00, 1, 0x3B), (0x00, 5, 0x3B), (0x20, 5, 0x3B), (0x01, 0, 0x3B),
-                        (0x01, 4, 0x3B), (0x01, 5, 0x3B), (0x01, 6, 0x3B), (0x01, 7, 0x3B),
+                        (0x00, 0, 0x33),
+                        (0x20, 0, 0x33),
+                        (0x00, 1, 0x33),
+                        (0x00, 2, 0x33),
+                        (0x00, 3, 0x33),
+                        (0x00, 4, 0x33),
+                        (0x00, 5, 0x33),
+                        (0x20, 5, 0x33),
+                        (0x00, 6, 0x33),
+                        (0x00, 7, 0x33),
+                        (0x01, 0, 0x33),
+                        (0x01, 1, 0x33),
+                        (0x01, 2, 0x33),
+                        (0x01, 3, 0x33),
+                        (0x01, 4, 0x33),
+                        (0x01, 5, 0x33),
+                        (0x01, 6, 0x33),
+                        (0x01, 7, 0x33),
+                        (0x00, 0, 0x3B),
+                        (0x20, 0, 0x3B),
+                        (0x00, 1, 0x3B),
+                        (0x00, 5, 0x3B),
+                        (0x20, 5, 0x3B),
+                        (0x01, 0, 0x3B),
+                        (0x01, 4, 0x3B),
+                        (0x01, 5, 0x3B),
+                        (0x01, 6, 0x3B),
+                        (0x01, 7, 0x3B),
                     ];
                     *seed = xs(*seed);
                     let (f7, f3, op) = table[(*seed % 28) as usize];
@@ -2937,7 +3002,11 @@ mod tests {
                     };
                     let op = if word { 0x1B } else { 0x13 };
                     *seed = xs(*seed);
-                    let shamt = if word { (*seed % 32) as u8 } else { (*seed % 64) as u8 };
+                    let shamt = if word {
+                        (*seed % 32) as u8
+                    } else {
+                        (*seed % 64) as u8
+                    };
                     a.sh(f6, f3, rd_of(seed), rr(seed), shamt, op);
                 }
                 7 => {
