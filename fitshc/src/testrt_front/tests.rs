@@ -12,12 +12,12 @@ use super::resolve::{selector_collisions, with_prefix};
 /// entries either could win).
 #[test]
 fn default_by_level2_takes_the_first_world_pass_entry_in_json_order() {
-    use crate::teststate::WorldNameForm;
+    use crate::teststate::WorldAddrForm;
     let anchor = field::Address::from_readable("1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9").unwrap();
-    let world_forms: HashMap<String, WorldNameForm> = [
-        ("wacct", WorldNameForm::Pass("p1".to_string())),
-        ("vault", WorldNameForm::Anchor(anchor)),
-        ("wlate", WorldNameForm::Pass("p2".to_string())),
+    let world_forms: HashMap<String, WorldAddrForm> = [
+        ("wacct", WorldAddrForm::Pass("p1".to_string())),
+        ("vault", WorldAddrForm::Anchor(anchor)),
+        ("wlate", WorldAddrForm::Pass("p2".to_string())),
     ]
     .into_iter()
     .map(|(n, f)| (n.to_string(), f))

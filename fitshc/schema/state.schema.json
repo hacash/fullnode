@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://hacash.fitsh/schema/state.schema.json",
   "title": "fitshc test state.json",
-  "description": "Simulation prelude for `fitshc test` (the new *.test.fitsh track): chain height, author, genesis balances, asset metadata registrations, contract storage writes and world-layer names. Two parsers accept this document and MUST stay in agreement: the world layer `fitshc/src/teststate.rs::parse_state_json` (CLI side, reads everything including `names`) and the chain layer `testkit/src/sim/simchain.rs::parse_state_json` (skips `names` unread). Unknown fields are errors in both, which this schema mirrors with additionalProperties: false. Constraint finer than JSON Schema (duplicate keys are rejected by the position-annotated parser `testkit/src/sim/posjson.rs`, and cross-field checks like issuer resolvability, serial/cap > 0, ticket/name readability) is enforced by the parsers and pinned by the testkit round-trip test (testkit/tests/state_json_roundtrip.rs), not by this file.",
+  "description": "Simulation prelude for `fitshc test` (the new *.test.fitsh track): chain height, author, genesis balances, asset metadata registrations, contract storage writes, the unified world-layer `addr` map and the `const` overrides. Two parsers accept this document and MUST stay in agreement: the world layer `fitshc/src/teststate.rs::parse_state_json` (CLI side, reads everything including `addr` and `const`) and the chain layer `simcore/src/sim/simchain.rs::parse_state_json` (re-exported through the `testkit::sim` shim; skips `addr`/`const` unread — values resolve through the name map the CLI builds). Unknown fields are errors in both, which this schema mirrors with additionalProperties: false. Constraint finer than JSON Schema (duplicate keys are rejected by the position-annotated parser `simcore/src/sim/posjson.rs`, and cross-field checks like issuer resolvability, serial/cap > 0, ticket/name readability) is enforced by the parsers, not by this file.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
@@ -12,11 +12,11 @@
       "minimum": 0
     },
     "author": {
-      "description": "Readable address (base58 text) of the default block author; also the default block-reward recipient. Absent = the all-zero address.",
+      "description": "Default block author: a NAME from the `addr` map (resolved through the run's name table) or a readable address (base58 text); also the default block-reward recipient. Absent = the all-zero address.",
       "type": "string"
     },
     "balances": {
-      "description": "Genesis ledger writes. Keys are account names (resolved through the run's name table: `names` entries, declared accounts, preallocated deploy names, `caller`) or readable addresses.",
+      "description": "Genesis ledger writes. Keys are account names (resolved through the run's name table: `addr` entries, declared accounts, deploy names, `caller`) or readable addresses.",
       "type": "object",
       "additionalProperties": { "$ref": "#/$defs/balanceEntry" }
     },
@@ -36,14 +36,14 @@
         "items": { "$ref": "#/$defs/storageItem" }
       }
     },
-    "names": {
-      "description": "World-layer name base (REFACTOR-LIST section 4.1), consumed in JSON object order by the fitshc world layer. Two entry forms: a readable address string (fixed anchor / display name) or an object with a `pass` field (account derived from the passphrase). The chain-layer parser skips this field unread, so files carrying it are accepted byte-for-byte identically by both.",
+    "addr": {
+      "description": "World-layer name base, UNIFIED (PLAN section value — the old `names` spelling is retired), consumed in JSON object order by the fitshc world layer. Entry forms: a readable address string (non-contract = keyless anchor for balances/author/account; CONTRACT version = a world anchor that ALSO overrides fitsh.toml [addr] for library/inherit and values same-name consts) or an object with a `pass` field (a derivable signable account; preserving JSON object order for the default `by` and rendering). A library/inherit name hitting a pass entry or a non-contract anchor is a non-contract-address error. The chain-layer parser skips this field unread, so files carrying it are accepted byte-for-byte identically by both.",
       "type": "object",
       "additionalProperties": {
         "oneOf": [
           {
             "type": "string",
-            "description": "Readable address anchor."
+            "description": "Readable address anchor (contract-version addresses are also [addr] overrides)."
           },
           {
             "type": "object",
@@ -54,6 +54,17 @@
               "pass": { "type": "string" }
             }
           }
+        ]
+      }
+    },
+    "const": {
+      "description": "Const overrides (PLAN section value, priority level 3 — above fitsh.toml [const], below CLI --const). Every value is literal text through the ONE override grammar: true/false, a decimal integer, a readable address, or 0x-prefixed hex bytes (bare 0x = empty). Native JSON booleans/integers ride the same law via their text form. The chain-layer parser skips this field unread.",
+      "type": "object",
+      "additionalProperties": {
+        "oneOf": [
+          { "type": "string" },
+          { "type": "boolean" },
+          { "type": "integer", "minimum": 0 }
         ]
       }
     }

@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use base::{GasBuckets, IntentScope};
+use field::Address;
 
+use crate::diag::DiagState;
 use crate::rt::{AbstCall, CodeType, EntryKind};
 use crate::value::{ContractAddress, Value};
 
@@ -13,7 +15,11 @@ use crate::value::{ContractAddress, Value};
 pub(crate) mod bench_calc_research;
 #[cfg(test)]
 mod calc_gas_tests;
+#[cfg(test)]
+mod characterization_exit_tests;
 mod deferred;
+#[cfg(test)]
+mod diag_tests;
 mod entry;
 #[cfg(test)]
 mod external_seam_tests;
@@ -64,10 +70,16 @@ struct EntryFrame {
     kind: EntryKind,
     gas_base: GasBuckets,
     call_base: i64,
+    /// Entry target address for the failure-chain hop: the called contract for
+    /// Abst entries, the script address for P2sh, `None` for Main.
+    target: Option<Address>,
 }
 
 pub struct NativeVm {
     runtime: Runtime,
     entries: Vec<EntryFrame>,
     deadline: Option<Instant>,
+    /// Per-instance exit-observation diagnosis (level + capture scratch); default
+    /// `Off`, set once after creation, never touched by consensus paths.
+    diag: DiagState,
 }

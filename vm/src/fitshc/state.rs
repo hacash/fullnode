@@ -138,12 +138,46 @@ pub struct ParseState {
     pub all_source_maps: Vec<(String, Vec<(String, SourceMap)>)>,
 }
 
-/// A `[const]` overlay. Only fixed-length scalars: bool, integer, address.
+/// A const overlay value (PLAN §value): the fixed-length scalars bool /
+/// integer / address plus `bytes`. Every override source (`fitsh.toml
+/// [const]`, `state.json` `const` / `addr` contract entries, CLI
+/// `--const NAME=VAL`) parses its raw text through ONE literal-form
+/// grammar (the `ArgLiteral` / `construct_argv` law) into this shape.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConstOverride {
     Bool(bool),
     Int(u128),
     Address(Address),
+    /// `0x`-prefixed hex (bare `0x` = the empty byte string).
+    Bytes(Vec<u8>),
+}
+
+impl ConstOverride {
+    /// Canonical, hashable byte form (cache keys, lock fingerprints):
+    /// tag byte + payload.
+    pub fn key_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self {
+            ConstOverride::Bool(b) => {
+                out.push(1);
+                out.push(*b as u8);
+            }
+            ConstOverride::Int(n) => {
+                out.push(2);
+                out.extend_from_slice(&n.to_be_bytes());
+            }
+            ConstOverride::Address(a) => {
+                out.push(3);
+                out.extend_from_slice(a.as_bytes());
+            }
+            ConstOverride::Bytes(b) => {
+                out.push(4);
+                out.extend_from_slice(&(b.len() as u64).to_be_bytes());
+                out.extend_from_slice(b);
+            }
+        }
+        out
+    }
 }
 
 /// One top-level `contract` or `lockscript` in a file.

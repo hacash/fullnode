@@ -2,8 +2,7 @@
 //! `SectionRt` model; the driver interface and stage seam are documented in
 //! the parent module).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
 
 use vm::fitshc::call_body::rewrite_asserts;
 use vm::fitshc::collect::scan_unit_functions;
@@ -12,7 +11,11 @@ use vm::ir::{push_addr, push_bytes, push_num};
 use vm::lang::{TokenSpan, Tokenizer};
 use vm::{KwTy, OpTy, Token, Value, ValueTy};
 
-use super::{ConstRt, DeployRt, FragSource, FuncRt, LockscriptAccountRt, SectionRt, StepRt};
+use super::resolve::{collect_main_refs, uses_test_hooks};
+use super::{
+    ConstRt, DeployRt, FuncRt, LockscriptAccountRt, MAIN_LIB_SLOT, SectionLibSlot, SectionRt,
+    StepRt, TEST_LIB_SLOT,
+};
 
 // ---------------------------------------------------------------------------
 // Section parsing (strict closed set; functions via the WP-C scanner)
@@ -206,32 +209,36 @@ fn parse_construct_slot(
 /// hitting one before its `{` has no body.
 fn starts_sibling_decl(t: &Token) -> bool {
     match t {
-        Token::Keyword(KwTy::Deploy | KwTy::Const | KwTy::Function) => true,
+        Token::Keyword(KwTy::Deploy | KwTy::Const | KwTy::Function | KwTy::Include | KwTy::Lib) => {
+            true
+        }
         Token::Identifier(w) => {
             // GP-B1 T2: the declaration set shrank — balance / storage /
             // advance left the area (a function may still be NAMED one of
             // those words; the token after `function` never counts anyway).
-            w == "account" || w == "define" || w == "include"
+            // `include` is a hard keyword (plan §preprocess) and always spliced
+            // away by `include::load_source` before this parser runs.
+            w == "account" || w == "define"
         }
         _ => false,
     }
 }
 
-/// WP2 F2.8: line-space stride between merged include fragments — fragment
-/// line `L` of include #N carries span line `N * STRIDE + L - 1`, disjoint
-/// from the entry file's lines and every other fragment's.
-const FRAG_LINE_STRIDE: u32 = 1_000_000;
-
 /// Parse one debug section body into the [`SectionRt`] model. `line_off`
 /// shifts the tokenizer's body-local line numbers to file-global ones.
 pub(super) fn parse_section_body(
     section: &vm::fitshc::DebugSection,
-    origin: &Path,
     file_label: &str,
+    // IMP-3 (PLAN §value): the EFFECTIVE const override chain (already folded
+    // low → high by [`super::merge_const_overrides`] — fitsh.toml [const] <
+    // state.json `const`/contract-addr anchors < CLI --const). Feeds the
+    // value-less segment consts and replaces written initial values, the
+    // same law the contract-block const rides.
+    const_overrides: &[(String, vm::fitshc::ConstOverride)],
 ) -> Result<SectionRt, String> {
     let sec_name = section.name.as_str();
     let preexpanded = !section.body_tokens.is_empty();
-    let (mut toks, mut spans) = if preexpanded {
+    let (toks, spans) = if preexpanded {
         (section.body_tokens.clone(), section.body_spans.clone())
     } else {
         let line_off = section.body_start_line.saturating_sub(1);
@@ -264,6 +271,7 @@ pub(super) fn parse_section_body(
         name: sec_name.to_string(),
         file_label: file_label.to_string(),
         accounts: Vec::new(),
+        libs: Vec::new(),
         lockscripts: Vec::new(),
         steps: Vec::new(),
         consts: Vec::new(),
@@ -275,146 +283,17 @@ pub(super) fn parse_section_body(
         body_line_off: line_off,
         files: section.files.clone(),
         file_lines: section.file_lines.clone(),
-        frag_sources: Vec::new(),
     };
-    // WP2 F2.8: per-include merge-unique line bases. Fragment line L gets
-    // span line `base + L - 1`; bases advance by FRAG_LINE_STRIDE so they
-    // never collide with the entry file's line space (or another
-    // fragment's). Test sections with a million lines per fragment are not
-    // a shape this DSL supports.
-    let mut next_frag_base: u32 = FRAG_LINE_STRIDE;
-    // §0.3 decision 3: section-level include files already merged into the token
-    // stream (text merge). IA-TESTFR-06: each file merges ONCE — a diamond
-    // (A→B, A→C, B→D, C→D) is legal and the repeat include is a no-op; a
-    // cycle is an error. Only a file on the CURRENT expansion stack is a
-    // true cycle: `included` is the once-only set, `stack` the files being
-    // expanded right now (the entry file sits on it from the start).
-    // The stack rides the merged line spaces: fragment N's tokens carry
-    // lines [base, base + n_lines) (FRAG_LINE_STRIDE bases, §F2.8), so the
-    // cursor's line at an include statement tells which expansions the
-    // stream has returned out of and which to pop.
-    let mut included: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut stack: Vec<(u32, u32, PathBuf)> = vec![(0, FRAG_LINE_STRIDE, origin.to_path_buf())];
+    // Includes never reach this parser: `include "path"` in the declaration
+    // area is spliced by the single loader (`crate::include::load_source`)
+    // BEFORE the vm compile runs (plan §preprocess) — the section's tokens and
+    // `body_text` arrive already merged, with each fragment carrying its own
+    // file id + original line numbers (assert-site lookup goes through
+    // `files` / `file_lines`). A `Token::Keyword(Include)` here is the
+    // un-spliced keyword-misuse shape and answers the closed-set error below
+    // like any other unexpected statement.
     loop {
         c.skip_commas();
-        // §0.3 decision 3: `include "path"` in the declaration area = TEXT MERGE
-        // (close to pure string substitution): the fragment's tokens splice
-        // in at the include point, its productions / functions / macros /
-        // nested includes join THIS section's namespace — collisions are the
-        // ordinary redeclaration errors, there is no module semantics. The
-        // file-level `include` (whole debug sections) stays a separate,
-        // unchanged mechanism.
-        if let Some(Token::Identifier(w)) = c.peek()
-            && w == "include"
-        {
-            let inc_start = c.i;
-            c.next();
-            let line = c.line();
-            let path = match c.next() {
-                Some(Token::Bytes(b)) => String::from_utf8(b.clone())
-                    .map_err(|_| c.err("include path must be valid UTF-8".to_string()))?,
-                other => {
-                    return Err(c.err(format!(
-                        "include expects a \"path\" string, got {}",
-                        token_desc(&other.cloned())
-                    )));
-                }
-            };
-            let inc_path = if Path::new(&path).is_absolute() {
-                PathBuf::from(&path)
-            } else {
-                origin
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join(&path)
-            };
-            let lex = inc_path.components().fold(PathBuf::new(), |mut acc, comp| {
-                match comp {
-                    std::path::Component::ParentDir => {
-                        acc.pop();
-                    }
-                    std::path::Component::CurDir => {}
-                    other => acc.push(other.as_os_str()),
-                }
-                acc
-            });
-            if !lex.exists() {
-                return Err(format!(
-                    "{file_label}: line {}: include file '{path}' not found",
-                    line
-                ));
-            }
-            // IA-TESTFR-06: pop expansions the stream has left — the
-            // include statement's line sits outside their line space.
-            while stack.len() > 1 {
-                let (lo, hi, _) = stack.last().expect("len checked");
-                if line >= *lo && line < *hi {
-                    break;
-                }
-                stack.pop();
-            }
-            // A file on the current stack is a true cycle.
-            if stack.iter().any(|(_, _, p)| *p == lex) {
-                return Err(format!(
-                    "{file_label}: line {}: include cycle through '{path}'",
-                    line
-                ));
-            }
-            // Already merged through another branch (diamond): the
-            // once-per-file text merge makes the repeat a no-op.
-            if !included.insert(lex.clone()) {
-                continue;
-            }
-            let frag_text = std::fs::read_to_string(&lex).map_err(|e| {
-                format!(
-                    "{file_label}: line {}: reading {}: {e}",
-                    line,
-                    lex.display()
-                )
-            })?;
-            let (frag_toks, mut frag_spans): (Vec<Token>, Vec<TokenSpan>) =
-                Tokenizer::new(frag_text.as_bytes())
-                    .parse_with_spans()
-                    .map_err(|e| format!("{file_label}: line {}: include '{path}': {e}", line))?;
-            // WP2 F2.8: shift the fragment's body-local lines into this
-            // include's merge-unique base so they cannot collide with
-            // the entry file's (or another fragment's) line space.
-            let base = next_frag_base;
-            next_frag_base = next_frag_base
-                .checked_add(FRAG_LINE_STRIDE)
-                .ok_or_else(|| format!("{file_label}: line {}: too many includes", line))?;
-            // This expansion's merged line space — the cursor leaving
-            // it pops the frame (IA-TESTFR-06).
-            stack.push((
-                base,
-                base.saturating_add(frag_text.lines().count() as u32),
-                lex.clone(),
-            ));
-            for s in frag_spans.iter_mut() {
-                if s.line != 0 {
-                    s.line = s.line.checked_add(base - 1).ok_or_else(|| {
-                        format!(
-                            "{file_label}: line {}: include '{path}': too many lines",
-                            line
-                        )
-                    })?;
-                }
-            }
-            out.frag_sources.push(FragSource {
-                base,
-                lines: frag_text.lines().map(|l| l.to_string()).collect(),
-                label: path.clone(),
-            });
-            let at = c.i;
-            toks.splice(inc_start..at, frag_toks);
-            spans.splice(inc_start..at, frag_spans);
-            c = Cursor {
-                toks: &toks,
-                spans: &spans,
-                i: inc_start,
-            };
-            continue;
-        }
         match c.peek() {
             None => break,
             Some(Token::Identifier(w)) if w == "account" => {
@@ -546,6 +425,57 @@ pub(super) fn parse_section_body(
                 out.macros.push(MacroDef { name, params, body });
                 out.macro_lines.push(line);
             }
+            // plan §domain-table: `lib <name> = <slot>` — a debug segment's slot
+            // declaration row. The segment top declares the reserved pair
+            // (`lib main = 255`, `lib test = 254`) whenever the section uses
+            // `main.` / `test.`; other names may take user slots 0..=199 or
+            // injected slots 200..=253 (rows are table entries only — call
+            // indexes are fixed at unit projection, not here).
+            Some(Token::Keyword(KwTy::Lib)) => {
+                c.next();
+                let line = c.line();
+                let name = c.eat_identifier("lib name")?;
+                c.eat_keyword(KwTy::Assign)?;
+                let slot = match c.next() {
+                    Some(Token::Integer(n)) => u8::try_from(*n).map_err(|_| {
+                        c.err(format!(
+                            "lib '{name}' slot {n} does not fit u8 (slots are 0..=255)"
+                        ))
+                    })?,
+                    other => {
+                        return Err(c.err(format!(
+                            "lib '{name}' expects an integer slot number, got {}",
+                            token_desc(&other.cloned())
+                        )));
+                    }
+                };
+                // The reserved pair: fixed values, exact. No other name may
+                // take the two injected slots the harness owns.
+                if name == "main" && slot != MAIN_LIB_SLOT {
+                    return Err(c.err(format!(
+                        "lib main must declare slot {MAIN_LIB_SLOT} (got {slot})"
+                    )));
+                }
+                if name == "test" && slot != TEST_LIB_SLOT {
+                    return Err(c.err(format!(
+                        "lib test must declare slot {TEST_LIB_SLOT} (got {slot})"
+                    )));
+                }
+                if name != "main" && name != "test" && slot >= super::INJECTED_SLOT_MIN {
+                    return Err(c.err(format!(
+                        "lib '{name}' cannot take reserved injected slot {slot} (only \
+                         'main' = {} and 'test' = {} bind the injected band)",
+                        super::MAIN_LIB_SLOT,
+                        super::TEST_LIB_SLOT
+                    )));
+                }
+                if out.libs.iter().any(|l| l.name == name) {
+                    return Err(c.err(format!(
+                        "duplicate lib '{name}': each lib name declares once per segment"
+                    )));
+                }
+                out.libs.push(SectionLibSlot { name, slot, line });
+            }
             Some(Token::Keyword(KwTy::Deploy)) => {
                 c.next();
                 let line = c.line();
@@ -656,63 +586,131 @@ pub(super) fn parse_section_body(
                 c.next();
                 let line = c.line();
                 let name = c.eat_identifier("const name")?;
-                c.eat_keyword(KwTy::Assign)?;
-                // REFACTOR-LIST §3.3: a bytes const may derive through `++`
-                // at compile time (`const X = A ++ B`, operands = bytes
-                // literals or earlier const names) — the §3.2.2 "RHS =
-                // compile-time expression" principle landing, not a new
-                // surface. The derived bytes then serve as a deploy map's
-                // construct slot (the const-hoisting form).
-                let first_tok = c.next().cloned();
-                let crt = if matches!(c.peek(), Some(Token::Operator(OpTy::CAT))) {
-                    let first = first_tok
-                        .as_ref()
-                        .expect("a CAT operator always has a left operand");
-                    let mut acc = const_bytes_operand(first, &name, &out.consts, &c)?;
-                    while matches!(c.peek(), Some(Token::Operator(OpTy::CAT))) {
-                        c.next();
-                        let t = c.next().cloned().ok_or_else(|| {
-                            c.err(format!("const '{name}': '++' expects a right operand"))
-                        })?;
-                        acc.extend(const_bytes_operand(&t, &name, &out.consts, &c)?);
-                    }
-                    ConstRt {
-                        name: name.clone(),
-                        node: push_bytes(&acc)
-                            .map_err(|e| c.err(format!("const '{name}': {e}")))?,
-                        value: Value::Bytes(acc),
-                        line,
-                    }
+                // PLAN §value (B2): the optional declared type — `const NAME: u64
+                // = ..` / `const FLAG: bool = true`, syntax parity with the
+                // contract-block const. The resolved value (literal or
+                // chain-fed, IMP-3) must fit the declared family (checked
+                // after it resolves below).
+                let explicit_ty = if matches!(c.peek(), Some(Token::Keyword(KwTy::Colon))) {
+                    c.next();
+                    let ty_token = c.next().cloned();
+                    let Some(ty) = ty_token.as_ref().and_then(section_const_ty) else {
+                        return Err(c.err(format!(
+                            "const '{name}' type invalid (expected \
+                             u8/u16/u32/u64/u128/bytes/address/bool)"
+                        )));
+                    };
+                    Some(ty)
                 } else {
-                    match first_tok {
-                        Some(Token::Address(a)) => ConstRt {
-                            name: name.clone(),
-                            node: push_addr(a),
-                            value: Value::Address(a),
-                            line,
-                        },
-                        Some(Token::Bytes(b)) => ConstRt {
-                            name: name.clone(),
-                            node: push_bytes(&b)
-                                .map_err(|e| c.err(format!("const '{name}': {e}")))?,
-                            value: Value::Bytes(b.clone()),
-                            line,
-                        },
-                        Some(Token::Integer(n)) => ConstRt {
-                            name: name.clone(),
-                            node: push_num(n),
-                            value: integer_value(n),
-                            line,
-                        },
-                        other => {
-                            return Err(c.err(format!(
-                                "const '{name}' expects a compile-time literal (address / \
-                                 bytes / integer), got {}",
-                                token_desc(&other)
-                            )));
+                    None
+                };
+                // PLAN §value (IMP-3): the initial value is OPTIONAL — `const
+                // NAME: ty` takes its value from the SAME folded override
+                // chain as the contract const (source init < fitsh.toml
+                // [const] < state.json `const`/contract-addr anchors < CLI
+                // --const). A written initial value stays the
+                // lowest-priority default: a same-name chain entry replaces
+                // it.
+                let crt = if !matches!(c.peek(), Some(Token::Keyword(KwTy::Assign))) {
+                    // No written value: the folded chain must carry the
+                    // name — otherwise the contract const's directed
+                    // all-sources-empty error names this const.
+                    let Some((_, over)) = const_overrides.iter().find(|(n, _)| n == &name) else {
+                        return Err(c.err(format!(
+                            "const '{name}' has no initial value and no override provides one \
+                             (set [const] {name} = … in fitsh.toml, pass --const {name}=…, \
+                             or add a state.json const/addr entry)"
+                        )));
+                    };
+                    const_override_rt(&name, over, &c, line)?
+                } else {
+                    c.eat_keyword(KwTy::Assign)?;
+                    // REFACTOR-LIST §3.3: a bytes const may derive through `++`
+                    // at compile time (`const X = A ++ B`, operands = bytes
+                    // literals or earlier const names) — the §3.2.2 "RHS =
+                    // compile-time expression" principle landing, not a new
+                    // surface. The derived bytes then serve as a deploy map's
+                    // construct slot (the const-hoisting form).
+                    let first_tok = c.next().cloned();
+                    let lit = if matches!(c.peek(), Some(Token::Operator(OpTy::CAT))) {
+                        let first = first_tok
+                            .as_ref()
+                            .expect("a CAT operator always has a left operand");
+                        let mut acc = const_bytes_operand(first, &name, &out.consts, &c)?;
+                        while matches!(c.peek(), Some(Token::Operator(OpTy::CAT))) {
+                            c.next();
+                            let t = c.next().cloned().ok_or_else(|| {
+                                c.err(format!("const '{name}': '++' expects a right operand"))
+                            })?;
+                            acc.extend(const_bytes_operand(&t, &name, &out.consts, &c)?);
                         }
+                        ConstRt {
+                            name: name.clone(),
+                            node: push_bytes(&acc)
+                                .map_err(|e| c.err(format!("const '{name}': {e}")))?,
+                            value: Value::Bytes(acc),
+                            line,
+                        }
+                    } else {
+                        match first_tok {
+                            Some(Token::Address(a)) => ConstRt {
+                                name: name.clone(),
+                                node: push_addr(a),
+                                value: Value::Address(a),
+                                line,
+                            },
+                            Some(Token::Bytes(b)) => ConstRt {
+                                name: name.clone(),
+                                node: push_bytes(&b)
+                                    .map_err(|e| c.err(format!("const '{name}': {e}")))?,
+                                value: Value::Bytes(b.clone()),
+                                line,
+                            },
+                            Some(Token::Integer(n)) => ConstRt {
+                                name: name.clone(),
+                                node: push_num(n),
+                                value: integer_value(n),
+                                line,
+                            },
+                            // PLAN §value (B2): bool literals join the section const
+                            // surface (`const FLAG: bool = true`).
+                            Some(Token::Keyword(KwTy::True | KwTy::False)) => {
+                                let b = matches!(first_tok, Some(Token::Keyword(KwTy::True)));
+                                ConstRt {
+                                    name: name.clone(),
+                                    node: vm::ir::push_inst(if b {
+                                        vm::Bytecode::PTRUE
+                                    } else {
+                                        vm::Bytecode::PFALSE
+                                    }),
+                                    value: Value::Bool(b),
+                                    line,
+                                }
+                            }
+                            other => {
+                                return Err(c.err(format!(
+                                    "const '{name}' expects a compile-time literal (address / \
+                                 bytes / integer / bool), got {}",
+                                    token_desc(&other)
+                                )));
+                            }
+                        }
+                    };
+                    // PLAN §value: levels 2–4 replace the written level-1 default.
+                    match const_overrides.iter().find(|(n, _)| n == &name) {
+                        Some((_, over)) => const_override_rt(&name, over, &c, line)?,
+                        None => lit,
                     }
                 };
+                if let Some(ty) = explicit_ty {
+                    let fits = value_fits_family(&crt.value, ty);
+                    if !fits {
+                        return Err(c.err(format!(
+                            "const '{name}': value does not fit the declared type {}",
+                            ty.name()
+                        )));
+                    }
+                }
                 out.consts.push(crt);
                 out.decl_order.push(name);
             }
@@ -830,7 +828,7 @@ pub(super) fn parse_section_body(
                 // as the same unexpected-statement error).
                 return Err(c.err(format!(
                     "unexpected {} in test section (the declaration area is the closed \
-                     set account / define / include / deploy / const / function; \
+                     set account / define / include / deploy / const / lib / function; \
                      world writes are the test.* hooks inside the roots)",
                     token_desc(&other)
                 )));
@@ -843,17 +841,21 @@ pub(super) fn parse_section_body(
     // covers bare imports, RHS declarations and include-merged names
     // alike).
     //
-    // REFACTOR §1.A.6: `test` and `main` are reserved harness binding names —
-    // a binding production (account / deploy / const / macro) redeclaring
-    // one is a redeclaration compile error. Function names are unrestricted
-    // (functions and lib bindings answer to different dispatch faces and
-    // never contend for the slot routing).
+    // plan §domain-table: `test` and `main` are the segment's reserved slot-binding
+    // names — accounts, deploys, consts, macros, functions and `lib` rows
+    // alike may not take them (anything that would collide with the slot
+    // lines). Contract blocks are exempt (the reservation is a debug-segment
+    // law; `parse_top.rs` knows no such rule).
     let mut seen: BTreeMap<String, String> = BTreeMap::new();
     let mut claim = |kind: &str, name: &str, line: u32| -> Result<(), String> {
-        if kind != "function" && (name == "test" || name == "main") {
+        // The lib rows ARE the slot declarations — `lib main`/`lib test`
+        // pass through here (their exact slots were validated at parse);
+        // every OTHER kind collides with them.
+        if kind != "lib" && (name == "test" || name == "main") {
             return Err(format!(
-                "line {line}: '{name}' is a reserved harness binding name ({kind} redeclares \
-                 the injected 'test'/'main' lib binding)"
+                "line {line}: '{name}' is a reserved harness slot name ({kind} collides with \
+                 the segment's 'lib main = {MAIN_LIB_SLOT}' / 'lib test = {TEST_LIB_SLOT}' \
+                 declarations)"
             ));
         }
         match seen.entry(name.to_string()) {
@@ -882,11 +884,40 @@ pub(super) fn parse_section_body(
     for cst in &out.consts {
         claim("const", &cst.name, cst.line)?;
     }
+    for l in &out.libs {
+        claim("lib", &l.name, l.line)?;
+    }
     for (m, line) in out.macros.iter().zip(&out.macro_lines) {
         claim("macro", &m.name, *line)?;
     }
     for f in &out.functions {
         claim("function", &f.name, f.line)?;
+    }
+
+    // plan §domain-table: a segment that uses `main.` / `test.` MUST declare the
+    // pair at its top (`lib main = 255`, `lib test = 254`). The scan covers
+    // every function of the segment (roots, main-calls, inline helpers —
+    // the unit scope rides the same set); the missing declaration is a
+    // compile error here, before any unit compiles.
+    let declares_main = out.libs.iter().any(|l| l.is_main());
+    let declares_test = out.libs.iter().any(|l| l.is_test());
+    for f in &out.functions {
+        if !declares_main && !collect_main_refs(&f.body_tokens).is_empty() {
+            return Err(format!(
+                "{file_label}: line {}: function '{}' calls main.<name>(..) but the segment \
+                 never declares 'lib main = {MAIN_LIB_SLOT}' (every debug segment using \
+                 main/test declares the pair at its top)",
+                f.line, f.name
+            ));
+        }
+        if !declares_test && uses_test_hooks(&f.body_tokens) {
+            return Err(format!(
+                "{file_label}: line {}: function '{}' calls test.<hook>(..) but the segment \
+                 never declares 'lib test = {TEST_LIB_SLOT}' (every debug segment using \
+                 main/test declares the pair at its top)",
+                f.line, f.name
+            ));
+        }
     }
     Ok(out)
 }
@@ -894,6 +925,82 @@ pub(super) fn parse_section_body(
 // ---------------------------------------------------------------------------
 // Value helpers (const parsing — natural widths, `push_num` law)
 // ---------------------------------------------------------------------------
+
+/// The declared type of a section `const NAME: <ty> = ..` (PLAN §value, B2):
+/// the same fixed set the contract const accepts.
+fn section_const_ty(token: &Token) -> Option<ValueTy> {
+    match token {
+        Token::Keyword(k) => match k {
+            KwTy::Bool => Some(ValueTy::Bool),
+            KwTy::U8 => Some(ValueTy::U8),
+            KwTy::U16 => Some(ValueTy::U16),
+            KwTy::U32 => Some(ValueTy::U32),
+            KwTy::U64 => Some(ValueTy::U64),
+            KwTy::U128 => Some(ValueTy::U128),
+            KwTy::Bytes => Some(ValueTy::Bytes),
+            KwTy::Address => Some(ValueTy::Address),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The strict segment value-family table (B2's literal law; IMP-3 makes it
+/// uniform for chain-fed values): bool↔bool, integer↔integer, bytes↔bytes,
+/// address↔address. STRICTER than the contract const's generic cast law —
+/// a bool value on a `: u64` const is the directed family error here
+/// (the segment has no cross-family literal folding to keep consistent).
+fn value_fits_family(value: &Value, ty: ValueTy) -> bool {
+    match (value, ty) {
+        (Value::Bool(_), ValueTy::Bool) => true,
+        (
+            Value::U8(_) | Value::U16(_) | Value::U32(_) | Value::U64(_) | Value::U128(_),
+            ValueTy::U8 | ValueTy::U16 | ValueTy::U32 | ValueTy::U64 | ValueTy::U128,
+        ) => true,
+        (Value::Bytes(_), ValueTy::Bytes) => true,
+        (Value::Address(_), ValueTy::Address) => true,
+        _ => false,
+    }
+}
+
+/// IMP-3 (PLAN §value): one folded-chain entry converted into the segment's
+/// `ConstRt` — the SAME node shapes the literal path builds (PTRUE/PFALSE,
+/// `push_num`, `push_addr`, `push_bytes`; mirrors `apply_const_override`'s
+/// cast law in `vm/src/fitshc/parse_top.rs` minus the cast node: the
+/// segment's const table rides natural widths, so `const N: u64` fed 7
+/// carries `U8(7)` — the shape the literal `const N: u64 = 7` builds too).
+/// The declared type family-checks at the arm's single trailing check.
+fn const_override_rt(
+    name: &str,
+    over: &vm::fitshc::ConstOverride,
+    c: &Cursor<'_>,
+    line: u32,
+) -> Result<ConstRt, String> {
+    let value = match over {
+        vm::fitshc::ConstOverride::Bool(b) => Value::Bool(*b),
+        vm::fitshc::ConstOverride::Int(n) => integer_value(*n),
+        vm::fitshc::ConstOverride::Address(a) => Value::Address(*a),
+        vm::fitshc::ConstOverride::Bytes(b) => Value::Bytes(b.clone()),
+    };
+    let node = match over {
+        vm::fitshc::ConstOverride::Bool(b) => vm::ir::push_inst(if *b {
+            vm::Bytecode::PTRUE
+        } else {
+            vm::Bytecode::PFALSE
+        }),
+        vm::fitshc::ConstOverride::Int(n) => push_num(*n),
+        vm::fitshc::ConstOverride::Address(a) => push_addr(*a),
+        vm::fitshc::ConstOverride::Bytes(b) => {
+            push_bytes(b).map_err(|e| c.err(format!("const '{name}': {e}")))?
+        }
+    };
+    Ok(ConstRt {
+        name: name.to_string(),
+        node,
+        value,
+        line,
+    })
+}
 
 /// The `Value` an integer literal compiles to (interpreter const widths:
 /// ≤255 → U8, ≤65535 → U16, ≤u32 → U32, ≤u64 → U64, else U128).

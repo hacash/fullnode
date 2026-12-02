@@ -66,6 +66,12 @@ pub use rt::{LxLg, encode_local_logic_mark};
 #[cfg(feature = "execute")]
 #[allow(dead_code)] // Internal frame API also backs the optional compiler/tooling surface.
 pub(crate) mod frame;
+// Structured exit observation for failed VM entries (plan §4.3–§4.6): per-instance
+// diagnosis level + records, written by the VM and read once by tooling through
+// `base::Vm::take_exit_observation`. Only compiled with `execute`; codec-only
+// builds are untouched.
+#[cfg(feature = "execute")]
+pub mod diag;
 // fitsh language front-end: source parser, formatter/decompiler (IR or
 // bytecode to readable text) and source-map-aware rendering. Codec-safe —
 // the SDK/wasm boundary consumes the decompiler; compiled in codec-only builds.

@@ -6,9 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use field::Address;
-use vm::fitshc::call_body::{
-    CallBodyLib, check_no_returns, compile_call_body_unit_with_macros, rewrite_asserts,
-};
+use vm::fitshc::call_body::{CallBodyLib, compile_call_body_unit_with_macros, rewrite_asserts};
 use vm::fitshc::state::MacroDef;
 use vm::fitshc::{CompiledCode, compile_unit_body};
 use vm::lang::{SpliceFn, TokenSpan};
@@ -20,8 +18,8 @@ use crate::runner::AssertSite;
 use crate::txbuild::{self, Names};
 
 use super::{
-    DeployCounters, DeployRt, FragSource, FuncRt, MainPointRef, Overlay, PlannedRt, PreludeCtx,
-    PreparedDeploy, SectionRt, StepRt, debug_toml, main_slot_address, test_cfg, test_slot_address,
+    DeployCounters, DeployRt, FuncRt, MAIN_LIB_SLOT, MainPointRef, Overlay, PlannedRt, PreludeCtx,
+    PreparedDeploy, SectionRt, StepRt, TEST_LIB_SLOT, debug_toml, test_cfg,
 };
 
 // ---------------------------------------------------------------------------
@@ -63,10 +61,11 @@ fn is_test_open(tokens: &[Token], i: usize) -> bool {
         && matches!(tokens.get(i + 3), Some(Token::Partition('(')))
 }
 
-/// GP-T456 T4: whether the token stream calls any `test.*` hook. A binding
-/// provision, not a legality check — the caller binds the test slot into a
-/// main-call unit so a `test.*` misuse compiles and fails at chain-side
-/// execution (the slot address has no contract there).
+/// Whether the token stream calls any `test.*` hook. plan §domain-table: this is
+/// now the missing-declaration scan's detector — a segment whose functions
+/// call `test.*` must declare `lib test = 254` (the pair law); the old
+/// main-call binding provision is retired (a `test.*` call inside a
+/// main-call unit is the natural `no lib binding 'test'` compile error).
 pub(super) fn uses_test_hooks(tokens: &[Token]) -> bool {
     (0..tokens.len()).any(|i| is_test_open(tokens, i))
 }
@@ -303,9 +302,11 @@ pub(super) fn bare_maincall_calls(tokens: &[Token], maincalls: &BTreeSet<String>
 }
 
 /// Assert line → source site (require-fault rendering, old pinned law).
-/// The section body text is indexed through its file-line offset; lines
-/// inside a merged include fragment resolve through the fragment's own
-/// line table (WP2 F2.8) and report the fragment's path and real line.
+/// Include fragments carry their loader file id in `TokenSpan::file`, so an
+/// assert spliced from a fragment resolves through `files` / `file_lines` to
+/// the fragment's own path and real line (plan §preprocess: one loader, no
+/// shifted line spaces). A span with no file table entry (the section's own
+/// body re-tokenized locally) resolves through the body text + line offset.
 ///
 /// WP2 F2.5: the scan covers every function body of the section (roots,
 /// main-call templates and inline helpers) — a spliced helper's assert now
@@ -315,7 +316,6 @@ pub(super) fn collect_assert_lines<'a>(
     bodies: impl IntoIterator<Item = (&'a [Token], &'a [TokenSpan])>,
     body_text: &str,
     body_line_off: u32,
-    frag_sources: &[FragSource],
     files: &[String],
     file_lines: &[Vec<String>],
 ) -> BTreeMap<u32, AssertSite> {
@@ -339,23 +339,14 @@ pub(super) fn collect_assert_lines<'a>(
                         line: span.line,
                     }
                 } else {
-                    frag_sources
-                        .iter()
-                        .find_map(|frag| {
-                            frag.resolve(span.line).map(|(frag_line, text)| AssertSite {
-                                text: text.trim().to_string(),
-                                file: Some(frag.label.clone()),
-                                line: frag_line,
-                            })
-                        })
-                        .unwrap_or_else(|| AssertSite {
-                            text: lines
-                                .get(span.line.saturating_sub(body_line_off + 1) as usize)
-                                .map(|l| l.trim().to_string())
-                                .unwrap_or_default(),
-                            file: None,
-                            line: span.line,
-                        })
+                    AssertSite {
+                        text: lines
+                            .get(span.line.saturating_sub(body_line_off + 1) as usize)
+                            .map(|l| l.trim().to_string())
+                            .unwrap_or_default(),
+                        file: None,
+                        line: span.line,
+                    }
                 };
                 out.entry(span.line).or_insert(site);
             }
@@ -368,19 +359,23 @@ pub(super) fn collect_assert_lines<'a>(
 // Preparation
 // ---------------------------------------------------------------------------
 
-/// Resolve a deploy's contract source. REFACTOR-LIST §3.2: the fused
-/// form's **stem** (no file extension, may carry a relative directory)
-/// resolves through the by-name fallback `{stem}.fitsh` → `{stem}.code`
-/// (the `resolve_deploy_source` law, reused); a path whose EXACT spelling
-/// exists on disk (the `--deploy Name=path` extras' old law, extension
-/// included) wins before the stem fallback. No source at all falls back
-/// to sibling `<name>.fitsh`, else `<name>.code`.
+/// Resolve a deploy's contract source — the FULL PLAN §deploy-and-world order
+/// (high → low):
+/// 1. explicit `src` in the deploy statement (exact existing spelling
+///    first — the `--deploy Name=path` extras' old law — then the
+///    `{stem}.fitsh` → `{stem}.code` fallback);
+/// 2. a same-file contract block of the ENTRY file (`entry` + `entry_
+///    contracts`);
+/// 3. the fitsh.toml `[src]` table (`src_map`);
+/// 4. the same-directory `<name>.fitsh`, else `<name>.code`.
 fn resolve_deploy_path_rt(
     name: &str,
     lib_path: Option<&str>,
     dir: &Path,
     line: u32,
     src_map: &BTreeMap<String, PathBuf>,
+    entry: Option<&Path>,
+    entry_contracts: &[String],
 ) -> Result<PathBuf, String> {
     if let Some(p) = lib_path {
         // The stem may carry a relative directory; an absolute stem lands
@@ -411,6 +406,14 @@ fn resolve_deploy_path_rt(
             base.display()
         ));
     }
+    // F8.11 (the old track's law, kept at priority 2): a deploy named after
+    // a contract block of the ENTRY file deploys the entry file itself,
+    // before `[src]` and the sibling fallback.
+    if let Some(entry) = entry
+        && entry_contracts.iter().any(|c| c == name)
+    {
+        return Ok(entry.to_path_buf());
+    }
     if let Some(p) = src_map.get(name)
         && p.exists()
     {
@@ -424,7 +427,6 @@ fn resolve_deploy_path_rt(
     if code.exists() {
         return Ok(code);
     }
-    // F8.11: same-file deploy is checked before this error (see `plan_one`).
     Err(format!(
         "line {line}: deploy '{name}': no same-file contract, no '{}/{name}.fitsh' and no '{name}.code'",
         dir.display()
@@ -439,19 +441,21 @@ fn resolve_deploy_path_rt(
 // ---------------------------------------------------------------------------
 
 impl PreludeCtx {
-    /// Build the context over the world-layer base (state.json `names`,
+    /// Build the context over the world-layer base (state.json `addr`,
     /// JSON order — REFACTOR-LIST §4.2: pass entries → accounts, fixed
     /// anchors by address version).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         entry: &Path,
         entry_contracts: &[String],
-        world_names: &[crate::teststate::WorldNameEntry],
+        world_names: &[crate::teststate::WorldAddrEntry],
         debug_mode: bool,
         assert_lines: bool,
         require_as_assert: bool,
         overlay: Overlay,
         dedupe_deploys: bool,
+        addr_cli: BTreeMap<String, Address>,
+        consts: Vec<(String, vm::fitshc::ConstOverride)>,
     ) -> Result<Self, String> {
         let dir = entry
             .parent()
@@ -460,7 +464,7 @@ impl PreludeCtx {
         let toml = overlay.toml(entry)?;
         let mut names =
             Names::with_caller().map_err(|e| with_prefix(&entry.display().to_string(), e))?;
-        let world_forms: HashMap<String, crate::teststate::WorldNameForm> = world_names
+        let world_forms: HashMap<String, crate::teststate::WorldAddrForm> = world_names
             .iter()
             .map(|w| (w.name.clone(), w.form.clone()))
             .collect();
@@ -468,21 +472,21 @@ impl PreludeCtx {
         for w in world_names {
             let line = w.line as u32;
             match &w.form {
-                crate::teststate::WorldNameForm::Pass(pass) => {
+                crate::teststate::WorldAddrForm::Pass(pass) => {
                     names
                         .add_account(&w.name, pass.as_bytes().to_vec(), line)
                         .map_err(|e| {
-                            format!("{}: state.json names.{}: {e}", entry.display(), w.name)
+                            format!("{}: state.json addr.{}: {e}", entry.display(), w.name)
                         })?;
                 }
-                crate::teststate::WorldNameForm::Anchor(addr) => {
+                crate::teststate::WorldAddrForm::Anchor(addr) => {
                     if vm::ContractAddress::from_addr(*addr).is_ok() {
                         names.set_contract(&w.name, *addr, line).map_err(|e| {
-                            format!("{}: state.json names.{}: {e}", entry.display(), w.name)
+                            format!("{}: state.json addr.{}: {e}", entry.display(), w.name)
                         })?;
                     } else {
                         names.add_passless(&w.name, *addr, line).map_err(|e| {
-                            format!("{}: state.json names.{}: {e}", entry.display(), w.name)
+                            format!("{}: state.json addr.{}: {e}", entry.display(), w.name)
                         })?;
                     }
                 }
@@ -497,6 +501,9 @@ impl PreludeCtx {
             require_as_assert,
             src_map: toml.src.clone(),
             addr_fallback: toml.addr.clone(),
+            addr_cli,
+            runtime_bound: BTreeSet::new(),
+            consts,
             overlay,
             names,
             contract_order: Vec::new(),
@@ -521,7 +528,7 @@ impl PreludeCtx {
     /// layer's first passphrase entry → ③ the system `caller`).
     pub(super) fn section_default_by(
         accounts: &[(String, Option<Vec<u8>>, u32)],
-        world_forms: &HashMap<String, crate::teststate::WorldNameForm>,
+        world_forms: &HashMap<String, crate::teststate::WorldAddrForm>,
         world_order: &[String],
     ) -> String {
         accounts
@@ -530,7 +537,7 @@ impl PreludeCtx {
                 pass.is_some()
                     || matches!(
                         world_forms.get(name.as_str()),
-                        Some(crate::teststate::WorldNameForm::Pass(_))
+                        Some(crate::teststate::WorldAddrForm::Pass(_))
                     )
             })
             .map(|(name, _, _)| name.clone())
@@ -543,7 +550,7 @@ impl PreludeCtx {
                     .find(|n| {
                         matches!(
                             world_forms.get(n.as_str()),
-                            Some(crate::teststate::WorldNameForm::Pass(_))
+                            Some(crate::teststate::WorldAddrForm::Pass(_))
                         )
                     })
                     .cloned()
@@ -621,6 +628,7 @@ impl PreludeCtx {
             self.names
                 .set_contract(&ls.name, addr, ls.line)
                 .map_err(|e| with_prefix(file, e))?;
+            self.runtime_bound.insert(ls.name.clone());
             if !self.contract_order.iter().any(|n| n == &ls.name) {
                 self.contract_order.push(ls.name.clone());
             }
@@ -689,12 +697,11 @@ impl PreludeCtx {
     }
 
     /// Resolve one unresolved bare-name dependency (`inherit [n]` /
-    /// `library [n]` placeholder): a planned deploy reuses its address, a
-    /// contract-table binding (prior deploy, or a contract-version
-    /// world-layer name from state.json) answers as-is, anything else is an
-    /// implicit sibling deploy/load planned under the referencing deploy's
-    /// deployer — its transaction precedes the contract that links it (the
-    /// chain's link check; the frozen track's implicit-plan law).
+    /// `library [n]` placeholder). Delegates rungs 1–5 to
+    /// [`resolve_addr_chain`] (shared with the runtime `test.deploy` /
+    /// `test.update` backfill), then falls back to an implicit sibling
+    /// deploy/load planned under the referencing deploy's deployer (its
+    /// transaction precedes the contract that links it).
     fn resolve_dep(
         &mut self,
         name: &str,
@@ -702,14 +709,22 @@ impl PreludeCtx {
         line: u32,
         depth: u32,
     ) -> Result<Address, String> {
-        if let Some(prev) = self.planned.get(name) {
-            return Ok(prev.addr);
-        }
-        if let Some(addr) = self.names.contracts.get(name) {
-            return Ok(*addr);
-        }
-        if let Some(addr) = self.addr_fallback.get(name) {
-            return Ok(*addr);
+        let this_run = self.planned.get(name).map(|p| p.addr).or_else(|| {
+            self.runtime_bound
+                .contains(name)
+                .then(|| self.names.contracts.get(name).copied())
+                .flatten()
+        });
+        let prefix = format!("line {line}: ");
+        if let Some(addr) = resolve_addr_chain(
+            name,
+            this_run,
+            &self.addr_cli,
+            &self.world_forms,
+            &self.addr_fallback,
+            &prefix,
+        )? {
+            return Ok(addr);
         }
         self.plan_one(
             name.to_string(),
@@ -755,15 +770,18 @@ impl PreludeCtx {
                 ));
             }
         };
-        // F8.11 (the old track's `resolve_deploy_path` law): an explicit
-        // source wins (stem fallback, exact path first); otherwise a deploy
-        // named after a contract block of the ENTRY file deploys the entry
-        // file itself, before the sibling fallback.
-        let path = if lib_path.is_none() && self.entry_contracts.iter().any(|c| c == &name) {
-            self.entry.to_path_buf()
-        } else {
-            resolve_deploy_path_rt(&name, lib_path.as_deref(), &self.dir, line, &self.src_map)?
-        };
+        // F8.11 (the old track's `resolve_deploy_path` law) folded into the
+        // full PLAN §deploy-and-world order: explicit src > same-file contract >
+        // `[src]` > sibling `<name>.fitsh` / `<name>.code`.
+        let path = resolve_deploy_path_rt(
+            &name,
+            lib_path.as_deref(),
+            &self.dir,
+            line,
+            &self.src_map,
+            Some(&self.entry),
+            &self.entry_contracts,
+        )?;
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_string())
@@ -803,6 +821,7 @@ impl PreludeCtx {
         self.names
             .override_contract(&name, addr, line)
             .map_err(|e| format!("line {line}: {e}"))?;
+        self.runtime_bound.insert(name.clone());
         self.contract_order.push(name.clone());
         let prepared = PreparedDeploy {
             name: name.clone(),
@@ -813,6 +832,7 @@ impl PreludeCtx {
             nonce,
             sto,
             code,
+            source_path: (ext != "code").then_some(path),
             line,
         };
         self.planned.insert(
@@ -853,7 +873,13 @@ impl PreludeCtx {
         let source = std::fs::read_to_string(path)
             .map_err(|e| format!("line {line}: reading {}: {e}", path.display()))?;
         let toml = self.overlay.toml(path)?;
-        let cfg = test_cfg(&toml, debug_mode, assert_lines, require_as_assert)?;
+        let cfg = test_cfg(
+            &toml,
+            debug_mode,
+            assert_lines,
+            require_as_assert,
+            self.consts.clone(),
+        )?;
         // BUILD-TEST-PLAN T7 (§10.9): memoized compile — the same source
         // with the same flags and address overrides compiles once.
         let tc1 =
@@ -997,22 +1023,100 @@ pub(crate) fn resolve_deploy_source_in(
     resolve_deploy_source(name, dir)
 }
 
+/// Unified address-resolution priority chain (PLAN §value / §deploy-and-world),
+/// high → low — shared by BOTH the prepare phase (`PreludeCtx::resolve_dep`)
+/// and the runtime `test.deploy` / `test.update` backfill
+/// (`compile_deploy_source`):
+///
+/// 1. `this_run_addr` — a deploy or binding produced THIS RUN (explicit or
+///    implicit prelude deploy, prelude lockscript, or earlier successful
+///    runtime `test.deploy` in this root); an actual deploy ALWAYS beats
+///    every configured or pinned address;
+/// 2. `addr_cli` — CLI `--addr` pin (priority level 4);
+/// 3. `world_forms` — `state.json addr` entry (priority level 3): a
+///    CONTRACT-version anchor resolves; a `{"pass": ..}` account or a
+///    NON-contract anchor is a directed non-contract-address error (never
+///    falls through to `[addr]` or an implicit/fresh-counter deploy);
+/// 4. `addr_toml` — `fitsh.toml [addr]` (priority level 2).
+///
+/// Returns `Ok(Some(addr))` when one of rungs 1–4 answers, `Ok(None)` when
+/// none answers (the caller then applies its terminal fallback: implicit
+/// dependency deploy in prepare, fresh nonce counter in runtime backfill),
+/// or `Err` on a non-contract `state.json addr` hit.
+fn resolve_addr_chain(
+    name: &str,
+    this_run_addr: Option<Address>,
+    addr_cli: &BTreeMap<String, Address>,
+    world_forms: &HashMap<String, crate::teststate::WorldAddrForm>,
+    addr_toml: &BTreeMap<String, Address>,
+    line_prefix: &str,
+) -> Result<Option<Address>, String> {
+    if let Some(addr) = this_run_addr {
+        return Ok(Some(addr));
+    }
+    if let Some(addr) = addr_cli.get(name) {
+        return Ok(Some(*addr));
+    }
+    match world_forms.get(name) {
+        Some(crate::teststate::WorldAddrForm::Anchor(addr)) => {
+            if vm::ContractAddress::from_addr(*addr).is_ok() {
+                return Ok(Some(*addr));
+            }
+            return Err(format!(
+                "{line_prefix}library/inherit '{name}' resolves to the state.json \
+                 addr entry {}, which is not a CONTRACT address (only contract-version \
+                 anchors are linkable)",
+                addr.to_readable()
+            ));
+        }
+        Some(crate::teststate::WorldAddrForm::Pass(_)) => {
+            return Err(format!(
+                "{line_prefix}library/inherit '{name}' resolves to the state.json \
+                 addr pass entry, which is not a contract address"
+            ));
+        }
+        None => {}
+    }
+    if let Some(addr) = addr_toml.get(name) {
+        return Ok(Some(*addr));
+    }
+    Ok(None)
+}
+
+/// Borrowed address-resolution layers for runtime `test.deploy` / `test.update`
+/// backfill (`compile_deploy_source`), matching `PreludeCtx::resolve_dep`'s
+/// exact priority chain.
+pub(crate) struct BackfillScope<'a> {
+    /// Names bound by THIS RUN in the prelude (explicit/implicit deploys and
+    /// lockscript instances).
+    pub prelude_bound: &'a BTreeSet<String>,
+    /// Prelude name table (supplies addresses for `prelude_bound`).
+    pub names: &'a Names,
+    /// Contracts deployed at runtime earlier in this root (successful
+    /// `test.deploy` or `.code` loads).
+    pub runtime_deploys: &'a BTreeMap<String, Address>,
+    /// CLI `--addr` overrides (PLAN §value level 4).
+    pub addr_cli: &'a BTreeMap<String, Address>,
+    /// World-layer `state.json addr` entries (PLAN §value level 3).
+    pub world_forms: &'a HashMap<String, crate::teststate::WorldAddrForm>,
+}
+
 /// Compile one deploy source through the pass-2 bare-name backfill (the
-/// frozen track's runtime law, DEF-TESTRT-1): pass 1 collects the unresolved
-/// `inherit [n]` / `library [n]` placeholders, every name resolves from the
-/// prepared name table (prelude deploys and explicit-address `library <n> =
-/// <addr>` anchors), pass 2 recompiles with the real addresses. A name
-/// nobody planned gets a deterministic address from the deployer's nonce
-/// counters — the deploy transaction then surfaces the chain's link-check
-/// failure exactly like the frozen track's unplanned-dependency shape
-/// (planned-but-never-submitted counter law).
+/// frozen track's runtime law, DEF-TESTRT-1, unified with PLAN §value): pass 1
+/// collects the unresolved `inherit [n]` / `library [n]` placeholders, every
+/// name resolves through the ONE [`resolve_addr_chain`] law (this-run runtime
+/// deploy / prelude binding > CLI `--addr` pin > state.json contract anchor >
+/// `fitsh.toml [addr]`), and pass 2 recompiles with the real addresses. A name
+/// resolved by none of those rungs gets a deterministic fresh-counter address
+/// from the deployer's nonce counters — the deploy transaction then surfaces
+/// the chain's link-check failure exactly like the unplanned-dependency shape.
 // P1 exception (clippy::too_many_arguments): fitshc tx-construction / test-front parameter table (toolchain)
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_deploy_source(
     path: &Path,
     by_addr: &Address,
     counters: &mut DeployCounters,
-    names: &Names,
+    scope: &BackfillScope<'_>,
     debug_mode: bool,
     // F8.11: same-file deploy — the contract block to pick by name; `None`
     // keeps the file's legacy single-contract output.
@@ -1020,11 +1124,20 @@ pub(crate) fn compile_deploy_source(
     // WP5 (C-2): contract assert/abort source-line receipts (default off).
     assert_lines: bool,
     require_as_assert: bool,
+    // PLAN §value: the EFFECTIVE const override chain (merged levels 2–4) —
+    // the same list the prepare-phase compiles ran with.
+    const_overrides: Vec<(String, vm::fitshc::ConstOverride)>,
 ) -> Result<vm::contract::ContractSto, String> {
     let source =
         std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     let toml = debug_toml(path)?;
-    let cfg = test_cfg(&toml, debug_mode, assert_lines, require_as_assert)?;
+    let cfg = test_cfg(
+        &toml,
+        debug_mode,
+        assert_lines,
+        require_as_assert,
+        const_overrides,
+    )?;
     // BUILD-TEST-PLAN T7 (§10.9): memoized compile — the runtime deploy
     // hook and the prepare-phase planners share one result per (source,
     // flags, overrides), so redeploys across roots stop recompiling.
@@ -1054,15 +1167,31 @@ pub(crate) fn compile_deploy_source(
     if unresolved.is_empty() {
         return pick(tests1, out1);
     }
-    let mut overrides = Vec::new();
+    let mut overrides: Vec<(String, Address)> = Vec::new();
     for (_kind, name) in unresolved {
-        let addr = match names.contracts.get(&name) {
-            Some(a) => *a,
-            None => toml
-                .addr
-                .get(&name)
-                .copied()
-                .unwrap_or_else(|| counters.next_deploy_addr(by_addr)),
+        if let Some((_, existing)) = overrides.iter().find(|(n, _)| n == &name) {
+            overrides.push((name, *existing));
+            continue;
+        }
+        let this_run = scope.runtime_deploys.get(&name).copied().or_else(|| {
+            scope
+                .prelude_bound
+                .contains(&name)
+                .then(|| scope.names.contracts.get(&name).copied())
+                .flatten()
+        });
+        let addr = match resolve_addr_chain(
+            &name,
+            this_run,
+            scope.addr_cli,
+            scope.world_forms,
+            &toml.addr,
+            "",
+        )
+        .map_err(|e| with_prefix(&path.display().to_string(), e))?
+        {
+            Some(a) => a,
+            None => counters.next_deploy_addr(by_addr),
         };
         overrides.push((name, addr));
     }
@@ -1075,40 +1204,30 @@ pub(crate) fn compile_deploy_source(
     }
 }
 
-/// The addrlist law for main-call template lib tables (D-H1-2; GP-T456 T4).
-/// The `test` binding joins the table ONLY when the template's splice
-/// closure actually calls a `test.*` hook (source-token scan — the same
-/// macro boundary as contract names: macro-expanded sites stay unbound and
-/// keep the natural `no lib binding 'test'` compile error). The slot address
-/// then rides the template's addrlist right after `by`, so the chain-side
-/// execution of that hook resolves the slot — no contract lives there — and
-/// fails deterministically. THAT is the retirement shape of the old
-/// source-level rule (`test.*` was compile-rejected inside main-calls): the
-/// source compiles, the misuse fails at the only place it can mean anything
-/// (GP-T456 T4). Referenced contract names follow in first-appearance order,
-/// same-address names collapsing to the first (the frozen track's
-/// `call_addrlist` law — index alignment with the submitter's
-/// `[by] + slot? + contracts + signers` addrlist is exact). Names that are
-/// not declared simply stay unbound: a call to them is the resolution
-/// order's natural `no lib binding` compile error (§3.2.7).
+/// The addrlist law for main-call template lib tables (plan §domain-table, unit
+/// projection of the segment's domain table). Slot 0 is fixed = the signer
+/// (the `__main__` addressless dummy keeps CALLEXT slots aligned with the
+/// submitter's `[by] + contracts + signers` addrlist). ONLY callable
+/// contracts ACTUALLY REFERENCED by the maincall (its body plus its splice
+/// closure) project as callable libs, appended after the signer in
+/// first-appearance order, same-address names collapsing to the first (the
+/// frozen track's `call_addrlist` law). `main` and `test` are NOT projected
+/// into a main-call unit: a `main.*` / `test.*` call inside one is the
+/// resolution order's natural `no lib binding` compile error (the GP-T456
+/// T4 chain-side retirement shape is itself retired — the misuse fails at
+/// compile time again). Undeclared contract names stay unbound and answer
+/// the same natural error. The user-slot band tops at 200 projected slots
+/// (plan §domain-table compiler cap) — exceeding it is a compile error.
 pub(super) fn maincall_libs(
     names: &Names,
     used: &[String],
-    uses_test: bool,
-) -> (Vec<CallBodyLib>, Vec<Address>) {
+) -> Result<(Vec<CallBodyLib>, Vec<Address>), String> {
     let mut libs = vec![CallBodyLib {
         name: "__main__".to_string(),
+        slot: 0,
         addr: None,
     }];
     let mut addrlist: Vec<Address> = Vec::new();
-    if uses_test {
-        let slot = test_slot_address();
-        libs.push(CallBodyLib {
-            name: "test".to_string(),
-            addr: Some(slot),
-        });
-        addrlist.push(slot);
-    }
     let mut seen: Vec<Address> = Vec::new();
     for name in used {
         let Some(addr) = names.addr_of(name) else {
@@ -1117,14 +1236,23 @@ pub(super) fn maincall_libs(
         if seen.contains(&addr) {
             continue;
         }
+        if libs.len() > usize::from(super::USER_SLOT_MAX) {
+            return Err(format!(
+                "main-call projects more than {} lib slots (user slots 0..={} are the \
+                 compiler cap; the signer holds slot 0)",
+                usize::from(super::USER_SLOT_MAX) + 1,
+                super::USER_SLOT_MAX
+            ));
+        }
         seen.push(addr);
         libs.push(CallBodyLib {
             name: name.clone(),
+            slot: libs.len() as u8,
             addr: Some(addr),
         });
         addrlist.push(addr);
     }
-    (libs, addrlist)
+    Ok((libs, addrlist))
 }
 
 /// Bare-name call targets of any kind (main-calls, inline helpers): the
@@ -1160,6 +1288,11 @@ pub(super) fn bare_calls(tokens: &[Token]) -> Vec<String> {
 /// Parameters → the same call-body law plus a
 /// param prelude via [`compile_unit_body`], so the burned argv tuple unpacks
 /// into the parameter slots (§3.2.6 materialization).
+///
+/// §function-body-ending: no `return nil` synthesis and no hand-written `return`
+/// prohibition — the body keeps only the shared function-body rule (the
+/// compiler appends the terminal `end`); a non-zero return value is rejected
+/// by the on-chain main-call entry, not by the test compiler.
 pub(super) fn compile_maincall_template(
     f: &FuncRt,
     libs: &[CallBodyLib],
@@ -1181,92 +1314,69 @@ pub(super) fn compile_maincall_template(
         )
         .map_err(at);
     }
-    check_no_returns(&f.body_tokens, &f.body_spans).map_err(&at)?;
     let (tokens, spans) = rewrite_asserts(&f.body_tokens, &f.body_spans).map_err(&at)?;
-    let lib_pairs: Vec<(String, Option<Address>)> =
-        libs.iter().map(|l| (l.name.clone(), l.addr)).collect();
+    let lib_pairs: Vec<vm::fitshc::LibSlotEntry> = libs
+        .iter()
+        .map(|l| (l.name.clone(), l.slot, l.addr))
+        .collect();
     let args: Vec<(String, ValueTy)> = f.params.clone();
-    // The body must end returning Nil (the main-call entry check); if the
-    // body already terminates, the appended pair would be unreachable code —
-    // retry without it (the compile_call_body precedent).
-    let attempts = [true, false];
-    let mut last_err = None;
-    for append_nil in attempts {
-        let mut attempt_tokens = tokens.clone();
-        let mut attempt_spans = spans.clone();
-        if append_nil {
-            attempt_tokens.push(Token::Keyword(KwTy::Return));
-            attempt_tokens.push(Token::Keyword(KwTy::Nil));
-            attempt_spans.push(TokenSpan::NONE);
-            attempt_spans.push(TokenSpan::NONE);
-        }
-        match compile_unit_body(
-            attempt_tokens,
-            &attempt_spans,
-            args.clone(),
-            &lib_pairs,
-            consts,
-            false,
-            macros,
-            Some(file),
-            &Default::default(),
-            unit.clone(),
-        ) {
-            Ok((_, CompiledCode::Bytecode(codes), _)) => return Ok(codes),
-            Ok((_, CompiledCode::IrCode(_), _)) => {
-                return Err(at(sys::Error::normal(
-                    "main-call template compiled to IR (internal: bytecode expected)",
-                )));
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                if append_nil && msg.contains("unreachable code") {
-                    last_err = Some(msg);
-                    continue;
-                }
-                return Err(at(e));
-            }
-        }
+    match compile_unit_body(
+        tokens,
+        &spans,
+        args,
+        &lib_pairs,
+        consts,
+        false,
+        macros,
+        Some(file),
+        &Default::default(),
+        unit,
+    ) {
+        Ok((_, CompiledCode::Bytecode(codes), _)) => Ok(codes),
+        Ok((_, CompiledCode::IrCode(_), _)) => Err(at(sys::Error::normal(
+            "main-call template compiled to IR (internal: bytecode expected)",
+        ))),
+        Err(e) => Err(at(e)),
     }
-    Err(at(sys::Error::normal(format!(
-        "main-call template failed to compile: {}",
-        last_err.unwrap_or_else(|| "unknown error".to_string())
-    ))))
 }
 
-/// The lib table of a test-body unit: `__main__` dummy (0), the `test` hook
-/// binding (1), the `main` submit binding (2 — REFACTOR §1.A) and every
-/// declared contract name (3..) — §3.2.4: the lib callable injection is not
-/// unit-restricted, so roots may syntactically call contracts (the runtime
-/// naturally faults: the host claims only the `test`/`main` indexes).
-/// Names bound to a non-contract-version address (bare-imported world-layer
-/// issuer anchors — passless entries) stay const-only: the lib channel
-/// requires contract-type addresses, and such anchors are never callable.
-pub(super) fn root_libs(names: &Names, contract_order: &[String]) -> Vec<CallBodyLib> {
-    let mut libs = vec![
-        CallBodyLib {
-            name: "__main__".to_string(),
-            addr: None,
-        },
-        CallBodyLib {
-            name: "test".to_string(),
-            addr: Some(test_slot_address()),
-        },
-        CallBodyLib {
-            name: "main".to_string(),
-            addr: Some(main_slot_address()),
-        },
-    ];
-    for name in contract_order {
-        if let Some(addr) = names.addr_of(name) {
-            if vm::ContractAddress::from_addr(addr).is_err() {
-                continue; // account-version anchor: value-position const only
-            }
-            libs.push(CallBodyLib {
-                name: name.clone(),
-                addr: Some(addr),
-            });
+/// The lib projection of a test-root unit (plan §domain-table: the unit projects the
+/// segment's domain table). The root's callable libs are EXACTLY the
+/// injected `main` (slot 255) and `test` (slot 254) bindings — declared by
+/// the segment's `lib main = 255` / `lib test = 254` rows (the parse layer
+/// guarantees they exist whenever the source calls `main.`/`test.`; slots
+/// ride [`MAIN_LIB_SLOT`] / [`TEST_LIB_SLOT`]). Link rows (`deploy`, imported
+/// contract-version anchors) and `account` rows are ADDRESS VALUES only —
+/// they ride the value-position consts (`compose.rs`), never a callable lib
+/// binding: calling any other name as a lib from a root is the natural
+/// `no lib binding '<name>'` compile error. The `__main__` dummy holds slot
+/// 0 (the main-call signer slot a body-local `lib` line may not take).
+/// The bindings carry NO address: the host redirect answers both slots
+/// before any lib_table lookup (plan §domain-table — injected slots never enter an
+/// on-chain lib/addr table).
+pub(super) fn root_libs(rt: &SectionRt) -> Vec<CallBodyLib> {
+    let mut libs = vec![CallBodyLib {
+        name: "__main__".to_string(),
+        slot: 0,
+        addr: None,
+    }];
+    for l in &rt.libs {
+        if !l.is_main() && !l.is_test() {
+            continue; // other lib rows are table entries only — nothing projects them
         }
+        // The parse layer validated main == 255 / test == 254 exactly; the
+        // projection reads the TABLE's slot (plan §domain-table — the declaration
+        // stores, the projection fixes the call index).
+        let slot = l.slot;
+        debug_assert!(
+            slot == MAIN_LIB_SLOT || slot == TEST_LIB_SLOT,
+            "the reserved pair carries the injected slots"
+        );
+        libs.push(CallBodyLib {
+            name: l.name.clone(),
+            slot,
+            addr: None,
+        });
     }
     libs
 }
@@ -1306,7 +1416,7 @@ pub fn with_prefix(prefix: &str, msg: impl Into<String>) -> String {
 /// verbatim.
 pub(super) fn blind_use_hint(
     err: String,
-    world_names: &[crate::teststate::WorldNameEntry],
+    world_names: &[crate::teststate::WorldAddrEntry],
 ) -> String {
     const NEEDLE: &str = "not find: ";
     let Some(pos) = err.find(NEEDLE) else {
@@ -1325,4 +1435,218 @@ pub(super) fn blind_use_hint(
          '{name}'; import it with 'account {name}' or declare it locally",
         &err[..pos]
     )
+}
+
+// ---------------------------------------------------------------------------
+// PLAN §deploy-and-world (B2) tests: the full deploy-source resolution order and
+// the bare-name (library/inherit) address priority chain.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod b2_deploy_order_tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fitshc-b2-deploy-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        p
+    }
+
+    fn contract_addr(seed: u8) -> Address {
+        let mut b = [0u8; Address::SIZE];
+        b[0] = field::Address::VERSION_CONTRACT;
+        b[1] = seed;
+        Address::from(b)
+    }
+
+    /// Explicit `src` beats everything; its exact existing spelling wins
+    /// before the `{stem}.fitsh` / `{stem}.code` fallback.
+    #[test]
+    fn explicit_src_wins_over_same_file_src_table_and_siblings() {
+        let dir = tmp("order1");
+        let exact = write(&dir, "C.txt", "x");
+        let stem_fitsh = write(&dir, "C.fitsh", "x");
+        let entry = write(&dir, "entry.test.fitsh", "x");
+        let mut src_map = BTreeMap::new();
+        src_map.insert("C".to_string(), stem_fitsh.clone());
+        // 1. the exact existing spelling of the explicit src (any extension).
+        let got = resolve_deploy_path_rt(
+            "C",
+            Some("C.txt"),
+            &dir,
+            1,
+            &src_map,
+            Some(&entry),
+            &["C".to_string()],
+        )
+        .unwrap();
+        assert_eq!(got, exact);
+        // 2. the explicit stem falls to `{stem}.fitsh` — still above the
+        //    same-file contract and the `[src]` table.
+        let got = resolve_deploy_path_rt(
+            "C",
+            Some("C"),
+            &dir,
+            1,
+            &src_map,
+            Some(&entry),
+            &["C".to_string()],
+        )
+        .unwrap();
+        assert_eq!(got, stem_fitsh);
+    }
+
+    /// Same-file contract block (priority 2) outranks the `[src]` table (3)
+    /// and the same-directory siblings (4).
+    #[test]
+    fn same_file_contract_beats_src_table_and_siblings() {
+        let dir = tmp("order2");
+        let sibling = write(&dir, "C.fitsh", "x");
+        let entry = write(&dir, "entry.test.fitsh", "x");
+        let mut src_map = BTreeMap::new();
+        src_map.insert("C".to_string(), sibling.clone());
+        let got = resolve_deploy_path_rt(
+            "C",
+            None,
+            &dir,
+            1,
+            &src_map,
+            Some(&entry),
+            &["C".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            got, entry,
+            "same-file contract block outranks [src] and siblings"
+        );
+    }
+
+    /// `[src]` (existing path) outranks the sibling `<Name>.fitsh`, which
+    /// outranks `<Name>.code`; a NON-existing `[src]` path falls through.
+    #[test]
+    fn src_table_beats_sibling_fitsh_which_beats_code() {
+        let dir = tmp("order3");
+        let sibling_fitsh = write(&dir, "C.fitsh", "x");
+        let sibling_code = write(&dir, "C.code", "x");
+        let entry = write(&dir, "entry.test.fitsh", "x");
+        // No [src], no same-file: the sibling .fitsh wins over .code.
+        let got = resolve_deploy_path_rt("C", None, &dir, 1, &BTreeMap::new(), Some(&entry), &[])
+            .unwrap();
+        assert_eq!(got, sibling_fitsh);
+        // .code when no .fitsh exists.
+        std::fs::remove_file(&sibling_fitsh).unwrap();
+        let got = resolve_deploy_path_rt("C", None, &dir, 1, &BTreeMap::new(), Some(&entry), &[])
+            .unwrap();
+        assert_eq!(got, sibling_code);
+        // A NON-existing [src] path is skipped (falls back to the sibling).
+        let mut broken = BTreeMap::new();
+        broken.insert("C".to_string(), dir.join("missing.fitsh"));
+        std::fs::write(&sibling_fitsh, b"x").unwrap();
+        let got = resolve_deploy_path_rt("C", None, &dir, 1, &broken, Some(&entry), &[]).unwrap();
+        assert_eq!(got, sibling_fitsh);
+        // An existing [src] path beats both siblings.
+        let src_path = write(&dir, "elsewhere.fitsh", "x");
+        let mut src_map = BTreeMap::new();
+        src_map.insert("C".to_string(), src_path.clone());
+        let got = resolve_deploy_path_rt("C", None, &dir, 1, &src_map, Some(&entry), &[]).unwrap();
+        assert_eq!(got, src_path);
+    }
+
+    /// No source at all: the error names the line and the searched shapes.
+    #[test]
+    fn no_source_at_all_errors_with_candidates() {
+        let dir = tmp("order4");
+        let entry = write(&dir, "entry.test.fitsh", "x");
+        let err =
+            resolve_deploy_path_rt("Nope", None, &dir, 3, &BTreeMap::new(), Some(&entry), &[])
+                .unwrap_err();
+        assert!(
+            err.contains("line 3") && err.contains("Nope") && err.contains("Nope.fitsh"),
+            "{err}"
+        );
+    }
+
+    /// The bare-name (library/inherit) address priority chain (PLAN §value):
+    /// this-run bindings > CLI --addr > state.json `addr` contract anchor >
+    /// fitsh.toml `[addr]`; a state.json `{"pass": ..}` entry or a
+    /// NON-contract anchor is a directed non-contract-address error.
+    #[test]
+    fn resolve_dep_priority_cli_over_state_over_toml_with_non_contract_errors() {
+        let dir = tmp("depprio");
+        let toml_addr = contract_addr(9);
+        write(
+            &dir,
+            "fitsh.toml",
+            &format!("[addr]\nTo = \"{}\"\n", toml_addr.to_readable()),
+        );
+        let entry = write(
+            &dir,
+            "e.test.fitsh",
+            "pragma fitsh 1.0.0\ncontract Q {\n    function external noop() {\n    }\n}\n",
+        );
+        let cli_addr = contract_addr(1);
+        let state_addr = contract_addr(2);
+        let non_contract = {
+            let mut b = [0u8; Address::SIZE];
+            b[0] = field::Address::VERSION_PRIVAKEY;
+            b[1] = 3;
+            Address::from(b)
+        };
+        let world = vec![
+            crate::teststate::WorldAddrEntry {
+                name: "X".to_string(),
+                line: 1,
+                form: crate::teststate::WorldAddrForm::Anchor(state_addr),
+            },
+            crate::teststate::WorldAddrEntry {
+                name: "P".to_string(),
+                line: 2,
+                form: crate::teststate::WorldAddrForm::Pass("p".to_string()),
+            },
+            crate::teststate::WorldAddrEntry {
+                name: "N".to_string(),
+                line: 3,
+                form: crate::teststate::WorldAddrForm::Anchor(non_contract),
+            },
+        ];
+        let mut ctx = PreludeCtx::new(
+            &entry,
+            &[],
+            &world,
+            false,
+            false,
+            false,
+            Overlay::Debug,
+            false,
+            BTreeMap::from([("X".to_string(), cli_addr)]),
+            Vec::new(),
+        )
+        .unwrap();
+        // CLI (4) beats the state.json contract anchor (3).
+        assert_eq!(ctx.resolve_dep("X", "caller", 1, 0).unwrap(), cli_addr);
+        // Without the CLI entry, the state anchor (3) beats the toml [addr]
+        // — and note X never reached the toml layer even though [addr] could
+        // have carried it.
+        ctx.addr_cli.remove("X");
+        assert_eq!(ctx.resolve_dep("X", "caller", 1, 0).unwrap(), state_addr);
+        // The toml layer answers a name neither CLI nor state carries.
+        assert_eq!(ctx.resolve_dep("To", "caller", 2, 0).unwrap(), toml_addr);
+        // A pass entry is a directed non-contract error — never an implicit
+        // deploy of a same-named source.
+        let err = ctx.resolve_dep("P", "caller", 6, 0).unwrap_err();
+        assert!(
+            err.contains("pass entry") && err.contains("not a contract address"),
+            "{err}"
+        );
+        // A non-contract anchor ditto.
+        let err = ctx.resolve_dep("N", "caller", 7, 0).unwrap_err();
+        assert!(err.contains("not a CONTRACT address"), "{err}");
+    }
 }

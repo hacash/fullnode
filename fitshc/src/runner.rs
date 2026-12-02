@@ -25,6 +25,7 @@
 use std::collections::BTreeMap;
 
 use field::{Address, Amount, Hash};
+use vm::Value;
 
 use crate::lockfile::LockEntry;
 use crate::txbuild::Names;
@@ -88,6 +89,18 @@ pub struct Receipt {
     pub gas_storage: u64,
     pub logs: Vec<LogRecord>,
     pub changes: Vec<ChangeRecord>,
+    /// O3 (plan §4.7, orchestration contract §1.4): the structured exit
+    /// observation of the failed entry, carried through from `SimReceipt` —
+    /// present only when the transaction FAILED and its VM ran at a non-Off
+    /// diagnostic level; a successful receipt never carries one (even if a
+    /// swallowed revert left a record in the VM slot). Debug/Clone only:
+    /// lock lines and `r[0..6]` are untouched (plan §8: structured fields
+    /// stay out of lock comparison; spec §2.3 `git grep exit_obs
+    /// fitshc/src/lockfile.rs` stays empty). FnTrace-fs: the field DOES have
+    /// a rendering path now — failure REPORTS only (`RootReport.failure`,
+    /// the `[testrt] reverted:` note, `fitshc call` errors); the lock face
+    /// stays untouched (the call path never enters `LockEntry::lines`).
+    pub exit_obs: Option<vm::diag::ExitObservation>,
 }
 
 /// The execution backend the prelude builder and the new test backend
@@ -254,6 +267,51 @@ pub fn render_receipt_error(
     assert_lines: &BTreeMap<u32, AssertSite>,
     file: &str,
 ) -> String {
+    render_receipt_error_obs(err, assert_lines, file, None)
+}
+
+/// O4 (plan §6 O4, spec §2.5): the STRUCTURE-FIRST variant of
+/// [`render_receipt_error`] — when the root's exit observation carries a
+/// top-level require trap whose value is an integer, that value (at its
+/// natural width; `assert_lines` compilation emits `require <line>` with
+/// the line as the value, depth always 0) is resolved against the assert
+/// table directly, without parsing the text. The TEXT path below is kept
+/// byte-identical as the fallback: receipts without an observation (a
+/// pre-O4 caller, a swallowed-record miss, or an Off-level run) behave
+/// exactly as before, and an observation whose value misses the table (or
+/// a u128 beyond u32) falls through to the same text parse — so every
+/// output is either identical to the old form or strictly better informed.
+pub fn render_receipt_error_obs(
+    err: &str,
+    assert_lines: &BTreeMap<u32, AssertSite>,
+    file: &str,
+    obs: Option<&vm::diag::ExitObservation>,
+) -> String {
+    // Structure first: a top-level (depth 0) require trap with an integer
+    // value IS the assert-line number when the line was rewritten (plan
+    // §3.1: assert compiles to `require <line-number>`; the value keeps the
+    // trap's native width, so take it through u64/u128).
+    if let Some(obs) = obs
+        && let Some(trap) = &obs.trap
+        && matches!(trap.kind, vm::diag::TrapKind::Require)
+        && trap.depth == 0
+        && let Some(v) = &trap.value
+    {
+        let n = match v {
+            Value::U8(n) => Some(*n as u64),
+            Value::U16(n) => Some(*n as u64),
+            Value::U32(n) => Some(*n as u64),
+            Value::U64(n) => Some(*n),
+            Value::U128(n) => u64::try_from(*n).ok(),
+            _ => None,
+        };
+        if let Some(n) = n
+            && let Ok(line) = u32::try_from(n)
+            && let Some(site) = assert_lines.get(&line)
+        {
+            return site.render(file);
+        }
+    }
     const PREFIX: &str = "require failed: ";
     if let Some(rest) = err.strip_prefix(PREFIX) {
         // The value renders with a type suffix (`74u8`); take leading digits.

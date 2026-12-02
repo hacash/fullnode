@@ -20,6 +20,9 @@ struct TestArgs {
     assert_as_require_line: Option<bool>,
     require_as_assert: Option<bool>,
     verbose: bool,
+    /// PLAN §value level 4: `--addr Name=address` (CONTRACT addresses only) and
+    /// `--const NAME=VAL` (parsed through the ONE literal grammar).
+    cli: fitshc::testrt_front::RunOverrides,
 }
 
 fn parse_test_args(args: &[String]) -> Result<TestArgs, String> {
@@ -38,6 +41,7 @@ fn parse_test_args(args: &[String]) -> Result<TestArgs, String> {
         assert_as_require_line: None,
         require_as_assert: None,
         verbose: false,
+        cli: fitshc::testrt_front::RunOverrides::default(),
     };
     let mut i = 0;
     let mut saw_debug = false;
@@ -54,6 +58,17 @@ fn parse_test_args(args: &[String]) -> Result<TestArgs, String> {
             "--state" => {
                 i += 1;
                 me.state = Some(args.get(i).cloned().ok_or("missing value for --state")?);
+            }
+            // PLAN §value level 4: CLI overrides above state.json / fitsh.toml.
+            "--addr" => {
+                i += 1;
+                let v = args.get(i).cloned().ok_or("missing value for --addr")?;
+                me.cli.parse_addr_arg(&v)?;
+            }
+            "--const" => {
+                i += 1;
+                let v = args.get(i).cloned().ok_or("missing value for --const")?;
+                me.cli.parse_const_arg(&v)?;
             }
             "--bless" => me.bless = true,
             "--locked" => me.locked = true,
@@ -179,6 +194,10 @@ fn test_usage() {
          \n\
          FLAGS:\n\
          \x20   --state <file>       chain state JSON (default: fitsh.toml [test] state)\n\
+         \x20   --addr Name=addr     inherit/library CONTRACT address override (repeatable;\n\
+         \x20                        above state.json addr / fitsh.toml [addr])\n\
+         \x20   --const NAME=VAL     const override: true|false, decimal integer, readable\n\
+         \x20                        address, or 0x-hex bytes (repeatable; above [const])\n\
          \x20   --bless              write the lock file (selector-scoped = merge); a\n\
          \x20                        failed root keeps its old entry and is counted as\n\
          \x20                        `, N not blessed` (exit stays nonzero)\n\
@@ -297,6 +316,7 @@ pub(super) fn cmd_test(args: &[String]) -> Result<(), String> {
                 assert_lines,
                 require_as_assert,
                 verbose: targs.verbose,
+                cli: targs.cli.clone(),
             },
         );
         if !targs.json {
@@ -484,4 +504,44 @@ mod parse_test_args_tests {
         }
         assert!(parse_test_args(&args(&["--sandbox-gas"])).is_err());
     }
+}
+
+/// PLAN §value (B2): `test --addr` / `--const` parse through the same laws as
+/// build (`--addr` CONTRACT-only; `--const` through the ONE literal
+/// grammar; a repeated `--const` replaces by name).
+#[test]
+fn test_addr_and_const_flags_parse_with_contract_check() {
+    use vm::fitshc::ConstOverride;
+    let a = parse_test_args(&targs(&[
+        "--addr",
+        "Lib=d6xDeezwCY8JnoVtLDME15NJFKCM3deja",
+        "--const",
+        "K=0x01",
+        "--const",
+        "B=true",
+        "--const",
+        "B=false",
+    ]))
+    .unwrap();
+    assert!(a.cli.addrs.contains_key("Lib"));
+    assert_eq!(a.cli.consts.len(), 2, "repeated --const replaces by name");
+    assert_eq!(
+        a.cli
+            .consts
+            .iter()
+            .find(|(n, _)| n == "B")
+            .map(|(_, v)| v.clone()),
+        Some(ConstOverride::Bool(false))
+    );
+    // A non-contract address stays rejected (library/inherit anchors only).
+    let err =
+        parse_test_args(&targs(&["--addr", "X=1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9"])).unwrap_err();
+    assert!(err.contains("must be CONTRACT type"), "{err}");
+    // Missing `=` and junk values error.
+    assert!(parse_test_args(&targs(&["--addr", "Lib"])).is_err());
+    assert!(parse_test_args(&targs(&["--const", "X=nope"])).is_err());
+}
+
+fn targs(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
 }

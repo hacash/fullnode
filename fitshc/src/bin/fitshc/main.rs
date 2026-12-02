@@ -95,7 +95,9 @@ fn usage() {
          FLAGS:\n\
          \x20   --release / --debug  flavor (build/verify default release; test default debug)\n\
          \x20   --unit Name          emit this contract/lockscript (default: last principal in the file)\n\
-         \x20   --addr Name=addr    inherit/library address (repeatable; else fitsh.toml [addr])\n\
+         \x20   --addr Name=addr    inherit/library address (repeatable; build/verify/test/call/gas)
+         \x20   --const NAME=VAL    const override: true|false, decimal integer, readable
+         \x20                       address, or 0x-hex bytes (repeatable; build/test/call/gas)\n\
          \x20   --header-path <dir>  extra directory for <Name>.fitsh (repeatable; after [header] paths)\n\
          \x20   --target <dir>       artifact root for build/deploy/unlock/verify/image/pack\n\
          \x20                        (default: <fitsh.toml dir>/target, or [build] target)\n\
@@ -167,6 +169,9 @@ struct CommonArgs {
     all: bool,
     /// `--addr Name=address` (repeatable).
     addrs: BTreeMap<String, field::Address>,
+    /// `--const NAME=VAL` (repeatable; `build` only) — parsed through the
+    /// ONE literal-form override grammar (`fitshcfg::parse_const_scalar`).
+    consts: BTreeMap<String, vm::fitshc::ConstOverride>,
     /// `--header-path` directories, appended after `[header] paths`.
     header_paths: Vec<PathBuf>,
 }
@@ -194,6 +199,7 @@ impl CommonArgs {
             unit: None,
             all: false,
             addrs: BTreeMap::new(),
+            consts: BTreeMap::new(),
             header_paths: Vec::new(),
         };
         let mut i = 0;
@@ -376,6 +382,22 @@ impl CommonArgs {
                     }
                     me.addrs.insert(name.trim().to_string(), adr);
                 }
+                "--const" => {
+                    if sub != "build" {
+                        return Err(format!(
+                            "--const is not valid for `{sub}` (it overrides a const \
+                             overlay value of a .fitsh build)"
+                        ));
+                    }
+                    let v = val!("--const");
+                    let (name, raw) = v.split_once('=').ok_or(
+                        "--const expects NAME=VAL (e.g. --const OWNER_A=1Mz…, --const \
+                         FLAG=true, --const K=0x0a0b)",
+                    )?;
+                    let over = fitshcfg::parse_const_scalar(name.trim(), raw.trim())
+                        .map_err(|e| format!("--const: {e}"))?;
+                    me.consts.insert(name.trim().to_string(), over);
+                }
                 "--debug" => {
                     if me.flavor_debug == Some(false) {
                         return Err("--debug and --release are mutually exclusive".into());
@@ -554,4 +576,67 @@ fn resolve_state_arg(
     }
     let fcfg = fitshcfg::load_for_entry_flavor(entry, flavor)?;
     Ok(fcfg.test_state.map(|p| p.display().to_string()))
+}
+
+#[cfg(test)]
+mod common_args_tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// PLAN §value (B2): `build --const NAME=VAL` parses every literal form of
+    /// the ONE override grammar, bare `0x` included.
+    #[test]
+    fn build_const_parses_all_literal_forms() {
+        use vm::fitshc::ConstOverride;
+        let c = CommonArgs::parse(
+            &args(&[
+                "--const",
+                "FLAG=true",
+                "--const",
+                "N=42",
+                "--const",
+                "O=1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9",
+                "--const",
+                "K=0x0a0b",
+                "--const",
+                "E=0x",
+                "c.fitsh",
+            ]),
+            "build",
+        )
+        .unwrap();
+        assert_eq!(c.consts.get("FLAG"), Some(&ConstOverride::Bool(true)));
+        assert_eq!(c.consts.get("N"), Some(&ConstOverride::Int(42)));
+        assert!(matches!(c.consts.get("O"), Some(ConstOverride::Address(_))));
+        assert_eq!(
+            c.consts.get("K"),
+            Some(&ConstOverride::Bytes(vec![0x0a, 0x0b]))
+        );
+        assert_eq!(c.consts.get("E"), Some(&ConstOverride::Bytes(Vec::new())));
+    }
+
+    /// `--const` is build-only; an unparsable value is a directed error.
+    #[test]
+    fn const_rejected_outside_build_and_bad_values_error() {
+        let err = match CommonArgs::parse(&args(&["--const", "X=1"]), "verify") {
+            Err(e) => e,
+            Ok(_) => panic!("--const must stay build-only"),
+        };
+        assert!(err.contains("--const is not valid for `verify`"), "{err}");
+        let err = match CommonArgs::parse(&args(&["--const", "X=nope"]), "build") {
+            Err(e) => e,
+            Ok(_) => panic!("junk const value must be rejected"),
+        };
+        assert!(err.contains("is not a bool"), "{err}");
+        let err = match CommonArgs::parse(&args(&["--const", "X"]), "build") {
+            Err(e) => e,
+            Ok(_) => panic!("a bare --const NAME must be rejected"),
+        };
+        assert!(err.contains("NAME=VAL"), "{err}");
+        // Odd hex and address junk stay rejected.
+        assert!(CommonArgs::parse(&args(&["--const", "X=0x1"]), "build").is_err());
+    }
 }

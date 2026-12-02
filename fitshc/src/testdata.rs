@@ -38,6 +38,8 @@ pub(crate) const INCLUDE_TEST: &str = r#"pragma fitsh 1.0.0
 // merge into THIS section's namespace; the main-call body bare-name calls
 // the fragment's helper across the file boundary.
 debug incsec {
+    lib main = 255
+    lib test = 254
 
     include "incl_frag.fitsh"
 
@@ -69,6 +71,8 @@ pub(crate) const MACRO_TEST: &str = r#"pragma fitsh 1.0.0
 // now a FIXED name `main.ghost()` (ghost is not a maincall — no
 // source-level main point ever references it).
 debug macrosec {
+    lib main = 255
+    lib test = 254
 
     account alice = "r4-alice-pass"
 
@@ -111,7 +115,7 @@ debug macrosec {
 pub(crate) const NAMES_STATE: &str = r#"{
   "height": 100000,
   "author": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9",
-  "names": {
+  "addr": {
     "wacct": { "pass": "r4-wacct-pass" },
     "vault": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9",
     "beta": "31h1vYVSYuh2r9f8gPfqz4MbQuoU3Gqk1x",
@@ -133,6 +137,8 @@ pub(crate) const NAMES_TEST: &str = r#"pragma fitsh 1.0.0
 // multi-name first-hit rendering. The state file is names-state.json (its
 // `names` section is the world base; balances keys ride the merged table).
 debug names {
+    lib main = 255
+    lib test = 254
 
     // Overrides the world-layer "dup" (a DIFFERENT pass-derived identity
     // there) with this declared identity: the balances key "dup" (10 hac)
@@ -185,6 +191,8 @@ pub(crate) const DRAFT_R1: &str = r#"pragma fitsh 1.0.0
 // ============================================================================
 
 debug r1 {
+    lib main = 255
+    lib test = 254
 
     account alice = "r1-alice-pass"
     account bob   = "r1-bob-pass"
@@ -309,6 +317,8 @@ pub(crate) const R35_BARE: &str = r#"pragma fitsh 1.0.0
 // ============================================================================
 
 debug bare {
+    lib main = 255
+    lib test = 254
 
     account wacct
     account vault
@@ -349,6 +359,8 @@ pub(crate) const R35_BAREF: &str = r#"pragma fitsh 1.0.0
 // ============================================================================
 
 debug baref {
+    lib main = 255
+    lib test = 254
 
     function touch2() {
         var v = 2
@@ -389,6 +401,8 @@ pub(crate) const R35_FUSED: &str = r#"pragma fitsh 1.0.0
 // ============================================================================
 
 debug fused {
+    lib main = 255
+    lib test = 254
 
     account alice = "r35-alice-pass"
 
@@ -415,7 +429,7 @@ debug fused {
 pub(crate) const R35_STATE: &str = r#"{
   "height": 100000,
   "author": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9",
-  "names": {
+  "addr": {
     "wacct": { "pass": "r35-wacct-pass" },
     "vault": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9"
   },

@@ -175,8 +175,11 @@ pub fn compile_rv64im_body_kernel_at(
     // the HVM bytecode channel would additionally require the runtime-IR
     // conversion, which the kernel subset never needs.
     let mut kernel_warnings = Vec::new();
-    let libs_some: Vec<(String, Option<Address>)> =
-        libs.iter().map(|(n, a)| (n.clone(), Some(*a))).collect();
+    let libs_some: Vec<super::compile_body::LibSlotEntry> = libs
+        .iter()
+        .enumerate()
+        .map(|(i, (n, a))| (n.clone(), i as u8, Some(*a)))
+        .collect();
     let (ir, _compiled, _smap) = compile_body_with_macros(
         body_tokens,
         args,

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use base::{
     ActOut, Context, Env, ExecFrom, ExecutionServices, LogEntry, P2sh, StateLayer, TexLedger,
-    Transaction, Vm,
+    Transaction, Vm, VmDiagLevel,
 };
 use field::{Address, Amount, BytesW2, Decode, Encode, Uint1};
 use sys::{Ret, errf};
@@ -24,13 +24,22 @@ use super::backend::{codegen_nodes, name_or_addr_merged, value_ir_nodes};
 use super::fault::{StubTx, ViewCtx, ViewLayer};
 use super::{Modifiers, TestRtHost, UpdatePayload};
 
-/// Lib index of the `test` binding inside a compiled test-body unit
-/// (mirrors `testrt_front::TEST_LIB_IDX`).
-const TEST_LIB_IDX: u8 = 1;
+/// Injected lib slot of the `test` hook binding (mirrors
+/// `testrt_front::TEST_LIB_SLOT` — plan §domain-table: injected slots count down from
+/// 255; the redirect answers these BEFORE any lib_table lookup, so the
+/// host's addr table stays slot-0-only and may be shorter than the slot).
+const TEST_LIB_SLOT: u8 = 254;
 
-/// Lib index of the `main` submit binding inside a compiled test-body unit
-/// (mirrors `testrt_front::MAIN_LIB_IDX` — REFACTOR §1.A).
-const MAIN_LIB_IDX: u8 = 2;
+/// Injected lib slot of the `main` submit binding (mirrors
+/// `testrt_front::MAIN_LIB_SLOT`).
+const MAIN_LIB_SLOT: u8 = 255;
+
+/// The `test.view` payload's CALLEXTVIEW immediate: lib slot 1 = the view
+/// target's addrlist position in the view VM (`run_view` builds
+/// `[default, target]`). This is an ADDRESS-TABLE position (the view VM has
+/// no external bindings), NOT the redirect band — deliberately a literal so
+/// the redirect constants can never leak into it.
+const VIEW_TARGET_LIB_IDX: u8 = 1;
 
 impl<'a> TestRtHost<'a> {
     /// The maincall whose `calc_func_sign` equals the selector (REFACTOR
@@ -97,7 +106,7 @@ impl<'a> TestRtHost<'a> {
             return Err(self
                 .fault("test.expect_log needs at least one pattern (emitter, topic or contains)"));
         }
-        let scoped = self.receipt_scope(args)?;
+        let scoped = self.receipt_scope(args, "test.expect_log")?;
         let consumed = scoped.map_or(0, |(_, n)| n);
         let patterns = &args[consumed..];
         let mut emitter: Option<Address> = None;
@@ -135,7 +144,7 @@ impl<'a> TestRtHost<'a> {
         // The matching source: only the scoped receipt's logs, or — without a
         // receipt argument — every log this root observed so far.
         let source: &[LogRecord] = match &scoped {
-            Some((logs, _)) => logs,
+            Some((rec, _)) => rec.logs.as_slice(),
             None => &self.seen_logs,
         };
         let hit = source.iter().any(|log| {
@@ -166,16 +175,21 @@ impl<'a> TestRtHost<'a> {
     }
 
     /// BTP T5: resolve the receipt-scoped leading arguments of
-    /// `test.expect_log`. `Ok(Some((logs, consumed)))` — the call carries a
-    /// receipt that this root submitted; the LAST equal receipt's logs are
-    /// the match source and the first `consumed` arguments were the receipt.
-    /// Two shapes are recognized (see the `expect_log` VM-boundary note):
-    /// a receipt TUPLE as the single argument (Raw argv), or the receipt's
-    /// six items EXPANDED in leading position (a leading `Bool` — no
-    /// ordinary pattern can start with one). `Ok(None)` — no receipt shape
-    /// present (the no-receipt behavior is unchanged). `Err` — a
-    /// receipt-shaped call that was never submitted in this root.
-    fn receipt_scope(&self, args: &[Value]) -> Result<Option<(&[LogRecord], usize)>, sys::Error> {
+    /// `test.expect_log` and the O4 `test.fail_*` hooks. `Ok(Some((rec,
+    /// consumed)))` — the call carries a receipt that this root submitted;
+    /// the LAST equal receipt is the match source and the first `consumed`
+    /// arguments were the receipt. Two shapes are recognized (see the
+    /// `expect_log` VM-boundary note): a receipt TUPLE as the single
+    /// argument (Raw argv), or the receipt's six items EXPANDED in leading
+    /// position (a leading `Bool` — no ordinary pattern can start with one).
+    /// `Ok(None)` — no receipt shape present (the no-receipt behavior is
+    /// unchanged). `Err` — a receipt-shaped call that was never submitted
+    /// in this root.
+    fn receipt_scope(
+        &self,
+        args: &[Value],
+        surface: &str,
+    ) -> Result<Option<(&super::ReceiptRecord, usize)>, sys::Error> {
         // Shape (a): one receipt tuple as the whole argv (a single-argument
         // call arrives unpacked and re-wrapped by `unpack_argv`).
         if let Some(v) = args.first()
@@ -183,8 +197,8 @@ impl<'a> TestRtHost<'a> {
         {
             if items.len() >= 6 && matches!(items.first(), Some(Value::Bool(_))) {
                 return self
-                    .lookup_receipt(&items[..6])
-                    .map(|opt| opt.map(|logs| (logs, 1)));
+                    .lookup_receipt(&items[..6], surface)
+                    .map(|opt| opt.map(|rec| (rec, 1)));
             }
             return Ok(None);
         }
@@ -193,27 +207,116 @@ impl<'a> TestRtHost<'a> {
         // patterns never start with a Bool, so this is unambiguous.
         if matches!(args.first(), Some(Value::Bool(_))) && args.len() >= 6 {
             return self
-                .lookup_receipt(&args[..6])
-                .map(|opt| opt.map(|logs| (logs, 6)));
+                .lookup_receipt(&args[..6], surface)
+                .map(|opt| opt.map(|rec| (rec, 6)));
         }
         Ok(None)
     }
 
     /// The by-value receipt lookup: the LAST history entry equal to `key`
-    /// (a 7-item deploy receipt matches by its first six items).
-    fn lookup_receipt(&self, key: &[Value]) -> Result<Option<&[LogRecord]>, sys::Error> {
+    /// (a 7-item deploy receipt matches by its first six items). Returns the
+    /// whole [`ReceiptRecord`] — `expect_log` reads `.logs`, the O4
+    /// `test.fail_*` hooks read `.obs`, both under the same lookup law.
+    /// `surface` names the calling hook in the directed-miss error (the
+    /// expect_log callers keep the historic text byte-identical).
+    fn lookup_receipt(
+        &self,
+        key: &[Value],
+        surface: &str,
+    ) -> Result<Option<&super::ReceiptRecord>, sys::Error> {
         let found = self
             .receipt_history
             .iter()
             .rev()
-            .find(|(past, _)| past.as_slice() == key);
+            .find(|past| past.items.as_slice() == key);
         match found {
-            Some((_, logs)) => Ok(Some(logs)),
-            None => Err(self.fault(
-                "test.expect_log: the given receipt was never submitted in this root \
-                 (receipts match by value against this root's submissions)",
-            )),
+            Some(rec) => Ok(Some(rec)),
+            None => Err(self.fault(&format!(
+                "{surface}: the given receipt was never submitted in this root \
+                 (receipts match by value against this root's submissions)"
+            ))),
         }
+    }
+
+    /// O4 (plan §4.8, orchestration §1.5): the structured failure facts of a
+    /// submitted receipt — `test.fail_kind(r)` / `test.fail_code(r)` /
+    /// `test.fail_value(r)`. The receipt rides the `expect_log` lookup law
+    /// (by its first six tuple items, LAST equal wins — two receipts whose
+    /// six items are equal are indistinguishable; harmless here because
+    /// every fact these hooks return is derivable from that same text and
+    /// gas, plan §4.8).
+    ///
+    /// Returns (plan §4.8 table):
+    /// - `fail_kind`: `"require" | "throw" | "abort" | "assert"` (the trap,
+    ///   instruction-level, born at the production point — nested failures
+    ///   penetrate, I4), `"return"` (a non-zero return rejected by the
+    ///   zero-value rule), `"other"` (every other VM failure — OOG,
+    ///   arithmetic, decode faults). Nil = the transaction SUCCEEDED or
+    ///   never reached a VM entry (precheck failure, diag level Off, or the
+    ///   success-dropped record).
+    /// - `fail_code`: with a trap, the TRAP's code (150 / 151 — the inner
+    ///   truth, not the carrier); without, the outermost entry's own code
+    ///   (e.g. 95 on a nested carrier). The sentinel `DIAG_CODE_NONE` (0)
+    ///   surfaces as `0` when the failure carries no numeric code (textual
+    ///   rejections — non-zero returns, settle faults). Nil conditions as
+    ///   `fail_kind`.
+    /// - `fail_value`: the trap's value (require's errorValue / throw's
+    ///   value; abort/assert carry none), else the rejected original return
+    ///   value; nil otherwise.
+    fn fail_fact(&mut self, hook: &str, args: &[Value]) -> Result<Value, sys::Error> {
+        let rec = self.fail_receipt(args, hook)?;
+        // nil conditions (§4.8): a successful transaction, or no observation
+        // (precheck failure / Off level / success-dropped record).
+        let ok = matches!(rec.items.first(), Some(Value::Bool(true)));
+        let Some(obs) = rec.obs.as_ref().filter(|_| !ok) else {
+            return Ok(Value::Nil);
+        };
+        Ok(match hook {
+            "fail_kind" => Value::Bytes(fail_kind_text(obs).as_bytes().to_vec()),
+            "fail_code" => match &obs.trap {
+                Some(trap) => Value::U16(trap.code),
+                None => Value::U16(obs.code),
+            },
+            _ => match &obs.trap {
+                // fail_value
+                Some(trap) => trap.value.clone().unwrap_or(Value::Nil),
+                None => obs.returned.clone().unwrap_or(Value::Nil),
+            },
+        })
+    }
+
+    /// The `fail_*` receipt lookup: the same two shapes as
+    /// [`Self::receipt_scope`], but a receipt is REQUIRED (the hooks have no
+    /// receipt-less form) and the miss message names the hook. The deploy
+    /// receipt's seventh item (r[6] = the new contract address) rides along
+    /// when the whole seven-tuple is the single argument — `unpack_argv`
+    /// flattens it, so the shape arrives as six receipt items + one
+    /// trailing Address (the same first-six law expect_log documents).
+    /// Any OTHER trailing argument is a directed error.
+    fn fail_receipt(
+        &self,
+        args: &[Value],
+        hook: &str,
+    ) -> Result<&super::ReceiptRecord, sys::Error> {
+        let surface = format!("test.{hook}");
+        let scoped = self.receipt_scope(args, &surface)?;
+        let Some((rec, consumed)) = scoped else {
+            return Err(self.fault(&format!(
+                "test.{hook} takes one receipt (the `main.*()` six-tuple `r`, or its \
+                 six items expanded — the same shapes as test.expect_log)"
+            )));
+        };
+        if consumed != args.len() {
+            let deploy_address_tail =
+                args.len() == consumed + 1 && matches!(args.last(), Some(Value::Address(_)));
+            if !deploy_address_tail {
+                return Err(self.fault(&format!(
+                    "test.{hook} takes ONLY the receipt (got {} trailing arguments)",
+                    args.len() - consumed
+                )));
+            }
+        }
+        Ok(rec)
     }
 
     /// `test.view` (D-H2-4): read-only CALLEXTVIEW over a snapshot copy of
@@ -291,7 +394,7 @@ impl<'a> TestRtHost<'a> {
             Err(e) => return Err(self.fault(&format!("test.view: {e}"))),
         };
         codes.push(Bytecode::CALLEXTVIEW as u8);
-        codes.push(TEST_LIB_IDX); // lib idx 1 = the view target
+        codes.push(VIEW_TARGET_LIB_IDX); // addrlist position of the view target
         codes.extend_from_slice(&selector);
         codes.push(Bytecode::RET as u8);
         // BUILD-TEST-PLAN T7 (§10.9): the view reads the fork's settled
@@ -299,11 +402,17 @@ impl<'a> TestRtHost<'a> {
         // writes land in the layer's overlay and never touch the disk.
         let height = self.chain.height();
         let layer = ViewLayer::new(self.chain.chain.read_view());
-        let vm = self
+        let mut vm = self
             .chain
             .chain
             .assign_vm(height)
             .ok_or_else(|| self.fault("assigning the view VM failed"))?;
+        // O3 (spec B2): `assign_vm` bypasses the metered assigner, so the
+        // view VM's diag level must be set here too (after creation, before
+        // the entry). A failed view's observation dies with the ViewCtx —
+        // the view surfaces its error text, no receipt is produced, so the
+        // read side has no consumer (the level is set for uniformity).
+        vm.set_diag_level(VmDiagLevel::Full);
         let mut env = Env::default();
         env.tx.ty = 3;
         env.tx.main = Address::default();
@@ -868,6 +977,10 @@ impl<'a> TestRtHost<'a> {
                 Ok(Value::Nil)
             }
             "expect_log" => self.expect_log(&args),
+            // O4 (plan §4.8): the structured failure facts — one arm for all
+            // three hooks (they share the receipt lookup and differ only in
+            // the projected field, see `fail_fact`).
+            "fail_kind" | "fail_code" | "fail_value" => self.fail_fact(hook, &args),
             "unlock" => {
                 let addr = Self::arg_addr(&args, "test.unlock")?;
                 let script = self.section.lockscripts.get(&addr).ok_or_else(|| {
@@ -1164,7 +1277,7 @@ impl Context for TestRtHost<'_> {
         true
     }
     fn is_external_lib(&self, lib: u8) -> bool {
-        lib == TEST_LIB_IDX || lib == MAIN_LIB_IDX
+        lib == TEST_LIB_SLOT || lib == MAIN_LIB_SLOT
     }
     fn external_call(
         &mut self,
@@ -1179,7 +1292,7 @@ impl Context for TestRtHost<'_> {
         // routing is structural: a maincall named like a hook (`main.advance`
         // with a maincall `advance`) can never be shadowed by the hook table
         // and needs no reserved-word checks (§0.1).
-        if lib != TEST_LIB_IDX && lib != MAIN_LIB_IDX {
+        if lib != TEST_LIB_SLOT && lib != MAIN_LIB_SLOT {
             return errf!("external dispatch outside the test/main libs ({lib})");
         }
         // Guard: the dispatch cap counts every dispatch on either slot
@@ -1203,7 +1316,7 @@ impl Context for TestRtHost<'_> {
         // --verbose live surface: the external call sequence (slot /
         // method+args / return), §3.4.7.
         let dbg_line = self.verbose.then(|| {
-            let name = if lib == MAIN_LIB_IDX {
+            let name = if lib == MAIN_LIB_SLOT {
                 match self.maincall_of_selector(&selector) {
                     Some(n) => format!("main.{n}"),
                     None => format!("main.<0x{}>", hex::encode(selector)),
@@ -1221,7 +1334,7 @@ impl Context for TestRtHost<'_> {
                 args.join(", ")
             )
         });
-        let ret = if lib == MAIN_LIB_IDX {
+        let ret = if lib == MAIN_LIB_SLOT {
             self.dispatch_main(&selector, param)?
         } else {
             self.dispatch(&selector, param)?
@@ -1305,7 +1418,14 @@ pub(super) fn pack_tuple(items: Vec<Value>) -> Value {
     }
 }
 
-/// Integer carried by `require failed: <N>[uXX]`. Nil for every other receipt.
+/// TEXT-ONLY fallback anchor (pre-O4 behavior, kept unparsed by the r[2]
+/// feed since O4 — plan §6 O4 "r[2] now fed by structure"): the integer carried by
+/// `require failed: <N>[uXX]`, parsed from the normalized text; nil for
+/// every other receipt. O4's [`require_code_of`] replaced it as the r[2]
+/// source (structure first, "the rest are nil" — no text fallback there); this
+/// function survives as the documented old face and the differential
+/// anchor for the top-level equivalence tests (spec §2.6).
+#[allow(dead_code)]
 fn require_code_value(error: Option<&str>) -> Value {
     let Some(rest) = error.and_then(|t| t.strip_prefix("require failed: ")) else {
         return Value::Nil;
@@ -1327,14 +1447,40 @@ fn require_code_value(error: Option<&str>) -> Value {
     }
 }
 
+/// O4 (plan §6 O4, spec §2.6): the STRUCTURAL `r[2]` — the trap's require
+/// value fed straight from the receipt's exit observation. Only a require
+/// trap at the TOP LEVEL (depth 0) with an integer value yields the value
+/// (at its native width — the DSL `==` compares uints by value across
+/// widths, so `r[2] == 404` semantics are unchanged; the old text parse
+/// rendered `U64`, the structural value keeps the trap's natural `U16`).
+/// Everything else is nil: nested requires (depth > 0), Bytes values,
+/// throws, non-require failures, receipts without an observation. NO text
+/// fallback — the rule is "the rest are nil".
+fn require_code_of(r: &Receipt) -> Value {
+    if let Some(obs) = &r.exit_obs
+        && let Some(trap) = &obs.trap
+        && matches!(trap.kind, vm::diag::TrapKind::Require)
+        && trap.depth == 0
+        && let Some(v) = &trap.value
+        && matches!(
+            v,
+            Value::U8(_) | Value::U16(_) | Value::U32(_) | Value::U64(_) | Value::U128(_)
+        )
+    {
+        return v.clone();
+    }
+    Value::Nil
+}
+
 /// The receipt as `(ok, error, require_code, gas_c, gas_r, gas_s)`.
-/// `require_code` (`r[2]`) is the integer from `require failed: <N>`, or nil
-/// when the receipt is not a require failure. `r[1]` stays the receipt text.
+/// `require_code` (`r[2]`) is the STRUCTURAL require value since O4 (see
+/// [`require_code_of`]) — before O4 it was the text parse
+/// (`require_code_value`). `r[1]` stays the receipt text.
 pub fn receipt_value(r: &Receipt) -> Value {
     let items = vec![
         Value::Bool(r.ok),
         Value::Bytes(r.error.clone().map(|e| e.into_bytes()).unwrap_or_default()),
-        require_code_value(r.error.as_deref()),
+        require_code_of(r),
         Value::U64(r.gas_compute),
         Value::U64(r.gas_resource),
         Value::U64(r.gas_storage),
@@ -1342,6 +1488,24 @@ pub fn receipt_value(r: &Receipt) -> Value {
     match TupleItem::new(items) {
         Ok(t) => Value::Tuple(t),
         Err(e) => panic!("receipt tuple pack failed: {e:?}"),
+    }
+}
+
+/// O4 (plan §4.8): the `fail_kind` text — instruction-level trap kind when
+/// a trap exists (born at the production point, so nested failures surface
+/// their true cause); `"return"` for a rejected non-zero return; `"other"`
+/// for every other VM failure (OOG, arithmetic, decode faults — no trap,
+/// no returned value).
+fn fail_kind_text(obs: &vm::diag::ExitObservation) -> &'static str {
+    match &obs.trap {
+        Some(trap) => match trap.kind {
+            vm::diag::TrapKind::Require => "require",
+            vm::diag::TrapKind::Throw => "throw",
+            vm::diag::TrapKind::Abort => "abort",
+            vm::diag::TrapKind::Assert => "assert",
+        },
+        None if obs.returned.is_some() => "return",
+        None => "other",
     }
 }
 

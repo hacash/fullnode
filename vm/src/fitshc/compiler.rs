@@ -707,7 +707,13 @@ contract MacroProbe {
             Ok(_) => panic!("expected recursion limit error"),
             Err(error) => error.to_string(),
         };
-        assert!(error.contains("expansion limit exceeded"), "{error}");
+        // Plan §preprocess: recursive expansion is depth-bounded (32) — the
+        // self-call re-introduces its own invocation at the same spot, so
+        // the depth cap fires before the total-expansion cap.
+        assert!(
+            error.contains("macro expansion depth limit exceeded"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1463,8 +1469,11 @@ contract Split {
         assert!(err.contains("rv64im function 'k'"), "{err}");
     }
 
-    /// const / define from the entry are visible in the body file — but only
-    /// when declared before the bodyless declaration (declare-then-use).
+    /// const / define from the entry are visible in the body file. Consts
+    /// keep declare-then-use (they ride the sequential parse); macros are
+    /// collected block-wide BEFORE any body compiles (plan §preprocess), so a
+    /// `define` anywhere in the block — before or after the bodyless
+    /// declaration, in an included fragment — reaches the body file.
     #[test]
     fn consts_and_macros_flow_into_body_files() {
         let entry = r#"
@@ -1499,6 +1508,114 @@ contract Split {
             Err(e) => e.to_string(),
         };
         assert!(err.contains("expected '{' but got 'return'"), "{err}");
+    }
+
+    /// Plan §preprocess: macros are collected per block AFTER include completes
+    /// and BEFORE any function body compiles — a `define` declared AFTER the
+    /// bodyless declaration (the old sequential law hid it) expands in the
+    /// body file exactly like one declared before.
+    #[test]
+    fn macro_declared_after_use_is_visible_in_body_file() {
+        let entry = r#"
+pragma fitsh 1.0.0
+contract Split {
+    function external ping(a: u64) -> u64
+    define double($x, $out) {
+        var t = $x + $x
+        var $out = t
+    }
+}
+"#;
+        let body = "function external ping(a: u64) -> u64 {\n    macro double(a, out)\n    return out\n}\n";
+        let out = compile_split(entry, &bodies(&[("ping", body)])).unwrap();
+        let sto = sto_of(&out);
+        assert!(
+            sto.userfuncs
+                .iter()
+                .any(|f| f.sign.0 == crate::rt::calc_func_sign("ping")),
+            "the body file compiled against the block-wide macro table"
+        );
+    }
+
+    /// Plan §preprocess (.fi law): a body file may hold a PAIRED double-half
+    /// function (`function debug` / `function release`); after flavor
+    /// trimming exactly one function remains and its word-for-word signature
+    /// matches the declaration — each artifact keeps its own half.
+    #[test]
+    fn paired_flavor_halves_in_body_file_split_per_flavor() {
+        use field::Encode as _;
+        let entry = r#"
+pragma fitsh 1.0.0
+contract Split {
+    function external probe(n: u64) -> u64
+}
+"#;
+        let body = r#"function external debug probe(n: u64) -> u64 {
+    log('d', n)
+    return n + 1
+}
+function external release probe(n: u64) -> u64 {
+    return n + 2
+}
+"#;
+        let ext = bodies(&[("probe", body)]);
+        let fc = compile_with_rv64im_flavor_at(
+            Some("c.fitsh"),
+            entry,
+            &[],
+            &ext,
+            &[] as &[ExternalHeader],
+            false,
+            &[],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let sign = crate::rt::calc_func_sign("probe");
+        let code_of = |sto: &crate::contract::ContractSto| {
+            sto.userfuncs
+                .iter()
+                .find(|f| f.sign.0 == sign)
+                .map(|f| f.code_stuff.data.clone())
+                .expect("probe in both artifacts")
+        };
+        let d_sto = fc.debug.0.into_sto();
+        let r_sto = fc.release.0.into_sto();
+        let d = code_of(&d_sto);
+        let r = code_of(&r_sto);
+        assert_ne!(d, r, "each flavor keeps its own half");
+        // The debug half really carries the debug log (differs from the
+        // release half's `n + 2`), not just a layout difference.
+        assert_ne!(d_sto.encode(), r_sto.encode());
+    }
+
+    /// Plan §preprocess (.fi law): after flavor trimming exactly ONE function
+    /// must remain — a body file carrying only the OTHER flavor's half
+    /// leaves nothing and is rejected.
+    #[test]
+    fn body_file_with_only_the_wrong_flavor_half_is_rejected() {
+        let entry = r#"
+pragma fitsh 1.0.0
+contract Split {
+    function external probe(n: u64) -> u64
+}
+"#;
+        let body = r#"function external release probe(n: u64) -> u64 {
+    return n + 2
+}
+"#;
+        let ext = bodies(&[("probe", body)]);
+        let err = match compile_with_rv64im_flavor_at(
+            Some("c.fitsh"),
+            entry,
+            &[],
+            &ext,
+            &[] as &[ExternalHeader],
+            true, // debug flavor: the release-only half trims away whole
+            &[],
+        ) {
+            Ok(_) => panic!("a release-only half must not fill a debug compile"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("contains no '{'"), "{err}");
     }
 
     /// A const declared *after* the bodyless declaration is not visible in

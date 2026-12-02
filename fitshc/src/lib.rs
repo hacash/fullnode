@@ -41,6 +41,9 @@ pub mod witness;
 #[cfg(test)]
 pub mod testdata;
 
+#[cfg(test)]
+mod include_props_tests;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 

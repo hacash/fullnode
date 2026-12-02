@@ -14,6 +14,14 @@ pub enum CompiledCode {
     Bytecode(Vec<u8>),
 }
 
+/// One projected lib binding of a compile unit: `(name, slot, address)`
+/// (plan §domain-table: call indexes are fixed when the unit projects its domain
+/// table, so the slot rides the binding, not the list position). Ascending
+/// projections pass `slot` = list position (the historical law — contract
+/// library rows, maincall referenced contracts); injected bindings pass
+/// their fixed band slots (`debug` segments' `main` = 255 / `test` = 254).
+pub type LibSlotEntry = (String, u8, Option<Address>);
+
 /// T5: instruction / local-slot statistics of one compiled body's runtime
 /// bytecode — the numbers `fitshc fn --stats` and `fn --all --json` report.
 /// Derived purely from the decoded instruction stream, so it works for both
@@ -228,8 +236,11 @@ pub fn compile_body(
     consts: &[(String, Box<dyn IRNode>)],
     is_ircode: bool,
 ) -> Ret<(IRNodeArray, CompiledCode, SourceMap)> {
-    let libs: Vec<(String, Option<Address>)> =
-        libs.iter().map(|(n, a)| (n.clone(), Some(*a))).collect();
+    let libs: Vec<LibSlotEntry> = libs
+        .iter()
+        .enumerate()
+        .map(|(i, (n, a))| (n.clone(), i as u8, Some(*a)))
+        .collect();
     compile_body_with_macros(
         body_tokens,
         args,
@@ -262,7 +273,7 @@ pub fn compile_unit_body(
     body_tokens: Vec<Token>,
     spans: &[TokenSpan],
     args: Vec<(String, ValueTy)>,
-    libs: &[(String, Option<Address>)],
+    libs: &[LibSlotEntry],
     consts: &[(String, Box<dyn IRNode>)],
     is_ircode: bool,
     macros: &[MacroDef],
@@ -296,7 +307,7 @@ pub fn compile_unit_body(
 pub fn compile_body_optlibs(
     body_tokens: Vec<Token>,
     args: Vec<(String, ValueTy)>,
-    libs: &[(String, Option<Address>)],
+    libs: &[LibSlotEntry],
     consts: &[(String, Box<dyn IRNode>)],
     is_ircode: bool,
 ) -> Ret<(IRNodeArray, CompiledCode, SourceMap)> {
@@ -330,8 +341,11 @@ pub fn compile_body_with_spans(
     consts: &[(String, Box<dyn IRNode>)],
     is_ircode: bool,
 ) -> Ret<(IRNodeArray, CompiledCode, SourceMap)> {
-    let libs: Vec<(String, Option<Address>)> =
-        libs.iter().map(|(n, a)| (n.clone(), Some(*a))).collect();
+    let libs: Vec<LibSlotEntry> = libs
+        .iter()
+        .enumerate()
+        .map(|(i, (n, a))| (n.clone(), i as u8, Some(*a)))
+        .collect();
     let mut warnings = Vec::new();
     compile_body_with_macros(
         body_tokens,
@@ -357,7 +371,7 @@ pub fn compile_body_with_spans(
 pub(super) fn compile_body_with_macros(
     body_tokens: Vec<Token>,
     args: Vec<(String, ValueTy)>,
-    libs: &[(String, Option<Address>)],
+    libs: &[LibSlotEntry],
     consts: &[(String, Box<dyn IRNode>)],
     is_ircode: bool,
     macros: &[MacroDef],
@@ -391,7 +405,7 @@ pub(super) fn compile_body_with_macros(
     // Macro-private names must also avoid symbols injected outside the body:
     // unused parameters, library aliases, and contract constants.
     let mut reserved_names: Vec<String> = args.iter().map(|(name, _)| name.clone()).collect();
-    reserved_names.extend(libs.iter().map(|(name, _)| name.clone()));
+    reserved_names.extend(libs.iter().map(|(name, _, _)| name.clone()));
     reserved_names.extend(consts.iter().map(|(name, _)| name.clone()));
     let mut body_tokens = body_tokens;
     let mut spans = spans.to_vec();
@@ -439,8 +453,8 @@ pub(super) fn compile_body_with_macros(
             return Err(format!("too many contract libs: max {}", u8::MAX).into());
         }
         let mut lib_entries = Vec::with_capacity(libs.len());
-        for (idx, (name, addr)) in libs.iter().enumerate() {
-            lib_entries.push((name.clone(), idx as u8, *addr));
+        for (name, slot, addr) in libs {
+            lib_entries.push((name.clone(), *slot, *addr));
         }
         syntax = syntax.with_libs(lib_entries);
     }

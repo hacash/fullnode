@@ -87,6 +87,9 @@ pub struct Frame {
     pub call_argv: Value,
     pub types: Option<FuncArgvTypes>,
     pub codes: ByteView,
+    /// Function selector (D13 option B): written when a user function call/splice frame is created/prepared,
+    /// and None for non-user-function frames such as main / abst / p2sh / test-root bodies.
+    pub sign: Option<FnSign>,
     pub oprnds: Stack,
     pub locals: Stack,
     pub heap: Heap,
@@ -155,6 +158,7 @@ impl Frame {
         exec: ExecCtx,
         bindings: FrameBindings,
         fnobj: &FnObj,
+        sign: Option<FnSign>,
         height: u64,
         gas_extra: &GasExtra,
         mut argv: Value,
@@ -177,6 +181,7 @@ impl Frame {
         self.pc = 0;
         self.exec = exec;
         self.codes = fnobj.exec_bytecodes(height, gas_extra)?;
+        self.sign = sign;
         self.ir_format_fee_pending = if matches!(fnobj.ctype, CodeType::IRNode) {
             gas_extra.ir_format_bytes(fnobj.codes.len())
         } else {
@@ -192,13 +197,16 @@ impl Frame {
         exec: ExecCtx,
         bindings: FrameBindings,
         fnobj: &FnObj,
+        sign: Option<FnSign>,
         height: u64,
         gas_extra: &GasExtra,
         param: Value,
         cap: &SpaceCap,
     ) -> VmrtErr {
         self.intent_state.reset(bindings.intent_scope);
-        self.prepare_common(exec, bindings, fnobj, height, gas_extra, param, true, cap)
+        self.prepare_common(
+            exec, bindings, fnobj, sign, height, gas_extra, param, true, cap,
+        )
     }
 
     // P1 exception (clippy::too_many_arguments): interpreter frame call path (consensus-facing); keeps call sites unchanged
@@ -208,6 +216,7 @@ impl Frame {
         exec: ExecCtx,
         bindings: FrameBindings,
         fnobj: &FnObj,
+        sign: Option<FnSign>,
         height: u64,
         gas_extra: &GasExtra,
         param: Option<Value>,
@@ -220,7 +229,7 @@ impl Frame {
         }
         self.intent_state.reset(bindings.intent_scope);
         self.prepare_common(
-            exec, bindings, fnobj, height, gas_extra, argv, have_param, cap,
+            exec, bindings, fnobj, sign, height, gas_extra, argv, have_param, cap,
         )
     }
 
@@ -231,6 +240,7 @@ impl Frame {
         exec: ExecCtx,
         bindings: FrameBindings,
         fnobj: &FnObj,
+        sign: Option<FnSign>,
         height: u64,
         gas_extra: &GasExtra,
         param: Value,
@@ -265,6 +275,7 @@ impl Frame {
         self.exec = exec;
         self.call_argv = param;
         self.codes = fnobj.exec_bytecodes(height, gas_extra)?;
+        self.sign = sign;
         self.ir_format_fee_pending = if matches!(fnobj.ctype, CodeType::IRNode) {
             gas_extra.ir_format_bytes(fnobj.codes.len())
         } else {

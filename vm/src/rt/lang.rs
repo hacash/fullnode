@@ -39,6 +39,7 @@ keyword_define! {
     BlkCmsR   : "*/"
     Pragma    : "pragma"
     Use       : "use"
+    Include   : "include"
     Lib       : "lib"
     Ext       : "ext"
     Let       : "let"

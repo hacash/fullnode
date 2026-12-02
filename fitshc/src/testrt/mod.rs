@@ -56,8 +56,10 @@
 //!   host-observable; white-box checks of transient internals go through
 //!   `test.view` calling a getter.
 //!   The `run` hook is RETIRED: maincall submits ride the injected `main`
-//!   lib slot (REFACTOR §1.A) — `external_call` routes by lib index (test
-//!   slot → hook table; main slot → selector reverse-lookup → `submit_run`),
+//!   lib slot (REFACTOR §1.A; plan §domain-table slots: `test` 254, `main` 255,
+//!   redirect-answered before any lib_table lookup) — `external_call`
+//!   routes by lib slot (test slot → hook table; main slot → selector
+//!   reverse-lookup → `submit_run`),
 //!   which structurally settles the hook-name/maincall-name collision class;
 //! - **envelope draft state machine** (§3.4.5 as revised by REFACTOR §1.B):
 //!   by / gas / fee / signers / message / blob form ONE persistent draft —
@@ -95,12 +97,24 @@
 //! T7: no full-disk copy, no disk write) — no transaction, no segment.
 
 mod backend;
+#[cfg(test)]
+mod characterization_exit_receipts;
 mod dispatch;
+#[cfg(test)]
+mod domtbl_tests;
+#[cfg(test)]
+mod exit_obs_tests;
+#[cfg(test)]
+mod fail_hooks;
 mod fault;
+#[cfg(test)]
+mod fn_trace_tests;
 mod hooks;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use base::{Env, ExecFrom, ExecutionServices, TexLedger, Vm};
@@ -117,7 +131,10 @@ use crate::txbuild::{self, Names};
 // Public surface — the paths the pre-split file exposed stay identical
 // (`bin/fitshc.rs`, `testrt_front.rs` and the docs link through here).
 pub(crate) use backend::compile_fitsh_tests_cached;
-pub use backend::{FileReport, RootReport, TestRtOptions, name_or_addr_merged, run_test_file};
+pub use backend::{
+    FileReport, RootReport, TestRtOptions, name_or_addr_merged, render_receipt_call_path,
+    run_test_file,
+};
 pub use dispatch::{receipt_value, unpack_argv};
 pub use fault::{FaultLayer, GuardConfig, StubTx, ViewLayer};
 pub(crate) use hooks::HOOK_NAMES;
@@ -167,6 +184,28 @@ enum UpdatePayload {
 // The orchestration host: external container + run submitter (§3.4)
 // ---------------------------------------------------------------------------
 
+/// One entry of the root's [`TestRtHost::receipt_history`] (BTP T5; O3 B7
+/// added `obs`). The lookup key stays the six-tuple `items` (`expect_log`
+/// matches by value, last equal wins); `logs` feeds the scoped log match;
+/// `obs` is the receipt's structured exit observation (plan §4.7 — failed
+/// transactions of non-Off VMs only; success never carries one). The lock
+/// never renders any of this (plan §8: structured fields stay out of lock
+/// comparison).
+pub(super) struct ReceiptRecord {
+    pub items: Vec<Value>,
+    pub logs: Vec<LogRecord>,
+    /// Raw error text of the failed receipt (`None` on success), used by the failure report to append a header line for the receipt call chain.
+    pub error: Option<String>,
+    // O4: the `test.fail_kind/fail_code/fail_value` hooks read this.
+    pub obs: Option<vm::diag::ExitObservation>,
+}
+
+/// One buffered receipt-failure hint (WP3 F3.6; FnTrace-fs adds `obs` to defer call-chain rendering).
+pub(super) struct RevertedNote {
+    pub text: String,
+    pub obs: Option<vm::diag::ExitObservation>,
+}
+
 /// The orchestration host owns the per-test fork, every hook, the modifier
 /// state machine, the guards and the lock segments. One instance per test
 /// root; `Context` (with the three seam overrides) is the only VM-facing
@@ -188,6 +227,12 @@ pub struct TestRtHost<'a> {
     /// `test.deploy` addresses are identical whether the root runs alone or
     /// in a full pass.
     deploy_nonces: DeployCounters,
+    /// Contracts deployed at runtime earlier in this root (successful
+    /// `test.deploy` or `.code` loads), name → address. Participates at rung 1
+    /// ("this-run deploy") of the unified address-resolution chain so an
+    /// in-root deploy beats CLI `--addr`, `state.json`, `[addr]`, and fresh
+    /// counters in subsequent `test.deploy` / `test.update` backfills.
+    runtime_deploys: BTreeMap<String, Address>,
     hooks: HookSigns,
     mods: Modifiers,
     default_by: String,
@@ -213,7 +258,9 @@ pub struct TestRtHost<'a> {
     /// negative tests intentionally fail receipts — their `[testrt] reverted:`
     /// lines stay silent there; the buffer flushes to stderr only when the
     /// root ultimately fails. Under `--verbose` the lines print live instead.
-    reverted_notes: Vec<String>,
+    reverted_notes: Vec<RevertedNote>,
+    /// Source-file path compiled by a runtime `test.deploy` / `test.update` (used to build the sourcemap on failure).
+    runtime_sources: Vec<PathBuf>,
     /// WP9b F9.2 (K14): every receipt log of this root so far, including the
     /// logs of FAILED transactions (SimChain captures `block_logs()` before
     /// discarding the child draft). `test.expect_log` asserts against this
@@ -224,7 +271,7 @@ pub struct TestRtHost<'a> {
     /// `main.*()` / `test.update*()` return it) paired with that receipt's
     /// logs, oldest first. `test.expect_log` with a leading receipt argument
     /// looks the LAST equal value up here and matches only within those logs.
-    receipt_history: Vec<(Vec<Value>, Vec<LogRecord>)>,
+    receipt_history: Vec<ReceiptRecord>,
     /// BTP T4: the codes of the most recent submit_tx (main / envelope-only
     /// / update). Test-only observation point — the rewritten two-level
     /// materialization pins assert constant-argument and variable-argument

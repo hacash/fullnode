@@ -1,6 +1,8 @@
 use super::*;
 
 impl CallFrame {
+    // P1 exception (clippy::too_many_arguments): interpreter frame call path (consensus-facing); keeps call sites unchanged
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_call<M: VmMachine + ?Sized, H: VmHost + base::Context + ?Sized>(
         &mut self,
         machine: &mut M,
@@ -8,6 +10,7 @@ impl CallFrame {
         exec: ExecCtx,
         code: &FnObj,
         bindings: FrameBindings,
+        sign: Option<FnSign>,
         param: Option<Value>,
     ) -> VmrtRes<Value> {
         use crate::rt::CallExit::*;
@@ -72,7 +75,7 @@ impl CallFrame {
         let mut root = self.increase(machine)?;
         prepare_and_push!(
             root,
-            root.prepare(exec, bindings, code, height, &gas_extra, param, &cap)
+            root.prepare(exec, bindings, code, sign, height, &gas_extra, param, &cap)
         );
 
         loop {
@@ -243,6 +246,7 @@ impl CallFrame {
                                     next_exec,
                                     plan.next_bindings,
                                     plan.fnobj.as_ref(),
+                                    Some(plan.sign),
                                     height,
                                     &gas_extra,
                                     param,
@@ -259,6 +263,7 @@ impl CallFrame {
                                         next_exec,
                                         plan.next_bindings,
                                         plan.fnobj.as_ref(),
+                                        Some(plan.sign),
                                         height,
                                         &gas_extra,
                                         param,

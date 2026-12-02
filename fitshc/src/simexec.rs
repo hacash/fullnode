@@ -150,6 +150,10 @@ fn convert_receipt(r: &SimReceipt, changes: Vec<ChangeRecord>, debug_logs: bool)
         gas_storage: clamp_u64(r.gas_buckets.storage),
         logs: decode_logs(&r.logs, debug_logs),
         changes,
+        // O3 (spec B4, plan §4.7): carry the structured observation through —
+        // failed transactions only (double guard: `SimReceipt` already drops
+        // it on success; a success here drops it again).
+        exit_obs: if r.success { None } else { r.exit_obs.clone() },
     }
 }
 
@@ -629,6 +633,60 @@ mod simexec_tests {
         assert_eq!(
             normalize_error_text("[revert] UserAbort(150): require failed: 401u16"),
             "require failed: 401u16"
+        );
+    }
+
+    /// O3 (spec B4): `convert_receipt` carries `SimReceipt.exit_obs` through
+    /// to the `Receipt` — failed transactions only; a success drops the
+    /// record even when the SimReceipt somehow carries one (double guard).
+    #[test]
+    fn convert_receipt_carries_exit_obs_on_failures_only() {
+        let obs = || vm::diag::ExitObservation {
+            kind: vm::diag::ExitKind::Fault,
+            code: 150,
+            trap: Some(vm::diag::TrapObservation {
+                kind: vm::diag::TrapKind::Require,
+                code: 150,
+                value: Some(Value::U16(404)),
+                depth: 0,
+                contract: None,
+                code_id: [9u8; 32],
+                pc: 12,
+            }),
+            returned: None,
+            gas: None,
+            chain: Vec::new(),
+        };
+        let sim = |success: bool, obs: Option<vm::diag::ExitObservation>| SimReceipt {
+            tx_hash: Hash::default(),
+            height: 1,
+            timestamp: 0,
+            success,
+            error: (!success).then(|| "require failed: 404u16".to_string()),
+            logs: Vec::new(),
+            writes: Vec::new(),
+            gas_buckets: Default::default(),
+            exit_obs: obs,
+        };
+        // Failed + observed → carried.
+        let r = convert_receipt(&sim(false, Some(obs())), Vec::new(), false);
+        assert!(!r.ok);
+        assert_eq!(r.error.as_deref(), Some("require failed: 404u16"));
+        let carried = r.exit_obs.expect("failed receipt must carry the record");
+        assert_eq!(carried.code, 150);
+        assert_eq!(
+            carried.trap.as_ref().and_then(|t| t.value.clone()),
+            Some(Value::U16(404))
+        );
+        // Failed but unobserved (precheck / Off level) → None.
+        let r = convert_receipt(&sim(false, None), Vec::new(), false);
+        assert!(r.exit_obs.is_none());
+        // Success drops the record (§4.6 adoption: success never carries).
+        let r = convert_receipt(&sim(true, Some(obs())), Vec::new(), false);
+        assert!(r.ok);
+        assert!(
+            r.exit_obs.is_none(),
+            "a successful receipt drops the record"
         );
     }
 

@@ -2,11 +2,13 @@ use std::any::Any;
 use std::sync::Arc;
 
 use base::{Context, ExecFrom, GasBuckets, IntentScope, with_exec_from};
+use field::Address;
 use sys::Ret;
 
+use crate::diag::{DIAG_CODE_NONE, EntryHop, ExitKind};
 use crate::frame::CallFrame;
-use crate::rt::{AbstCall, CodeType, EntryKind, FnObj, FrameBindings, ItrErr};
-use crate::value::Value;
+use crate::rt::{AbstCall, CodeType, EntryKind, FnObj, FnSign, FrameBindings, ItrErr};
+use crate::value::{ContractAddress, Value};
 
 use super::{NativeVm, Runtime, VmHost, VmRequest};
 
@@ -16,6 +18,7 @@ impl NativeVm {
             runtime: Runtime::create(height, params),
             entries: Vec::new(),
             deadline: None,
+            diag: Default::default(),
         }
     }
 
@@ -23,12 +26,13 @@ impl NativeVm {
         self.runtime.cfg_height()
     }
 
-    fn push_entry(&mut self, kind: EntryKind) -> Ret<()> {
+    fn push_entry(&mut self, kind: EntryKind, target: Option<Address>) -> Ret<()> {
         self.runtime.enter_reentry().map_err(sys::Error::from)?;
         self.entries.push(super::EntryFrame {
             kind,
             gas_base: self.runtime.gas_use(),
             call_base: kind.call_base(&self.runtime.warm.gas_extra),
+            target,
         });
         Ok(())
     }
@@ -74,22 +78,49 @@ impl NativeVm {
         &mut self,
         ctx: &mut dyn Context,
         kind: EntryKind,
+        target: Option<Address>,
         run: impl FnOnce(&mut Self, &mut dyn Context) -> Result<Value, ItrErr>,
     ) -> Ret<(GasBuckets, Value)> {
-        self.push_entry(kind)?;
+        let outermost = self.entries.is_empty();
+        if outermost && self.diag.on() {
+            // Outermost begin: drop any record left by a previous entry (plan §4.6).
+            self.diag.scratch_reset();
+        }
+        self.push_entry(kind, target)?;
         // Match dev: every VM entry executes under `ExecFrom::Call` (observable by VM-hosted code).
-        let result =
-            with_exec_from(ctx, ExecFrom::Call, |ctx| run(self, ctx)).map_err(sys::Error::from);
+        let exec_result = with_exec_from(ctx, ExecFrom::Call, |ctx| run(self, ctx));
+        // The numeric error code lives on `ItrErr` only; `sys::Error` drops it into
+        // the message text, so capture it before the conversion.
+        let exec_err_code = exec_result.as_ref().err().map(|e| e.0 as u16);
+        let result = exec_result.map_err(sys::Error::from);
         let entry = self.pop_entry()?;
         let settle = self.settle_entry_return_cost(ctx, entry);
-        match (result, settle) {
+        let settle_gas = settle.as_ref().ok().copied();
+        let outcome = match (result, settle) {
             // Live `merge_xret_failure`: kind only upgrades. A revert mixed with a
             // settle fault becomes fault so AstSelect cannot capture the entry.
             (Err(exec_err), Err(settle_err)) => Err(exec_err.merge_upgrade(settle_err)),
             (Err(exec_err), _) => Err(exec_err),
             (Ok(_), Err(settle_err)) => Err(settle_err),
             (Ok(retv), Ok(cost)) => Ok((cost, retv)),
+        };
+        if let Err(final_err) = &outcome {
+            // Failing entry end (any depth): the hop's own classification is the
+            // error it reports — for nested failures this is the carrier code.
+            let depth = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
+            let exit_kind = ExitKind::of_sys(final_err.kind);
+            self.diag_note_entry_failure(
+                entry.kind,
+                entry.target,
+                exit_kind,
+                exec_err_code.unwrap_or(DIAG_CODE_NONE),
+                depth,
+                outermost,
+                None,
+                settle_gas,
+            );
         }
+        outcome
     }
 
     pub(super) fn do_call(
@@ -98,12 +129,104 @@ impl NativeVm {
         exec: crate::rt::ExecCtx,
         code: &FnObj,
         bindings: FrameBindings,
+        sign: Option<FnSign>,
         param: Option<Value>,
     ) -> Result<Value, ItrErr> {
         let mut frame = CallFrame::new();
-        let res = frame.start_call(self, ctx, exec, code, bindings, param);
+        let res = frame.start_call(self, ctx, exec, code, bindings, sign, param);
+        if res.is_err() {
+            // Diag capture (O2): stage the failing call tree's frames before
+            // they are reclaimed; the hop push at this entry's failure end
+            // takes them (Full level only — see diag_stage_call_frames).
+            self.diag_stage_call_frames(&frame);
+        }
         frame.reclaim(self);
         res
+    }
+
+    /// Diag (O2 / D13): stage the failing entry's call-tree frames, deepest first
+    /// (plan §4.5). One level check; nothing below it at Off. Frame `code_id`
+    /// hashes the frame's actually executing bytecode (`Frame.codes`, the
+    /// compiled product for IR-typed code, plan §9); `pc` is the frame's
+    /// execution cursor; `sign` is the frame's function selector (None for
+    /// main / abst / p2sh / test root bodies).
+    fn diag_stage_call_frames(&mut self, tree: &CallFrame) {
+        if !self.diag.full() {
+            return;
+        }
+        let sites = tree
+            .frames
+            .iter()
+            .rev()
+            .map(|f| crate::diag::FrameSite {
+                contract: f
+                    .bindings
+                    .code_contract
+                    .as_ref()
+                    .map(ContractAddress::to_addr),
+                code_id: sys::calculate_hash(f.codes.as_slice()),
+                pc: u32::try_from(f.pc).unwrap_or(u32::MAX),
+                sign: f.sign,
+            })
+            .collect();
+        self.diag.stage_frames(sites);
+    }
+
+    /// Diag: a failing entry end (any depth). `code` is the hop's own numeric
+    /// error code (`DIAG_CODE_NONE` when the failure is textual); `gas` is the
+    /// settled bucket (`None` when settlement itself failed).
+    pub(crate) fn diag_note_entry_failure(
+        &mut self,
+        entry: EntryKind,
+        target: Option<Address>,
+        exit_kind: ExitKind,
+        code: u16,
+        depth: u32,
+        outermost: bool,
+        returned: Option<Value>,
+        gas: Option<GasBuckets>,
+    ) {
+        if !self.diag.on() {
+            return;
+        }
+        let hop = EntryHop {
+            depth,
+            entry,
+            contract: target,
+            exit_kind,
+            code,
+            frames: Vec::new(),
+        };
+        self.diag.close_failed_entry(hop, outermost, returned, gas);
+    }
+
+    /// Diag: the zero-value rule rejected the entry's return value. The hop's
+    /// classification is Revert with no numeric code; the original value is kept
+    /// in `returned`. Frames are empty here: the call tree already unwound
+    /// normally, so per the "successful entries capture nothing" principle the
+    /// stack degrades to a missing field (I8).
+    pub(crate) fn diag_note_rejected_return(
+        &mut self,
+        entry: EntryKind,
+        target: Option<Address>,
+        rv: &Value,
+        gas: Option<GasBuckets>,
+        outermost: bool,
+    ) {
+        if !self.diag.on() {
+            return;
+        }
+        let depth = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
+        let hop = EntryHop {
+            depth,
+            entry,
+            contract: target,
+            exit_kind: ExitKind::Revert,
+            code: DIAG_CODE_NONE,
+            frames: Vec::new(),
+        };
+        self.diag
+            .close_failed_entry(hop, outermost, Some(rv.clone()), gas);
     }
 
     fn main_call_raw(
@@ -114,7 +237,14 @@ impl NativeVm {
     ) -> Result<Value, ItrErr> {
         let fnobj = FnObj::plain(code_type, codes, 0, None);
         let bindings = ctx.main_entry_bindings();
-        let rv = self.do_call(ctx, EntryKind::Main.root_exec(), &fnobj, bindings, None)?;
+        let rv = self.do_call(
+            ctx,
+            EntryKind::Main.root_exec(),
+            &fnobj,
+            bindings,
+            None,
+            None,
+        )?;
         rv.check_vm_boundary_retv()?;
         Ok(rv)
     }
@@ -147,12 +277,15 @@ impl NativeVm {
             .volatile
             .deferred_registry
             .replace_defer_auth(defer_auth);
+        // AbstCall is a 1-byte enum (#[repr(u8)]) with no 4-byte FnSign equivalent, so a hook root frame's sign is always None
+        // (including Construct / Change / Append / Deferred / Permit* / Payable*; the test side falls back to code_id).
         let rv = self.do_call(
             ctx,
             exec,
             hit.fnobj.as_ref(),
             FrameBindings::contract(contract_addr, hit.owner, hit.lib_table)
                 .with_intent_scope(intent_scope),
+            None,
             Some(param),
         );
         self.runtime
@@ -162,9 +295,14 @@ impl NativeVm {
         rv
     }
 
-    pub(super) fn check_vm_return_value(rv: &Value, err_msg: &str) -> Ret<()> {
-        rv.check_vm_boundary_retv().map_err(sys::Error::from)?;
-        let failed = match rv {
+    /// The zero-return success policy as a pure function (O0 pin, plan §8):
+    /// `None` = zero value, the entry accepts the return; `Some(detail)` =
+    /// the caller's entry must revert with `{err_msg} return error {detail}`.
+    /// The text and the acceptance behavior are unchanged from the inline
+    /// match that used to live in `check_vm_return_value`; this extraction
+    /// only makes the policy unit-testable.
+    pub(super) fn zero_return_reject_detail(rv: &Value) -> Option<String> {
+        match rv {
             Value::Nil => None,
             Value::Bool(false) => None,
             Value::Bool(true) => Some("code 1".to_owned()),
@@ -179,8 +317,12 @@ impl NativeVm {
                 .then(|| format!("address {}", addr.to_readable())),
             Value::Tuple(_) | Value::Compo(_) => Some(format!("object {}", rv.to_json())),
             Value::Handle(_) => Some("handle".to_owned()),
-        };
-        match failed {
+        }
+    }
+
+    pub(super) fn check_vm_return_value(rv: &Value, err_msg: &str) -> Ret<()> {
+        rv.check_vm_boundary_retv().map_err(sys::Error::from)?;
+        match Self::zero_return_reject_detail(rv) {
             None => Ok(()),
             Some(detail) => sys::revertf!("{} return error {}", err_msg, detail),
         }
@@ -192,7 +334,7 @@ impl NativeVm {
         code_type: CodeType,
         codes: Arc<[u8]>,
     ) -> Ret<(GasBuckets, Value)> {
-        self.run_entry(ctx, EntryKind::Main, move |vm, ctx| {
+        self.run_entry(ctx, EntryKind::Main, None, move |vm, ctx| {
             vm.main_call_raw(ctx, code_type, codes)
         })
     }
@@ -203,8 +345,14 @@ impl NativeVm {
         code_type: CodeType,
         codes: Arc<[u8]>,
     ) -> Ret<(GasBuckets, Box<dyn Any>)> {
+        let outermost = self.entries.is_empty();
         let (cost, rv) = self.run_main_entry_value(ctx, code_type, codes)?;
-        Self::check_vm_return_value(&rv, "main call")?;
+        if let Err(e) = Self::check_vm_return_value(&rv, "main call") {
+            // Zero-return rejection exit: finalize the observation with the
+            // original value before the textual error leaves the entry.
+            self.diag_note_rejected_return(EntryKind::Main, None, &rv, Some(cost), outermost);
+            return Err(e);
+        }
         Ok((cost, Box::new(rv)))
     }
 
@@ -227,10 +375,21 @@ impl NativeVm {
         param: Value,
     ) -> Ret<(GasBuckets, Box<dyn Any>)> {
         let label = format!("call {}.{:?}", contract_addr, kind);
-        let (cost, rv) = self.run_entry(ctx, EntryKind::Abst, move |vm, ctx| {
+        let target = contract_addr.to_addr();
+        let outermost = self.entries.is_empty();
+        let (cost, rv) = self.run_entry(ctx, EntryKind::Abst, Some(target), move |vm, ctx| {
             vm.abst_call_raw(ctx, kind, contract_addr, intent_scope, param)
         })?;
-        Self::check_vm_return_value(&rv, &label)?;
+        if let Err(e) = Self::check_vm_return_value(&rv, &label) {
+            self.diag_note_rejected_return(
+                EntryKind::Abst,
+                Some(target),
+                &rv,
+                Some(cost),
+                outermost,
+            );
+            return Err(e);
+        }
         Ok((cost, Box::new(rv)))
     }
 
@@ -457,7 +616,7 @@ mod entry_semantics_tests {
         let mut ctx = TestCtx::new();
         assert_eq!(ctx.exec_from(), ExecFrom::Top);
         let (_, rv) = vm
-            .run_entry(&mut ctx, EntryKind::Main, |vm, ctx| {
+            .run_entry(&mut ctx, EntryKind::Main, None, |vm, ctx| {
                 assert_eq!(ctx.exec_from(), ExecFrom::Call);
                 vm.runtime.settle_compute_gas(ctx, 5).unwrap();
                 Ok(Value::Nil)
@@ -472,7 +631,7 @@ mod entry_semantics_tests {
         let mut vm = NativeVm::new(1, STUB_VM_PARAMS);
         let mut ctx = TestCtx::new();
         let err = vm
-            .run_entry(&mut ctx, EntryKind::Main, |vm, ctx| {
+            .run_entry(&mut ctx, EntryKind::Main, None, |vm, ctx| {
                 assert_eq!(ctx.exec_from(), ExecFrom::Call);
                 vm.runtime.settle_compute_gas(ctx, 5).unwrap();
                 Err(ItrErr::new(ItrErrCode::ThrowAbort, "boom"))
@@ -488,9 +647,9 @@ mod entry_semantics_tests {
     fn nested_entries_keep_exec_from_call_and_restore_outer() {
         let mut vm = NativeVm::new(1, STUB_VM_PARAMS);
         let mut ctx = TestCtx::new();
-        vm.run_entry(&mut ctx, EntryKind::Main, |vm, ctx| {
+        vm.run_entry(&mut ctx, EntryKind::Main, None, |vm, ctx| {
             assert_eq!(ctx.exec_from(), ExecFrom::Call);
-            let inner = vm.run_entry(ctx, EntryKind::Abst, |vm, ctx| {
+            let inner = vm.run_entry(ctx, EntryKind::Abst, None, |vm, ctx| {
                 assert_eq!(ctx.exec_from(), ExecFrom::Call);
                 vm.runtime.settle_compute_gas(ctx, 5).unwrap();
                 Ok(Value::Nil)
@@ -511,7 +670,7 @@ mod entry_semantics_tests {
         let mut ctx = TestCtx::new();
         ctx.gas = 10;
         let err = vm
-            .run_entry(&mut ctx, EntryKind::Main, |_vm, _ctx| {
+            .run_entry(&mut ctx, EntryKind::Main, None, |_vm, _ctx| {
                 Err(ItrErr::new(ItrErrCode::ActCallRevert, "biz fail"))
             })
             .unwrap_err();
@@ -538,7 +697,7 @@ mod entry_semantics_tests {
         let mut vm = NativeVm::new(1, STUB_VM_PARAMS);
         let mut ctx = TestCtx::new();
         let err = vm
-            .run_entry(&mut ctx, EntryKind::Main, |vm, ctx| {
+            .run_entry(&mut ctx, EntryKind::Main, None, |vm, ctx| {
                 vm.runtime.settle_compute_gas(ctx, 5).unwrap();
                 Err(ItrErr::new(ItrErrCode::ActCallRevert, "biz fail"))
             })
@@ -556,7 +715,7 @@ mod entry_semantics_tests {
         let mut ctx = TestCtx::new();
         ctx.gas = 10;
         let err = vm
-            .run_entry(&mut ctx, EntryKind::Main, |_vm, _ctx| {
+            .run_entry(&mut ctx, EntryKind::Main, None, |_vm, _ctx| {
                 Err(ItrErr::new(ItrErrCode::ThrowAbort, "boom"))
             })
             .unwrap_err();
@@ -1571,5 +1730,87 @@ mod entry_semantics_tests {
             recompiled, codes,
             "compound item assignment must survive a decompile roundtrip:\n{printed}"
         );
+    }
+
+    // -------------------------------------------------------------------
+    // §function-body-ending (B3) end-to-end: a call body compiled under the shared
+    // `end` completion rule (no synthesized `return nil`, no compile-time
+    // return prohibition) runs through the consensus Main entry — whose
+    // zero-return check accepts the END-produced Nil — and SandboxMain
+    // terminates cleanly; a hand-written non-zero return is rejected by the
+    // entry, never by the compiler.
+    // -------------------------------------------------------------------
+
+    fn compile_call_body(source: &str) -> Vec<u8> {
+        let (tokens, spans) = crate::lang::Tokenizer::new(source.as_bytes())
+            .parse_with_spans()
+            .expect("tokenize");
+        crate::fitshc::call_body::compile_call_body(&tokens, &spans, &[], &[], Some("c.fitsh"))
+            .expect("compile call body")
+    }
+
+    fn run_main_codes(codes: Vec<u8>) -> Ret<Value> {
+        let mut vm = NativeVm::new(1, STUB_VM_PARAMS);
+        let mut ctx = TestCtx::new();
+        vm.run_request(
+            &mut ctx,
+            VmRequest::Main {
+                code_type: CodeType::Bytecode,
+                codes: codes.into(),
+            },
+        )
+        .map(|(_, boxed)| {
+            *boxed
+                .downcast::<Value>()
+                .expect("main entry returns a Value")
+        })
+    }
+
+    fn run_sandbox_codes(codes: Vec<u8>) -> Ret<Value> {
+        let mut vm = NativeVm::new(1, STUB_VM_PARAMS);
+        let mut ctx = TestCtx::new();
+        vm.run_request(
+            &mut ctx,
+            VmRequest::SandboxMain {
+                code_type: CodeType::Bytecode,
+                codes: codes.into(),
+            },
+        )
+        .map(|(_, boxed)| *boxed.downcast::<Value>().expect("sandbox returns a Value"))
+    }
+
+    #[test]
+    fn end_terminated_call_body_passes_the_main_entry_zero_return_check() {
+        use crate::rt::Bytecode as B;
+        // Plain body: single-byte END tail (was PNIL+RET).
+        let codes = compile_call_body("log('a', 1)");
+        assert_eq!(*codes.last().unwrap(), B::END as u8);
+        let rv = run_main_codes(codes).expect("END tail returns Nil — accepted");
+        assert!(rv.is_nil(), "END must settle Nil, got {rv:?}");
+
+        // Hand-written `return nil` keeps the explicit PNIL+RET tail.
+        let codes = compile_call_body("return nil");
+        assert_eq!(*codes.last().unwrap(), B::RET as u8);
+        let rv = run_main_codes(codes).expect("nil return accepted");
+        assert!(rv.is_nil());
+
+        // SandboxMain (test roots) with an END tail terminates cleanly.
+        let codes = compile_call_body("log('sandbox', 1)");
+        let rv = run_sandbox_codes(codes).expect("sandbox END tail terminates cleanly");
+        assert!(rv.is_nil());
+    }
+
+    #[test]
+    fn nonzero_hand_written_return_is_rejected_by_the_chain_entry_only() {
+        // The compiler accepts `return 5`; the consensus Main entry rejects it.
+        let codes = compile_call_body("return 5");
+        let err = run_main_codes(codes).unwrap_err();
+        assert!(err.is_revert(), "{err}");
+        assert_eq!(err.as_str(), "main call return error code 5");
+
+        // The same payload on SandboxMain (a test root) succeeds untouched.
+        let codes = compile_call_body("return 5");
+        let rv = run_sandbox_codes(codes).expect("sandbox accepts any return");
+        assert_eq!(rv, Value::U8(5));
     }
 }

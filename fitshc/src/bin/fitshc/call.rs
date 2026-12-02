@@ -16,6 +16,10 @@ struct CallArgs {
     unbounded: bool,
     messages: Vec<Vec<u8>>,
     blobs: Vec<Vec<u8>>,
+    help: bool,
+    /// PLAN §value level 4: `--addr Name=address` (CONTRACT addresses only) and
+    /// `--const NAME=VAL` (parsed through the ONE literal grammar).
+    cli: fitshc::testrt_front::RunOverrides,
 }
 
 fn parse_call_args(args: &[String], _gas_mode: bool) -> Result<CallArgs, String> {
@@ -29,6 +33,8 @@ fn parse_call_args(args: &[String], _gas_mode: bool) -> Result<CallArgs, String>
         unbounded: false,
         messages: Vec::new(),
         blobs: Vec::new(),
+        help: false,
+        cli: fitshc::testrt_front::RunOverrides::default(),
     };
     let mut pos: Vec<String> = Vec::new();
     let mut i = 0;
@@ -43,8 +49,17 @@ fn parse_call_args(args: &[String], _gas_mode: bool) -> Result<CallArgs, String>
             }};
         }
         match a.as_str() {
+            "--help" | "-h" => me.help = true,
             "--args" => me.args = Some(val!("--args")),
             "--state" => me.state = Some(val!("--state")),
+            "--addr" => {
+                let v = val!("--addr");
+                me.cli.parse_addr_arg(&v)?;
+            }
+            "--const" => {
+                let v = val!("--const");
+                me.cli.parse_const_arg(&v)?;
+            }
             "--deploy" => {
                 let v = val!("--deploy");
                 let (name, path) = v
@@ -89,6 +104,9 @@ fn parse_call_args(args: &[String], _gas_mode: bool) -> Result<CallArgs, String>
             _ => pos.push(a.clone()),
         }
         i += 1;
+    }
+    if me.help {
+        return Ok(me);
     }
     // PLAN T8 positional resolution. Two positionals are `<file> <func>`.
     // One positional is the file only when it looks like a path; a bare
@@ -137,8 +155,44 @@ fn parse_call_args(args: &[String], _gas_mode: bool) -> Result<CallArgs, String>
     Ok(me)
 }
 
+fn call_usage(gas_mode: bool) {
+    let (cmd, summary) = if gas_mode {
+        (
+            "gas",
+            "call one contract function in local simulation and report gas buckets + total",
+        )
+    } else {
+        ("call", "call one contract function in local simulation")
+    };
+    println!(
+        "fitshc {cmd} — {summary}\n\
+         \n\
+         USAGE:\n\
+         \x20   fitshc {cmd} <file.fitsh> <func> [flags]\n\
+         \x20   fitshc {cmd} <func> [flags]                 entry from fitsh.toml [project] main\n\
+         \n\
+         FLAGS:\n\
+         \x20   --args <fitsh values>  comma-separated call arguments\n\
+         \x20   --state <file>         chain state JSON (default: fitsh.toml [test] state)\n\
+         \x20   --addr Name=addr       inherit/library CONTRACT address override (repeatable;\n\
+         \x20                          above state.json addr / fitsh.toml [addr])\n\
+         \x20   --const NAME=VAL       const override: true|false, decimal integer, readable\n\
+         \x20                          address, or 0x-hex bytes (repeatable; above state.json / [const])\n\
+         \x20   --deploy Name=path     extra deploy source (.fitsh or .code; repeatable)\n\
+         \x20   --gas-max <0..=99>     transaction gas ceiling (default 17)\n\
+         \x20   --unbounded            unlimited gas (mutually exclusive with --gas-max)\n\
+         \x20   --message 0x..         attach a 1..=255-byte message (repeatable)\n\
+         \x20   --blob 0x..            attach a <=65535-byte blob (repeatable)\n\
+         \x20   -h, --help             show this help message"
+    );
+}
+
 fn cmd_call_impl(args: &[String], gas_mode: bool) -> Result<(), String> {
     let cargs = parse_call_args(args, gas_mode)?;
+    if cargs.help {
+        call_usage(gas_mode);
+        return Ok(());
+    }
     let entry = Path::new(&cargs.file);
     let state_path = resolve_state_arg(entry, &cargs.state, fitshcfg::TomlFlavor::Release)?;
     let state_text = match &state_path {
@@ -155,6 +209,7 @@ fn cmd_call_impl(args: &[String], gas_mode: bool) -> Result<(), String> {
         cargs.unbounded,
         &cargs.messages,
         &cargs.blobs,
+        &cargs.cli,
     )?;
 
     // Chain + prelude (BTP T6): the SAME executor the test track uses —
@@ -196,10 +251,25 @@ fn cmd_call_impl(args: &[String], gas_mode: bool) -> Result<(), String> {
     let receipt = fitshc::runner::ExecChain::execute_tx(&mut exec, tx);
 
     if !receipt.ok {
-        return Err(format!(
-            "call failed: {}",
-            receipt.error.unwrap_or_default()
-        ));
+        let mut msg = format!("call failed: {}", receipt.error.unwrap_or_default());
+        if let Some(obs) = &receipt.exit_obs {
+            let path = fitshc::testrt::render_receipt_call_path(
+                obs,
+                Some(&cargs.file),
+                &prepared.steps,
+                &prepared.names,
+                &|addr| {
+                    vm::ContractAddress::from_addr(*addr)
+                        .ok()
+                        .and_then(|c| exec.chain.contract_sto(&c).ok().flatten())
+                },
+            );
+            if !path.is_empty() {
+                msg.push('\n');
+                msg.push_str(&path);
+            }
+        }
+        return Err(msg);
     }
     // Output: logs; the fitshc.return topic prints as `return <value>`.
     for log in &receipt.logs {
@@ -230,4 +300,75 @@ pub(super) fn cmd_call(args: &[String]) -> Result<(), String> {
 
 pub(super) fn cmd_gas(args: &[String]) -> Result<(), String> {
     cmd_call_impl(args, true)
+}
+
+#[cfg(test)]
+mod parse_call_args_tests {
+    use super::*;
+    use vm::fitshc::ConstOverride;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn call_and_gas_parse_addr_const_and_help_flags() {
+        for gas_mode in [false, true] {
+            let parsed = parse_call_args(
+                &args(&[
+                    "App.fitsh",
+                    "run",
+                    "--addr",
+                    "Lib=d6xDeezwCY8JnoVtLDME15NJFKCM3deja",
+                    "--const",
+                    "K=0x01",
+                    "--const",
+                    "B=true",
+                    "--const",
+                    "B=false",
+                ]),
+                gas_mode,
+            )
+            .unwrap();
+            assert!(!parsed.help);
+            assert!(parsed.cli.addrs.contains_key("Lib"));
+            assert_eq!(parsed.cli.consts.len(), 2);
+            assert_eq!(
+                parsed
+                    .cli
+                    .consts
+                    .iter()
+                    .find(|(n, _)| n == "B")
+                    .map(|(_, v)| v.clone()),
+                Some(ConstOverride::Bool(false))
+            );
+
+            // --help succeeds without file/func positionals.
+            let help = parse_call_args(&args(&["--help"]), gas_mode).unwrap();
+            assert!(help.help);
+
+            // Non-contract --addr is rejected identically to `fitshc test`.
+            let err = parse_call_args(
+                &args(&[
+                    "App.fitsh",
+                    "run",
+                    "--addr",
+                    "X=1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9",
+                ]),
+                gas_mode,
+            )
+            .err()
+            .unwrap();
+            assert!(err.contains("must be CONTRACT type"), "{err}");
+
+            // Missing `=` and invalid const value error.
+            assert!(
+                parse_call_args(&args(&["App.fitsh", "run", "--addr", "Lib"]), gas_mode).is_err()
+            );
+            assert!(
+                parse_call_args(&args(&["App.fitsh", "run", "--const", "X=nope"]), gas_mode)
+                    .is_err()
+            );
+        }
+    }
 }

@@ -19,6 +19,7 @@ pub struct ResolvedFn {
 pub struct ResolvedCallPlan {
     pub next_bindings: FrameBindings,
     pub fnobj: Arc<FnObj>,
+    pub sign: FnSign,
 }
 
 impl Runtime {
@@ -232,6 +233,7 @@ impl Runtime {
         Ok(ResolvedCallPlan {
             next_bindings,
             fnobj: hit.fnobj,
+            sign: call.selector(),
         })
     }
 }

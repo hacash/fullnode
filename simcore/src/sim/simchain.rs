@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use base::{
     self, Block, BlockRef, ChainId, Context, CoreState, CoreStateRead, DiskDB, Env,
     ExecutionServices, LogEntry, MemDB, StateChunkRef, StateLayer, StateRead, Transaction,
-    TransactionSign, TxInfo, TxRef, VmExecutionParams, VmGasUsage, hac_add_state,
+    TransactionSign, TxInfo, TxRef, VmDiagLevel, VmExecutionParams, VmGasUsage, hac_add_state,
     init_block_contract_storage_budget, settle_block_contract_storage_budget,
 };
 use field::{Address, Amount, Encode, Hash, Timestamp};
@@ -72,6 +72,16 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static VM_METER: std::cell::RefCell<Option<SharedGasMeter>> =
         const { std::cell::RefCell::new(None) };
+    // O3 (plan §4.2/§6, orchestration contract §1.3, D14): diagnostic level for
+    // every VM the metered assigner creates — Full by default (tools may turn
+    // it Off via `SimChain::set_diag_level`). The level is a
+    // per-VM-instance property; this thread-local is only the delivery
+    // channel (same re-install law as the pair above: `reset_meter` arms it
+    // at the start of every block). Block execution never routes through
+    // this assigner — its registry keeps `vm::register_exec`'s plain
+    // assigner, whose VMs stay Off (I7).
+    static VM_DIAG_LEVEL: std::cell::Cell<VmDiagLevel> =
+        const { std::cell::Cell::new(VmDiagLevel::Full) };
 }
 
 fn install_thread_vm_pair(source: Arc<dyn ExecutionServices>, meter: SharedGasMeter) {
@@ -85,7 +95,7 @@ fn metered_vm_assign(_svc: &dyn ExecutionServices, height: u64) -> Box<dyn base:
     // bug): an EmptyVm would execute nothing while reporting success, and a
     // throwaway meter would report zero gas — both are silent wrong
     // answers, so both are hard failures now.
-    let vm = VM_SOURCE
+    let mut vm = VM_SOURCE
         .with(|slot| slot.borrow().clone())
         .and_then(|source| source.assign_vm(height))
         .expect(
@@ -96,6 +106,12 @@ fn metered_vm_assign(_svc: &dyn ExecutionServices, height: u64) -> Box<dyn base:
     let meter = VM_METER
         .with(|slot| slot.borrow().clone())
         .expect("metered vm assigner ran with no thread-local gas meter installed");
+    // O3-A1 (plan §4.2): set the level after creation, before the first
+    // entry — the tool-installed VMs are the only non-Off ones. The wrapper
+    // below must forward `set_diag_level` / `take_exit_observation`; losing
+    // either one silences every receipt observation (plan §9, pinned by
+    // `exit_obs_tests::top_level_require_carries_exit_observation`).
+    vm.set_diag_level(VM_DIAG_LEVEL.with(|c| c.get()));
     Box::new(GasMeteredVm { vm, meter })
 }
 
@@ -152,6 +168,15 @@ impl base::Vm for GasMeteredVm {
     fn runtime_config(&mut self) -> Option<Box<dyn Any>> {
         self.vm.runtime_config()
     }
+    // O3-A4: forward the diag pair exactly like the eight existing
+    // pass-throughs — a missing forward compiles fine and only shows up as
+    // receipts whose `exit_obs` is silently None (plan §9 trap).
+    fn set_diag_level(&mut self, level: VmDiagLevel) {
+        self.vm.set_diag_level(level)
+    }
+    fn take_exit_observation(&mut self) -> Option<Box<dyn Any>> {
+        self.vm.take_exit_observation()
+    }
     fn drain_deferred(&mut self, ctx: &mut dyn Context) -> Rerr {
         self.vm.drain_deferred(ctx)
     }
@@ -190,6 +215,15 @@ pub struct SimReceipt {
     pub writes: Vec<SimWrite>,
     /// Sum of `GasBuckets` over every VM call in this transaction.
     pub gas_buckets: VmGasUsage,
+    /// O3 (plan §4.7, orchestration contract §1.3): structured exit
+    /// observation of the failed entry, consumed from the transaction's own
+    /// VM after `tx.execute` returned Err (context still alive). Present
+    /// only when the transaction FAILED and its VM ran at a non-Off level;
+    /// successes never carry one (even when a swallowed revert left a
+    /// record in the slot), and failures that never entered the VM
+    /// (signature/stamp, init storage budget, precheck, settle/disk) are
+    /// None. Not part of any lock/receipt tuple encoding.
+    pub exit_obs: Option<vm::diag::ExitObservation>,
 }
 
 impl SimReceipt {
@@ -203,6 +237,7 @@ impl SimReceipt {
             logs: Vec::new(),
             writes: Vec::new(),
             gas_buckets: VmGasUsage::default(),
+            exit_obs: None,
         }
     }
 
@@ -310,6 +345,12 @@ pub struct SimChain {
     /// `log('fitshc.debug', ..)` shorthand) can carry Tuple / Compo values.
     /// The contexts created for execution read this flag. Default off.
     debug_logs: bool,
+    /// O3 (plan §4.2/§6, D14): diagnostic level the chain's transaction VMs are
+    /// created with — Full by default (Off/Full two-tier model; defaults to full, can switch to Off for tests),
+    /// handed to each VM by the metered assigner at creation time. Never
+    /// touched by block execution (I7); changing it never changes behavior,
+    /// only what failing receipts carry (I6).
+    diag_level: VmDiagLevel,
 }
 
 impl SimChain {
@@ -354,6 +395,7 @@ impl SimChain {
             deploy_nonces: HashMap::new(),
             accounts,
             debug_logs: false,
+            diag_level: VmDiagLevel::Full,
         })
     }
 
@@ -448,6 +490,11 @@ impl SimChain {
     fn reset_meter(&self) {
         *self.meter.lock().unwrap_or_else(|e| e.into_inner()) = VmGasUsage::default();
         install_thread_vm_pair(self.vm_source.clone(), self.meter.clone());
+        // O3-A3: re-arm the diag level with the meter pair (execute_tx /
+        // advance call this at every block start, before any VM exists), so
+        // two SimChains executing back-to-back on one thread can never leak
+        // a level across their transactions.
+        VM_DIAG_LEVEL.with(|c| c.set(self.diag_level));
     }
     fn take_meter(&self) -> VmGasUsage {
         *self.meter.lock().unwrap_or_else(|e| e.into_inner())
@@ -476,6 +523,19 @@ impl SimChain {
 
     pub fn debug_logs(&self) -> bool {
         self.debug_logs
+    }
+
+    /// O3 (plan §6, D14): pick the diagnostic level for this chain's transaction
+    /// VMs — `Full` (default) captures structured exit observation + entry
+    /// failure chains + call frames (with `sign`), `Off` restores the bare
+    /// pre-O3 face (no capture at all). Takes effect from the next
+    /// `execute_tx` / `advance` (the assigner installs it per VM creation).
+    pub fn set_diag_level(&mut self, level: VmDiagLevel) {
+        self.diag_level = level;
+    }
+
+    pub fn diag_level(&self) -> VmDiagLevel {
+        self.diag_level
     }
 
     /// Frozen read-only root over the settled disk (for queries and asserts).
@@ -592,6 +652,7 @@ impl SimChain {
             deploy_nonces: self.deploy_nonces.clone(),
             accounts: self.accounts.clone(),
             debug_logs: self.debug_logs,
+            diag_level: self.diag_level,
         }
     }
 
@@ -673,6 +734,11 @@ impl SimChain {
         let services: Arc<dyn ExecutionServices> = self.services.clone();
         let env = self.tx_env(height, self.author, tx.as_ref());
         let mut revert_logs: Vec<LogEntry> = Vec::new();
+        // O3-A8: filled by exec_tx_on_draft ONLY when tx.execute failed
+        // inside this block. The other failure paths around this call (init
+        // storage budget above, settle/disk below) never enter the VM, so
+        // they stay None (plan §4.3 "not observable on precheck/settlement failure").
+        let mut exit_obs: Option<vm::diag::ExitObservation> = None;
         match exec_tx_on_draft(
             &services,
             env,
@@ -680,8 +746,13 @@ impl SimChain {
             &tx,
             &mut revert_logs,
             self.debug_logs,
+            &mut exit_obs,
         ) {
             Ok(()) => {
+                // Success: the observation slot is dropped unread — a
+                // swallowed revert must never ride a green receipt
+                // (plan §4.7 "not carried on tx success").
+                drop(exit_obs);
                 let settle =
                     settle_block_contract_storage_budget(&mut draft, &self.vm_params, height)
                         .and_then(|_| {
@@ -714,6 +785,9 @@ impl SimChain {
                 // Reverting transactions still expose their logs (writes
                 // stay discarded); the T6 assert-replay depends on it.
                 receipt.logs = std::mem::take(&mut revert_logs);
+                // O3-A8: this is a failed tx — adopting the observation here
+                // is exactly the plan §4.6 "adopted only on tx failure" site.
+                receipt.exit_obs = exit_obs;
                 receipt.error = Some(error.to_string());
             }
         }
@@ -744,6 +818,11 @@ impl SimChain {
             let mut draft = StateChunkRef::block_draft_on_disk(self.disk.clone(), height);
             let services: Arc<dyn ExecutionServices> = self.services.clone();
             let env = self.tx_env(height, author, prelude.as_ref());
+            // O3-A9: the coinbase prelude is a non-type-3 tx with no VM
+            // entry, and an `advance` failure returns Err without producing
+            // a receipt at all — the observation slot is plumbed through but
+            // never adopted.
+            let mut exit_obs: Option<vm::diag::ExitObservation> = None;
             let outcome = init_block_contract_storage_budget(&mut draft, &self.vm_params, height)
                 .and_then(|_| {
                     exec_tx_on_draft(
@@ -753,6 +832,7 @@ impl SimChain {
                         &prelude,
                         &mut Vec::new(),
                         self.debug_logs,
+                        &mut exit_obs,
                     )
                 })
                 .and_then(|_| {
@@ -1006,6 +1086,7 @@ fn exec_tx_on_draft(
     tx: &TxRef,
     revert_logs: &mut Vec<LogEntry>,
     debug_logs: bool,
+    exit_obs: &mut Option<vm::diag::ExitObservation>,
 ) -> Rerr {
     let child = draft.spawn_tx_child(tx.hash())?;
     let mut ctx = services.clone().create_context(env, child, tx.clone())?;
@@ -1015,6 +1096,23 @@ fn exec_tx_on_draft(
         ctx.as_mut().set_vm_log_relaxed(true);
     }
     let result = tx.execute(ctx.as_mut());
+    // O3-A7 (plan §4.6/§9): the VM lives inside the Context — after the tx
+    // returned (every vm_call / deferred phase put it back into the slot)
+    // and BEFORE `release_chunk` destroys both. `vm_peek` returns None while
+    // a call is still active and lazily creates a fresh VM when the failure
+    // never reached one (precheck): that VM ran no entry, so `take` yields
+    // None and it is dropped with the Context — harmless. The read is
+    // consuming (once); a downcast miss degrades to "no observation" (I8),
+    // never a panic. Only failures are read: successes must drop whatever a
+    // swallowed revert left behind (plan §4.7).
+    if result.is_err() {
+        if let Some(vm) = ctx.vm_peek()
+            && let Some(any) = vm.take_exit_observation()
+            && let Ok(obs) = any.downcast::<vm::diag::ExitObservation>()
+        {
+            *exit_obs = Some(*obs);
+        }
+    }
     let child = ctx.release_chunk()?;
     match result {
         Ok(()) => child.commit_to_parent().map(|_| ()),
@@ -1201,11 +1299,14 @@ pub fn parse_state_json(json: &str, names: &HashMap<String, Address>) -> Ret<Sim
                     .ok_or_else(|| ferr("height must be a non-negative integer".to_string()))?;
             }
             "author" => {
-                let text = value
-                    .as_str()
-                    .ok_or_else(|| ferr("author must be a readable address string".to_string()))?;
-                setup.author = Address::from_readable(text)
-                    .map_err(|e| ferr(format!("author '{text}' invalid: {e}")))?;
+                // PLAN §value: a NAME from the `addr` map or a readable address —
+                // resolved through the run's name table (names first, address
+                // fallback), the same law as every other state.json key.
+                let text = value.as_str().ok_or_else(|| {
+                    ferr("author must be a name from addr or a readable address string".to_string())
+                })?;
+                setup.author =
+                    resolve_state_key(text, names, "author").map_err(|e| ferr(format!("{e}")))?;
             }
             "balances" => {
                 let obj = value
@@ -1298,16 +1399,28 @@ pub fn parse_state_json(json: &str, names: &HashMap<String, Address>) -> Ret<Sim
                     setup.storage.push((addr, parsed));
                 }
             }
-            // TESTRT WP-R4 (REFACTOR-LIST §4.6 old-track tolerance): the
-            // world-layer `names` base is consumed through the RESOLVED name
+            // TESTRT WP-R4 (REFACTOR-LIST §4.6, PLAN §value unified field): the
+            // world-layer `addr` base is consumed through the RESOLVED name
             // map (the CLI builds it before the chain), never through this
-            // text — the chain builder skips it unread, so both tracks
-            // accept names-bearing state.json byte-for-byte identically.
-            "names" => {}
+            // text — the chain builder skips it unread, so both tracks accept
+            // addr-bearing state.json byte-for-byte identically. (The old
+            // `names` spelling is retired; unknown here too.)
+            "addr" => {}
+            // PLAN §value (B2): the CLI-side const override layer — the chain
+            // applies values through the compile, so it skips this unread
+            // (both parsers accept the same documents).
+            "const" => {}
             other => {
+                if other == "names" {
+                    return sys::errf!(
+                        "line {}: unknown top-level field 'names' — the world layer was \
+                         UNIFIED into 'addr' (PLAN §value); rename the field",
+                        entry.key_line
+                    );
+                }
                 return sys::errf!(
                     "line {}: unknown top-level field '{}' \
-                     (supported: height / author / balances / asset_metas / storage)",
+                     (supported: height / author / balances / asset_metas / storage / addr / const)",
                     entry.key_line,
                     other
                 );
@@ -1754,6 +1867,66 @@ pub fn parse_fitsh_literal(text: &str) -> Ret<Value> {
 }
 
 // ============================================================================
+// PLAN §value (B2) — the unified state.json surface chain-side
+// ============================================================================
+
+#[cfg(test)]
+mod b2_state_unification_tests {
+    use super::*;
+
+    /// `author` may be a NAME from the `addr` map — resolved through
+    /// `resolve_state_key` (names first, readable address fallback).
+    #[test]
+    fn author_resolves_through_the_addr_map() {
+        let names: HashMap<String, Address> = [(
+            "vault".to_string(),
+            Address::from_readable("1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9").unwrap(),
+        )]
+        .into_iter()
+        .collect();
+        let json = r#"{
+  "author": "vault",
+  "addr": { "vault": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9" }
+}"#;
+        let setup = parse_state_json(json, &names).expect("author by name resolves");
+        assert_eq!(
+            setup.author.to_readable(),
+            "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9"
+        );
+        // The readable-address form still works (the fallback rung).
+        let setup = parse_state_json(
+            r#"{ "author": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9" }"#,
+            &HashMap::new(),
+        )
+        .expect("author as address resolves");
+        assert_eq!(
+            setup.author.to_readable(),
+            "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9"
+        );
+    }
+
+    /// Both parsers stay in agreement: `addr` / `const` are accepted
+    /// (skipped unread chain-side) and the retired `names` spelling is a
+    /// directed unknown-field error here too.
+    #[test]
+    fn addr_and_const_skipped_names_retired() {
+        let names: HashMap<String, Address> = HashMap::new();
+        let json = r#"{
+  "addr": { "x": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9" },
+  "const": { "K": "0x01" }
+}"#;
+        parse_state_json(json, &names).expect("addr/const documents accepted");
+        let err = parse_state_json(
+            r#"{ "names": { "x": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9" } }"#,
+            &names,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("'names'"), "{err}");
+        assert!(err.to_string().contains("addr"), "{err}");
+    }
+}
+
+// ============================================================================
 // WP2 F2.1 / F2.3 — prelude setter semantics
 // ============================================================================
 
@@ -2160,6 +2333,537 @@ mod metered_vm_tests {
         assert!(
             msg.contains("no thread-local VM source installed"),
             "panic must carry the diagnosis: {msg}"
+        );
+    }
+}
+
+// ============================================================================
+// O3 exit-observation tests (plan §6 O3, WIRING-SPEC §1.7)
+// ============================================================================
+
+#[cfg(test)]
+mod exit_obs_tests {
+    //! O3 acceptance (plan §6 O3, WIRING-SPEC §1.7): the receipt of a failed
+    //! transaction carries the structured exit observation — through BOTH
+    //! wrapper layers (the level is installed by the metered assigner on the
+    //! inner VM, the read goes through `GasMeteredVm`'s forwarded
+    //! `take_exit_observation`: the plan §9 "missing forward" tripwire) — successes
+    //! never carry one, the level boundary holds (Off = nothing at all,
+    //! Full = observation + entry chain + frames), and the block-execution VM
+    //! assigner stays Off (I7).
+
+    use super::*;
+    use protocol::action_std::AstSelect;
+    use vm::action::{
+        ContractDeploy, ContractMainCall, contract_deploy_charge_bytes, contract_protocol_cost_min,
+    };
+    use vm::diag::{ExitKind, TrapKind};
+
+    /// One contract carrying every trap shape the five classes need plus the
+    /// success pair for the swallowed-revert test (the fitshc t7 template —
+    /// simcore cannot depend on fitshc, WIRING-SPEC §1.7).
+    fn obs_contract() -> String {
+        r#"
+pragma fitsh 1.0.0
+contract ObsTarget {
+    function external ok() -> u64 {
+        return 0
+    }
+    function external reject() -> u64 {
+        return 9
+    }
+    function external require404() {
+        require 404u16, false
+    }
+    function external do_throw() {
+        throw 77u8
+    }
+}
+"#
+        .to_string()
+    }
+
+    /// The caller contract for the nested-require shape: `library [Inner]`
+    /// binds to the inner contract's address at compile time
+    /// (`compile_with_names`, the fitsh.toml `[addr]` shape) and the call
+    /// `Inner::require404()` rides a nested Abst entry, coming back as the
+    /// `ActCallError(95)` carrier.
+    fn nested_caller_contract() -> String {
+        r#"
+pragma fitsh 1.0.0
+contract Outer {
+    library [Inner]
+    function external call_inner() {
+        Inner::require404()
+    }
+}
+"#
+        .to_string()
+    }
+
+    fn compile_sto(src: &str) -> vm::contract::ContractSto {
+        let (contract, ..) = vm::fitshc::compiler::compile(src).expect("test contract compiles");
+        contract.into_sto()
+    }
+
+    /// Deploy `sto` with `by` as the deployer (the t7 fixture shape:
+    /// protocol cost computed over an isolated `TestContext`, then a real
+    /// type-3 deploy transaction through the chain).
+    fn deploy(
+        chain: &mut SimChain,
+        by: &sys::Account,
+        sto: vm::contract::ContractSto,
+    ) -> Ret<ContractAddress> {
+        let services = chain.services();
+        let params = services.vm_params().expect("vm params").clone();
+        let main = Address::from(*by.address());
+        let nonce = chain.take_deploy_nonce(&main);
+        let caddr = SimChain::contract_address(&main, nonce);
+        let mut ctx = crate::sim::context::TestContext::new(
+            services.clone(),
+            Arc::new(crate::sim::tx::DummyTx),
+        );
+        base::init_block_contract_storage_budget(&mut ctx.layer, &params, 1)
+            .expect("storage budget init");
+        let mut act = ContractDeploy::new();
+        act.nonce = field::Uint4::from(nonce);
+        act.protocol_cost =
+            contract_protocol_cost_min(&ctx, contract_deploy_charge_bytes(&sto), 10_000)
+                .expect("protocol cost");
+        act.contract = sto;
+        let mut tx = StdTransaction::new_by(
+            hacash_params::TX_TYPE_3,
+            main,
+            Amount::from("1:244").expect("fee"),
+            0,
+        );
+        tx.gas_max = field::Uint1::from(255u8);
+        tx.push_action_in(Arc::new(act));
+        chain.execute_signed(tx, by, &[]).expect_success();
+        Ok(caddr)
+    }
+
+    /// Deploy the nested pair: the caller binds the inner contract's address
+    /// (peeked BEFORE the deploy consumes the nonce), then both deploy.
+    /// Returns (inner, outer).
+    fn deploy_nested(
+        chain: &mut SimChain,
+        by: &sys::Account,
+    ) -> Ret<(ContractAddress, ContractAddress)> {
+        let main = Address::from(*by.address());
+        let inner_addr = chain.peek_deploy_address(&main);
+        let caller_sto = {
+            let (contract, ..) = vm::fitshc::compiler::compile_with_names(
+                &nested_caller_contract(),
+                &[("Inner".to_string(), inner_addr.to_addr())],
+            )
+            .expect("caller contract compiles");
+            contract.into_sto()
+        };
+        let inner = deploy(chain, by, compile_sto(&obs_contract()))?;
+        assert_eq!(inner, inner_addr, "the peek must match the real address");
+        let outer = deploy(chain, by, caller_sto)?;
+        Ok((inner, outer))
+    }
+
+    /// Main-call tx for one of the fixture's functions. `keep_entry_ret =
+    /// false` swaps the entry RET for `PNIL; RET` (the t7 / simchain_core
+    /// shape: the ENTRY returns Nil no matter what the function returned);
+    /// `true` keeps `build_call_codes`'s own RET so the entry returns the
+    /// function's value — the shape the zero-return rejection needs.
+    fn call_tx(
+        by: &sys::Account,
+        caddr: ContractAddress,
+        fname: &str,
+        keep_entry_ret: bool,
+    ) -> StdTransaction {
+        let mut codes = vm::build_call_codes(fname, &[]).expect("call codes");
+        if !keep_entry_ret {
+            codes.pop(); // drop the trailing RET (same shape as simchain_core)
+            codes.push(vm::Bytecode::PNIL as u8);
+            codes.push(vm::Bytecode::RET as u8);
+        }
+        let act = ContractMainCall::from_bytecode(codes).expect("main call action");
+        let main = Address::from(*by.address());
+        let mut tx = StdTransaction::new_by(
+            hacash_params::TX_TYPE_3,
+            main,
+            Amount::from("1:244").expect("fee"),
+            0,
+        );
+        tx.gas_max = field::Uint1::from(255u8);
+        tx.addrlist = field::AddrOrList::from_list(vec![main, caddr.to_addr()]).expect("addrlist");
+        tx.push_action_in(Arc::new(act));
+        tx
+    }
+
+    /// Fresh chain, one funded deployer.
+    fn funded_chain() -> (SimChain, sys::Account, Address) {
+        let mut chain = SimChain::new().expect("sim chain");
+        chain
+            .register_account("alice", "o3-alice-pass")
+            .expect("account");
+        let alice = chain.account("alice").expect("alice").clone();
+        let alice_addr = Address::from(*alice.address());
+        chain
+            .set_balance_hac(&alice_addr, Amount::mei(1_000_000))
+            .expect("fund alice");
+        (chain, alice, alice_addr)
+    }
+
+    // ----------------------------- five failure classes ------------------
+
+    /// Class 1 + the plan §9 tripwire: this observation rode through TWO
+    /// wrapper layers — the Full level was installed by the metered assigner
+    /// (`set_diag_level` forward) and the read left through the
+    /// `take_exit_observation` forward. Either forward missing and this
+    /// receipt silently loses its observation — that is exactly what this
+    /// test pins.
+    #[test]
+    fn top_level_require_carries_exit_observation() {
+        let (mut chain, alice, _) = funded_chain();
+        let target = deploy(&mut chain, &alice, compile_sto(&obs_contract())).expect("deploy");
+        let receipt =
+            chain.execute_signed(call_tx(&alice, target, "require404", false), &alice, &[]);
+        assert!(!receipt.success);
+        assert!(
+            receipt
+                .error
+                .as_deref()
+                .expect("a failed tx carries the error text")
+                .contains("UserAbort(150): require failed: 404u16"),
+            "frozen trap text: {:?}",
+            receipt.error
+        );
+        let obs = receipt
+            .exit_obs
+            .expect("a failed tx at the Full level must carry the exit observation");
+        assert_eq!(obs.kind, ExitKind::Fault);
+        assert_eq!(obs.code, 150, "the outermost entry's own numeric code");
+        let trap = obs.trap.expect("require trap present");
+        assert_eq!(trap.kind, TrapKind::Require);
+        assert_eq!(trap.code, 150);
+        assert_eq!(trap.value, Some(Value::U16(404)));
+        assert_eq!(trap.depth, 0, "the trap was born in the outermost entry");
+        assert!(
+            trap.contract.is_some(),
+            "the trapping frame is contract code"
+        );
+        assert!(obs.gas.is_some(), "settlement survived the trap");
+        assert!(
+            !obs.chain.is_empty(),
+            "Full level records the failure chain"
+        );
+    }
+
+    /// Class 2 — a require born in ANOTHER contract's frame. The engine runs
+    /// a cross-contract call (`library [Inner]` + `Inner::fn()`) as a FRAME
+    /// of the SAME VM entry (`plan_user_call` switches `code_contract`, no
+    /// second entry — so no carrier re-encode happens; see PROGRESS-O3-sim.md
+    /// "contract deviation" for the WIRING-SPEC §1.7 nested-row adjustment). The
+    /// structured observation still pierces the contract boundary: the trap
+    /// carries the INNER contract's address and code identity with the inner
+    /// value — the simcore-level proof that the wiring preserves root-cause
+    /// facts across contracts.
+    #[test]
+    fn cross_contract_require_pierces_with_inner_identity() {
+        let (mut chain, alice, _) = funded_chain();
+        let (inner, outer) = deploy_nested(&mut chain, &alice).expect("nested deploy");
+        let receipt =
+            chain.execute_signed(call_tx(&alice, outer, "call_inner", false), &alice, &[]);
+        assert!(!receipt.success);
+        assert!(
+            receipt
+                .error
+                .as_deref()
+                .expect("a failed tx carries the error text")
+                .contains("UserAbort(150): require failed: 404u16"),
+            "the inner trap text surfaces unchanged: {:?}",
+            receipt.error
+        );
+        let obs = receipt
+            .exit_obs
+            .expect("a cross-contract failure carries the observation");
+        assert_eq!(obs.kind, ExitKind::Fault);
+        assert_eq!(
+            obs.code, 150,
+            "the outermost (only) entry's own code is the trap's code"
+        );
+        let trap = obs.trap.expect("the inner trap must pierce");
+        assert_eq!(trap.kind, TrapKind::Require);
+        assert_eq!(trap.code, 150);
+        assert_eq!(trap.value, Some(Value::U16(404)));
+        assert_eq!(
+            trap.contract,
+            Some(inner.to_addr()),
+            "the trap names the INNER contract's address"
+        );
+        assert_eq!(trap.depth, 0, "a frame call stays inside the one entry");
+        // The code identity hashes the inner function's own compiled bytes
+        // (plan §4.5: the actually executing bytecode).
+        let inner_sto = chain
+            .contract_sto(&inner)
+            .expect("inner contract read")
+            .expect("inner deployed");
+        let inner_fn = inner_sto
+            .userfuncs
+            .iter()
+            .find(|f| f.sign.0 == vm::calc_func_sign("require404"))
+            .expect("inner function present");
+        assert_eq!(
+            trap.code_id,
+            sys::calculate_hash(inner_fn.code_stuff.data.as_slice()),
+            "code id = SHA3 of the inner function's executing bytes"
+        );
+        // Full level: the single hop describes the outermost entry.
+        assert_eq!(obs.chain.len(), 1);
+        assert_eq!(obs.chain[0].code, 150);
+    }
+
+    /// Class 3.
+    #[test]
+    fn throw_carries_thrown_value() {
+        let (mut chain, alice, _) = funded_chain();
+        let target = deploy(&mut chain, &alice, compile_sto(&obs_contract())).expect("deploy");
+        let receipt = chain.execute_signed(call_tx(&alice, target, "do_throw", false), &alice, &[]);
+        assert!(!receipt.success);
+        assert!(
+            receipt
+                .error
+                .as_deref()
+                .expect("a failed tx carries the error text")
+                .contains("ThrowAbort(151): VM return failed: 77u8"),
+            "frozen trap text: {:?}",
+            receipt.error
+        );
+        let obs = receipt
+            .exit_obs
+            .expect("a failed tx carries the observation");
+        assert_eq!(obs.kind, ExitKind::Fault);
+        assert_eq!(obs.code, 151, "the outermost entry's own numeric code");
+        let trap = obs.trap.expect("throw trap present");
+        assert_eq!(trap.kind, TrapKind::Throw);
+        assert_eq!(trap.code, 151);
+        assert_eq!(trap.value, Some(Value::U8(77)));
+        assert_eq!(trap.depth, 0);
+    }
+
+    /// Class 4: the entry returns a non-zero value — the zero-value rule
+    /// rejects with a Revert (frozen text); the observation records the
+    /// ORIGINAL return value and no trap.
+    #[test]
+    fn nonzero_return_rejection_records_returned() {
+        let (mut chain, alice, _) = funded_chain();
+        let target = deploy(&mut chain, &alice, compile_sto(&obs_contract())).expect("deploy");
+        // `keep_entry_ret = true`: the ENTRY returns the function's value.
+        let receipt = chain.execute_signed(call_tx(&alice, target, "reject", true), &alice, &[]);
+        assert!(!receipt.success);
+        assert!(
+            receipt
+                .error
+                .as_deref()
+                .expect("a failed tx carries the error text")
+                .contains("[revert] main call return error code 9"),
+            "frozen rejection text: {:?}",
+            receipt.error
+        );
+        let obs = receipt
+            .exit_obs
+            .expect("a failed tx carries the observation");
+        assert_eq!(obs.kind, ExitKind::Revert);
+        assert!(obs.trap.is_none(), "a rejected return is not a trap");
+        let returned = obs
+            .returned
+            .expect("the original value rides the observation");
+        assert!(
+            matches!(
+                returned,
+                Value::U8(9) | Value::U16(9) | Value::U32(9) | Value::U64(9) | Value::U128(9)
+            ),
+            "the rejected original value, any width: {returned:?}"
+        );
+        assert!(obs.gas.is_some(), "settlement survived the rejection");
+    }
+
+    /// Class 5 (plan §4.3 "not observable on precheck failure"): the tx fails inside
+    /// `precheck_tx` before any VM entry — `vm_peek` lazily builds a fresh
+    /// VM (spec §1.4: harmless — it runs no entry, `take` is None) and the
+    /// receipt stays observation-free with the frozen text.
+    #[test]
+    fn precheck_failure_has_no_exit_observation() {
+        let (mut chain, alice, _) = funded_chain();
+        // Type 3 with NO actions: `precheck_tx` rejects before anything else.
+        let tx = StdTransaction::new_by(
+            hacash_params::TX_TYPE_3,
+            Address::from(*alice.address()),
+            Amount::from("1:244").expect("fee"),
+            0,
+        );
+        let receipt = chain.execute_signed(tx, &alice, &[]);
+        assert!(!receipt.success);
+        assert!(
+            receipt
+                .error
+                .as_deref()
+                .expect("a failed tx carries the error text")
+                .contains("actions cannot be empty"),
+            "frozen precheck text: {:?}",
+            receipt.error
+        );
+        assert!(
+            receipt.exit_obs.is_none(),
+            "a failure that never entered the VM carries no observation"
+        );
+    }
+
+    // ----------------------------- successes -----------------------------
+
+    /// Plan §6 O3 acceptance: a SUCCESSFUL transaction whose path contained
+    /// a swallowed revert (AstSelect skips a reverted child) carries NO
+    /// observation — the second child's entry begin already cleared the
+    /// slot (§4.6), and `execute_tx`'s Ok arm drops it unread anyway (§4.7
+    /// "not carried on tx success even if the slot still holds a swallowed revert record").
+    #[test]
+    fn success_with_swallowed_revert_drops_the_observation() {
+        let (mut chain, alice, _) = funded_chain();
+        let target = deploy(&mut chain, &alice, compile_sto(&obs_contract())).expect("deploy");
+        // select(min=1, max=2): child 1 REVERTS (a non-zero entry return is
+        // the only class AstSelect swallows), child 2 succeeds — the select
+        // is green, so the whole tx succeeds.
+        let boom = ContractMainCall::from_bytecode(
+            vm::build_call_codes("reject", &[]).expect("call codes"),
+        )
+        .expect("main call action");
+        let fine =
+            ContractMainCall::from_bytecode(vm::build_call_codes("ok", &[]).expect("call codes"))
+                .expect("main call action");
+        let select =
+            AstSelect::create_by(1, 2, vec![Arc::new(boom), Arc::new(fine)]).expect("ast select");
+        let main = Address::from(*alice.address());
+        let mut tx = StdTransaction::new_by(
+            hacash_params::TX_TYPE_3,
+            main,
+            Amount::from("1:244").expect("fee"),
+            0,
+        );
+        tx.gas_max = field::Uint1::from(255u8);
+        tx.addrlist = field::AddrOrList::from_list(vec![main, target.to_addr()]).expect("addrlist");
+        tx.push_action_in(Arc::new(select));
+        let receipt = chain.execute_signed(tx, &alice, &[]);
+        assert!(
+            receipt.success,
+            "select(1,2) over [reverted, ok] must succeed: {:?}",
+            receipt.error
+        );
+        assert!(
+            receipt.exit_obs.is_none(),
+            "a green receipt never carries an observation (§4.7)"
+        );
+    }
+
+    // --------------------- level boundary + I6/I3 (sim) ------------------
+
+    /// Level boundary (D14 two-level convergence) riding the sim-side I6/I3
+    /// differential: the same failure scenario at Off / Full — error text, gas
+    /// and state root are IDENTICAL across levels (the level never changes
+    /// behavior), Off captures nothing, Full captures the full observation
+    /// (trap + entry chain + call frames).
+    #[test]
+    fn level_boundary_and_two_level_differential() {
+        fn scenario(level: VmDiagLevel) -> (SimReceipt, Hash) {
+            let (mut chain, alice, _) = funded_chain();
+            chain.set_diag_level(level);
+            let target = deploy(&mut chain, &alice, compile_sto(&obs_contract())).expect("deploy");
+            let receipt =
+                chain.execute_signed(call_tx(&alice, target, "require404", false), &alice, &[]);
+            assert!(!receipt.success);
+            (receipt, chain.state_root())
+        }
+        let off = scenario(VmDiagLevel::Off);
+        let full = scenario(VmDiagLevel::Full);
+        // I6/I3: the level never changes the execution face.
+        assert_eq!(off.0.error, full.0.error, "same text at Off/Full");
+        assert_eq!(
+            off.0.gas_buckets, full.0.gas_buckets,
+            "same gas at Off/Full"
+        );
+        assert_eq!(off.1, full.1, "same state root at Off/Full");
+        // I3: Off is the pre-O3 face — nothing is captured.
+        assert!(off.0.exit_obs.is_none(), "Off must not capture");
+        // Full: observation + trap + entry chain + frames with fnsign.
+        let full_obs = full.0.exit_obs.expect("Full carries the observation");
+        assert!(full_obs.trap.is_some(), "Full sees the trap");
+        assert!(!full_obs.chain.is_empty(), "Full records the entry chain");
+        assert!(
+            !full_obs.chain[0].frames.is_empty(),
+            "Full records the call frames"
+        );
+        assert_eq!(
+            full_obs.chain[0].frames[0].sign,
+            Some(vm::calc_func_sign("require404")),
+            "Full frame carries the user function selector"
+        );
+    }
+
+    // ----------------------------- I7 ------------------------------------
+
+    /// I7 (plan §1.1 result 4 / §6 O3): block execution creates its VMs via
+    /// `vm::register_exec`'s plain assigner (`vm/src/setup.rs`) — nobody may
+    /// arm a diag level there. Proven by driving `exec_tx_on_draft` twice
+    /// over the same failing tx on the same settled disk: the metered
+    /// services capture (wiring sanity), the production block-exec registry
+    /// — the exact shape `chain::apply::execute_block` runs — does not, and
+    /// the failure text is byte-identical (I3 rider).
+    #[test]
+    fn block_exec_production_vm_stays_off() {
+        let (mut chain, alice, _) = funded_chain();
+        let target = deploy(&mut chain, &alice, compile_sto(&obs_contract())).expect("deploy");
+        // Direct `exec_tx_on_draft` drives bypass `execute_signed`, so the tx
+        // must be stamped and signed here or precheck rejects the signature
+        // BEFORE any VM entry (which would make run 1 vacuously pass).
+        let mut unsigned = call_tx(&alice, target, "require404", false);
+        chain
+            .stamp_and_sign(&mut unsigned, &alice, &[])
+            .expect("stamp and sign");
+        let tx: TxRef = Arc::new(unsigned);
+        let height = chain.height() + 1;
+
+        // Run 1 (positive control): the metered pair at the default Full.
+        chain.reset_meter(); // same file: arms VM_SOURCE/VM_METER/VM_DIAG_LEVEL
+        let metered = chain.services();
+        let env = chain.tx_env(height, chain.author, tx.as_ref());
+        let mut draft = StateChunkRef::block_draft_on_disk(chain.disk.clone(), height);
+        let mut obs1 = None;
+        let mut logs1 = Vec::new();
+        let err1 = exec_tx_on_draft(&metered, env, &mut draft, &tx, &mut logs1, false, &mut obs1)
+            .expect_err("the require must fail");
+        assert!(
+            obs1.is_some(),
+            "wiring sanity: the metered VM (Full) must capture"
+        );
+
+        // Run 2 (negative control): the PRODUCTION registry — its assigner is
+        // `vm::register_exec`, the block-execution shape. A failed tx
+        // discards its draft, so the settled disk is unchanged and run 2
+        // rebuilds a fresh draft over the same state.
+        let prod: Arc<dyn ExecutionServices> = Arc::new(
+            app::standard_registry_with_params(&hacash_params::MAINNET_PARAMS)
+                .expect("production registry"),
+        );
+        let env2 = chain.tx_env(height, chain.author, tx.as_ref());
+        let mut draft2 = StateChunkRef::block_draft_on_disk(chain.disk.clone(), height);
+        let mut obs2 = None;
+        let mut logs2 = Vec::new();
+        let err2 = exec_tx_on_draft(&prod, env2, &mut draft2, &tx, &mut logs2, false, &mut obs2)
+            .expect_err("the require must fail identically");
+        assert!(
+            obs2.is_none(),
+            "I7: the block-exec assigner must never arm a diag level"
+        );
+        assert_eq!(
+            err1.to_string(),
+            err2.to_string(),
+            "I3 rider: capture must not change the failure face"
         );
     }
 }

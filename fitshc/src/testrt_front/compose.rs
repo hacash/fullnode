@@ -22,12 +22,11 @@ use super::resolve::{
     bare_calls, bare_maincall_calls, blind_use_hint, check_deploy_site_arity, check_hook_names,
     collect_assert_lines, collect_call_contracts, collect_main_points, collect_main_refs,
     collect_submit_refs, compile_maincall_template, maincall_libs, root_libs, selector_collisions,
-    uses_test_hooks,
 };
 use super::{
     DeployRt, FuncRt, LintReport, MaincallTemplate, Overlay, PreludeCtx, PreparedFile,
-    PreparedRoot, PreparedSection, PreparedStep, SectionRt, debug_toml, release_toml, test_cfg,
-    with_prefix,
+    PreparedRoot, PreparedSection, PreparedStep, RunOverrides, SectionRt, debug_toml,
+    merge_const_overrides, release_toml, state_const_layer, test_cfg, with_prefix,
 };
 
 /// The shared prepare face (BTP T6): identity table (world base +
@@ -36,14 +35,19 @@ use super::{
 /// instances and the ordered prelude steps. ONE planner serves `test`
 /// (one context per section) and `call`/`gas` (one context for every
 /// section in file order).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_prelude(
     rt: &SectionRt,
-    world_names: &[crate::teststate::WorldNameEntry],
+    world_names: &[crate::teststate::WorldAddrEntry],
     debug_mode: bool,
     entry: &Path,
     entry_contracts: &[String],
     assert_lines: bool,
     require_as_assert: bool,
+    // PLAN §value levels 3+4: CLI --addr / merged const chain (see
+    // prepare_file_in_flavor — the layers are folded by the caller).
+    addr_cli: BTreeMap<String, Address>,
+    consts: Vec<(String, vm::fitshc::ConstOverride)>,
 ) -> Result<PreludeCtx, String> {
     let mut ctx = PreludeCtx::new(
         entry,
@@ -54,6 +58,8 @@ pub(super) fn prepare_prelude(
         require_as_assert,
         Overlay::Debug,
         false,
+        addr_cli,
+        consts,
     )?;
     ctx.run_section(rt, &rt.file_label)?;
     Ok(ctx)
@@ -64,7 +70,7 @@ pub(super) fn prepare_prelude(
 fn prepare_section(
     rt: SectionRt,
     file_consts: &[(String, Box<dyn IRNode>)],
-    world_names: &[crate::teststate::WorldNameEntry],
+    world_names: &[crate::teststate::WorldAddrEntry],
     debug_mode: bool,
     // F8.11: the entry file and its own contract names — a deploy whose
     // name matches one of these deploys the entry file itself.
@@ -74,6 +80,9 @@ fn prepare_section(
     // assert/abort source-line receipts (`--assert-lines`).
     assert_lines: bool,
     require_as_assert: bool,
+    // PLAN §value levels 3+4 (folded by the caller).
+    addr_cli: BTreeMap<String, Address>,
+    const_overrides: Vec<(String, vm::fitshc::ConstOverride)>,
 ) -> Result<PreparedSection, String> {
     let section = rt.name.clone();
     let file = rt.file_label.clone();
@@ -87,6 +96,8 @@ fn prepare_section(
         entry_contracts,
         assert_lines,
         require_as_assert,
+        addr_cli,
+        const_overrides.clone(),
     )?;
     let prelude_steps = std::mem::take(&mut ctx.steps);
     let post_prelude_counters = ctx.counters.clone();
@@ -94,6 +105,9 @@ fn prepare_section(
     let default_by = ctx.default_by.clone();
     let names = std::mem::take(&mut ctx.names);
     let contract_order = std::mem::take(&mut ctx.contract_order);
+    let runtime_bound = std::mem::take(&mut ctx.runtime_bound);
+    let addr_cli = std::mem::take(&mut ctx.addr_cli);
+    let world_forms = std::mem::take(&mut ctx.world_forms);
 
     // ---- const table (uniform injection across all units) ----
     // WP-R4 (REFACTOR-LIST §4.3) value-slot projection narrowing: only `caller` (system base)
@@ -271,18 +285,11 @@ fn prepare_section(
             continue;
         }
         let mut used: Vec<String> = Vec::new();
-        let mut uses_test = false;
         for g in splice_closure(&f.name) {
             for name in collect_call_contracts(&g.body_tokens) {
                 if !used.contains(&name) {
                     used.push(name);
                 }
-            }
-            // GP-T456 T4: a `test.*` call anywhere in the closure binds the
-            // test slot (never a rejection — the binding exists so the
-            // misuse reaches the chain side and fails there).
-            if !uses_test && uses_test_hooks(&g.body_tokens) {
-                uses_test = true;
             }
         }
         // First-appearance order starts from the template's own body.
@@ -292,7 +299,12 @@ fn prepare_section(
                 own.push(name.clone());
             }
         }
-        let (libs, contracts) = maincall_libs(&names, &own, uses_test);
+        // plan §domain-table: the unit projects the segment's domain table —
+        // signer slot 0 + the referenced callable contracts only. `main` /
+        // `test` never project here: a `main.*`/`test.*` call inside a
+        // main-call unit is the natural `no lib binding` compile error.
+        let (libs, contracts) = maincall_libs(&names, &own)
+            .map_err(|e| blind_use_hint(with_prefix(&file, e), world_names))?;
         let codes =
             compile_maincall_template(f, &libs, &consts, &file, maincall_unit.clone(), &rt.macros)
                 .map_err(|e| blind_use_hint(with_prefix(&file, e), world_names))?;
@@ -315,7 +327,10 @@ fn prepare_section(
         check_deploy_site_arity(&f.body_tokens, &f.body_spans)?;
         let mut unit = inline_unit.clone();
         unit.insert(0, f.to_splice_fn(&file)?);
-        let libs = root_libs(&names, &contract_order);
+        // plan §domain-table: the root unit projects ONLY the injected main/test
+        // slot bindings (declared by the segment's lib rows); link and
+        // account rows stay address values.
+        let libs = root_libs(&rt);
         let codes = compile_call_body_unit_with_macros(
             &f.body_tokens,
             &f.body_spans,
@@ -340,7 +355,6 @@ fn prepare_section(
             ),
             &rt.body_text,
             rt.body_line_off,
-            &rt.frag_sources,
             &rt.files,
             &rt.file_lines,
         );
@@ -368,11 +382,7 @@ fn prepare_section(
                 ));
             }
         }
-        let lib_table = libs
-            .iter()
-            .enumerate()
-            .map(|(i, l)| (l.name.clone(), i as u8))
-            .collect();
+        let lib_table = libs.iter().map(|l| (l.name.clone(), l.slot)).collect();
         prepared_roots.push(PreparedRoot {
             name: f.name.clone(),
             codes,
@@ -509,6 +519,10 @@ fn prepare_section(
         require_as_assert,
         lockscripts,
         kernel_ids: ctx.kernel_ids.into_iter().collect(),
+        const_overrides,
+        runtime_bound,
+        addr_cli,
+        world_forms,
     })
 }
 
@@ -536,17 +550,27 @@ struct SectionOrigin {
 /// track), so the run's `assert_lines` / `require_as_assert` ride along
 /// and the ENTRY file's compile lands on the same memoization key as the
 /// caller's own — the entry file compiles exactly once
-/// (`compile_fitsh_tests_cached`).
+/// (`compile_fitsh_tests_cached`). PLAN §value (B2): `const_overrides` rides
+/// too — it is part of the memoization key, so the caller MUST pass the
+/// same folded chain or the entry file would compile twice.
 fn collect_sections(
     path: &Path,
     seen_sections: &mut BTreeSet<String>,
     out: &mut Vec<SectionOrigin>,
     assert_lines: bool,
     require_as_assert: bool,
+    const_overrides: Vec<(String, vm::fitshc::ConstOverride)>,
+    overlay: Overlay,
 ) -> Result<(), String> {
     let file = path.display().to_string();
     let source = std::fs::read_to_string(path).map_err(|e| format!("reading {file}: {e}"))?;
-    let cfg = test_cfg(&debug_toml(path)?, false, assert_lines, require_as_assert)?;
+    let cfg = test_cfg(
+        &overlay.toml(path)?,
+        false,
+        assert_lines,
+        require_as_assert,
+        const_overrides,
+    )?;
     let tc = crate::testrt::compile_fitsh_tests_cached(&source, path, &cfg, &[])
         .map_err(|e| with_prefix(&file, e))?;
     let tests = &tc.tests_release;
@@ -575,7 +599,14 @@ fn collect_sections(
 /// artifacts. `prepare_file_in_flavor` is the `--debug` variant (WP3 F3.5,
 /// C-12): deployed contracts carry the debug artifact there.
 pub fn prepare_file(entry: &Path, state_text: &str) -> Result<PreparedFile, String> {
-    prepare_file_in_flavor(entry, state_text, false, false, false)
+    prepare_file_in_flavor(
+        entry,
+        state_text,
+        false,
+        false,
+        false,
+        &RunOverrides::default(),
+    )
 }
 
 /// The flavor-aware prepare: `debug_mode = true` deploys the debug artifact
@@ -588,15 +619,30 @@ pub fn prepare_file(entry: &Path, state_text: &str) -> Result<PreparedFile, Stri
 /// WP5 (C-2): `assert_lines` compiles every deployed contract source with
 /// the contract assert/abort source-line receipts switch. Contract artifacts
 /// are byte-identical when it is false (the default).
+///
+/// PLAN §value: `cli` is the level-4 override layer (`--addr` / `--const`);
+/// the effective const chain folds low → high here:
+/// layered fitsh.toml (2) < state.json `addr` contract entries + `const`
+/// (3) < CLI (4).
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_file_in_flavor(
     entry: &Path,
     state_text: &str,
     debug_mode: bool,
     assert_lines: bool,
     require_as_assert: bool,
+    cli: &RunOverrides,
 ) -> Result<PreparedFile, String> {
     let file = entry.display().to_string();
     let state = parse_state_json(state_text)?;
+    let toml = debug_toml(entry)?;
+    // PLAN §value: the ONE const chain, folded low → high.
+    let const_overrides = merge_const_overrides(&[
+        fitshcfg::const_scalar_overrides(&toml)?,
+        state_const_layer(&state),
+        cli.consts.clone(),
+    ]);
+    let addr_cli = cli.addrs.clone();
 
     // Sections of the entry file plus includes; the entry file's top-level
     // consts join every section's injection (the PLAN.exp precedent).
@@ -605,10 +651,11 @@ pub fn prepare_file_in_flavor(
     let entry_source =
         std::fs::read_to_string(entry).map_err(|e| format!("reading {file}: {e}"))?;
     let cfg = test_cfg(
-        &debug_toml(entry)?,
+        &toml,
         debug_mode,
         assert_lines,
         require_as_assert,
+        const_overrides.clone(),
     )?;
     let tc = crate::testrt::compile_fitsh_tests_cached(&entry_source, entry, &cfg, &[])
         .map_err(|e| with_prefix(&file, e))?;
@@ -646,6 +693,8 @@ pub fn prepare_file_in_flavor(
         &mut section_origins,
         assert_lines,
         require_as_assert,
+        const_overrides.clone(),
+        Overlay::Debug,
     )?;
 
     let mut sections = Vec::new();
@@ -654,17 +703,19 @@ pub fn prepare_file_in_flavor(
         // F8.3: `with_prefix` is idempotent — a message that already names
         // the file (the compiler's `file:line:` shape, the DSL cursor's
         // nested context) is not prefixed a second time.
-        let rt = parse_section_body(&so.section, &so.origin, &label)
+        let rt = parse_section_body(&so.section, &label, &const_overrides)
             .map_err(|e| with_prefix(&label, e))?;
         let prepared = prepare_section(
             rt,
             &file_consts,
-            &state.names,
+            &state.addr,
             debug_mode,
             entry,
             &entry_contracts,
             assert_lines,
             require_as_assert,
+            addr_cli.clone(),
+            const_overrides.clone(),
         )
         .map_err(|e| with_prefix(&label, e))?;
         for lint in &prepared.lints {
@@ -746,12 +797,21 @@ pub fn execute_prelude(
             crate::runner::print_receipt_logs(&receipt, names);
         }
         if !receipt.ok {
-            return Err(format!(
+            let mut msg = format!(
                 "line {}: prelude deploy of '{}' failed: {}",
                 dep.line,
                 dep.name,
                 receipt.error.unwrap_or_default()
-            ));
+            );
+            if let Some(obs) = &receipt.exit_obs {
+                let path =
+                    crate::testrt::render_receipt_call_path(obs, None, steps, names, &|_| None);
+                if !path.is_empty() {
+                    msg.push('\n');
+                    msg.push_str(&path);
+                }
+            }
+            return Err(msg);
         }
     }
     Ok(())
@@ -793,11 +853,13 @@ pub struct CallPrelude {
 
 /// Prepare the call/gas prelude: same parser, same planner, same executor
 /// as `fitshc test` (BTP T6). `extras` is the `--deploy Name=path` list,
-/// appended after every section's steps.
+/// appended after every section's steps. `cli` carries level-4 CLI overrides
+/// (`--addr` / `--const`) folded identically to `fitshc test`.
 pub fn prepare_call_prelude(
     entry: &Path,
     state_text: &str,
     extras: &[(String, PathBuf)],
+    cli: &RunOverrides,
 ) -> Result<CallPrelude, String> {
     let file = entry.display().to_string();
     let state = parse_state_json(state_text)?;
@@ -805,26 +867,29 @@ pub fn prepare_call_prelude(
     // Release overlay: the call/gas preparation reads `fitsh.release.toml`
     // (src maps, addr tables, const overrides).
     let toml = release_toml(entry)?;
-    let cfg = crate::BuildConfig {
-        emit_artifacts: false,
-        src_map: toml.src.clone(),
-        const_overrides: fitshcfg::const_scalar_overrides(&toml)?,
-        ..Default::default()
-    };
-    let tc = crate::compile_fitsh_tests_with_calcs(&source, entry, &cfg, &[])
+    // PLAN §value: the same const chain as the test track (toml < state.json < CLI).
+    let const_overrides = merge_const_overrides(&[
+        fitshcfg::const_scalar_overrides(&toml)?,
+        state_const_layer(&state),
+        cli.consts.clone(),
+    ]);
+    let cfg = test_cfg(&toml, false, false, false, const_overrides.clone())?;
+    let tc = crate::testrt::compile_fitsh_tests_cached(&source, entry, &cfg, &[])
         .map_err(|e| with_prefix(&file, e))?;
-    let tests = tc.tests_release;
+    let tests = &tc.tests_release;
     let entry_contracts: Vec<String> = tests.contracts.iter().map(|(n, _)| n.clone()).collect();
 
     let mut ctx = PreludeCtx::new(
         entry,
         &entry_contracts,
-        &state.names,
+        &state.addr,
         false, // release artifacts
         false, // no assert-line receipts on call/gas
         false,
         Overlay::Release,
         true, // cross-section duplicate deploys reuse the first plan
+        cli.addrs.clone(),
+        const_overrides.clone(),
     )?;
 
     // Sections in file order (the same include-merge law as the test track).
@@ -836,6 +901,11 @@ pub fn prepare_call_prelude(
         &mut section_origins,
         false,
         false,
+        // IMP-3: a clone — the folded chain also threads into
+        // `parse_section_body` for every section below (value-less segment
+        // consts ride the same feed the test path uses).
+        const_overrides.clone(),
+        Overlay::Release,
     )?;
     // `--deploy Name=path` extras: planned FIRST (their addresses join the
     // name table so in-section compiles backfill against them) but their
@@ -849,7 +919,7 @@ pub fn prepare_call_prelude(
     let mut first_by: Option<String> = None;
     for so in &section_origins {
         let label = so.origin.display().to_string();
-        let rt = parse_section_body(&so.section, &so.origin, &label)
+        let rt = parse_section_body(&so.section, &label, &const_overrides)
             .map_err(|e| with_prefix(&label, e))?;
         let dby = PreludeCtx::section_default_by(&rt.accounts, &ctx.world_forms, &ctx.world_order);
         if !rt.accounts.is_empty() && first_by.is_none() {

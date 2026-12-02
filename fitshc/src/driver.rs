@@ -85,10 +85,12 @@ mod driver_tests {
         vec![
             CallBodyLib {
                 name: "__main__".to_string(),
+                slot: 0,
                 addr: None,
             },
             CallBodyLib {
                 name: "Pool".to_string(),
+                slot: 1,
                 addr: Some(Address::from(bytes)),
             },
         ]

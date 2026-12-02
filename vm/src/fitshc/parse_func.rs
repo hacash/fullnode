@@ -580,9 +580,10 @@ pub fn parse_function(state: &mut ParseState, consume_kw: bool) -> Ret<(Func, So
         if state.in_lockscript {
             state.lockscript_last_libs = libs_for_leaf.iter().map(|(_, a)| *a).collect();
         }
-        let libs_some: Vec<(String, Option<field::Address>)> = libs_for_leaf
+        let libs_some: Vec<super::compile_body::LibSlotEntry> = libs_for_leaf
             .iter()
-            .map(|(n, a)| (n.clone(), Some(*a)))
+            .enumerate()
+            .map(|(i, (n, a))| (n.clone(), i as u8, Some(*a)))
             .collect();
         let (irnodes, compiled, source_map) = compile_body_with_macros(
             body_tokens,

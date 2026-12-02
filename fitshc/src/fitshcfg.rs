@@ -55,7 +55,10 @@
 //! LibMath = "libs/LibMath.fitsh"  # optional path when the name ≠ stem
 //!
 //! [const]
-//! OWNER_A = "1Mz…"             # overlay source consts (address or integer)
+//! OWNER_A = "1Mz…"             # overlay source consts; every value rides the
+//!                              # ONE literal grammar (bool / decimal integer /
+//!                              # readable address / 0x-hex bytes, see
+//!                              # parse_const_scalar)
 //! ```
 //!
 //! Flavor overlays: after `fitsh.toml`, `fitsh.debug.toml` (debug / test) or
@@ -146,7 +149,8 @@ pub struct FitshToml {
     pub unlock_sat: Vec<UnlockPay>,
     pub unlock_asset: Vec<UnlockAsset>,
     pub unlock_diamond: Vec<UnlockDiamonds>,
-    /// `[const]` — const name → raw value text (address or integer).
+    /// `[const]` — const name → raw literal text (parsed by
+    /// [`parse_const_scalar`]: bool / integer / readable address / 0x hex).
     pub consts: BTreeMap<String, String>,
 }
 
@@ -1180,10 +1184,9 @@ pub fn merge_addrs(
     merged.into_iter().collect()
 }
 
-/// `[const]` values that are fixed-length scalars: `true`/`false`, an integer,
-/// or a readable address. Anything else is skipped (the compile reports a
-/// missing overlay only when the name is referenced... callers pass the list
-/// through; a value that parses as none of the three is an error).
+/// `[const]` values parsed through the ONE literal-form override grammar
+/// ([`parse_const_scalar`]). A value that parses as none of the forms is an
+/// error at toml load.
 pub fn const_scalar_overrides(
     toml: &FitshToml,
 ) -> Result<Vec<(String, vm::fitshc::ConstOverride)>, String> {
@@ -1194,22 +1197,39 @@ pub fn const_scalar_overrides(
     Ok(out)
 }
 
-fn parse_const_scalar(name: &str, raw: &str) -> Result<vm::fitshc::ConstOverride, String> {
+/// The ONE literal-form override parser (PLAN §value) shared by every override
+/// source — `fitsh.toml [const]`, `state.json` const entries and CLI
+/// `--const NAME=VAL`. Grammar (the `ArgLiteral` / `construct_argv` law):
+/// `true`/`false` → bool, a decimal integer → integer, a readable address →
+/// address, a `0x`-prefixed hex string (bare `0x` = the empty byte string)
+/// → bytes.
+pub fn parse_const_scalar(name: &str, raw: &str) -> Result<vm::fitshc::ConstOverride, String> {
     use vm::fitshc::ConstOverride;
-    if raw == "true" {
+    let text = raw.trim();
+    if text == "true" {
         return Ok(ConstOverride::Bool(true));
     }
-    if raw == "false" {
+    if text == "false" {
         return Ok(ConstOverride::Bool(false));
     }
-    if let Ok(n) = raw.parse::<u128>() {
+    if let Some(hexpart) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        if hexpart.len() % 2 == 0
+            && let Ok(b) = hex::decode(hexpart)
+        {
+            return Ok(ConstOverride::Bytes(b));
+        }
+        return Err(format!(
+            "const '{name}' = {raw:?} is not valid 0x-prefixed hex bytes"
+        ));
+    }
+    if let Ok(n) = text.parse::<u128>() {
         return Ok(ConstOverride::Int(n));
     }
-    if let Ok(addr) = Address::from_readable(raw) {
+    if let Ok(addr) = Address::from_readable(text) {
         return Ok(ConstOverride::Address(addr));
     }
     Err(format!(
-        "[const] {name} = {raw:?} is not a bool, integer, or address"
+        "const '{name}' = {raw:?} is not a bool, integer, readable address, or 0x-hex bytes"
     ))
 }
 

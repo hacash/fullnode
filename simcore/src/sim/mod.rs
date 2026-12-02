@@ -71,6 +71,8 @@
 //! Adding a mainnet-style cap to these paths is out of scope by decision
 //! C-11; a genuinely needed new divergence belongs in this list first.
 
+#[cfg(test)]
+mod characterization_ast_select_tests;
 pub mod context;
 pub mod disk;
 pub mod dualchain;

@@ -1,3 +1,4 @@
+use super::USER_SLOT_MAX;
 use super::compile_body::{CompiledCode, compile_body_with_macros};
 use super::parse_func::{
     parse_func_body_tokens_spans, parse_func_sig, parse_function, parse_inline_function,
@@ -120,6 +121,36 @@ pub fn parse_top_level(state: &mut ParseState) -> Ret<()> {
                 state.file.as_deref(),
             )?;
         }
+        // Plan §preprocess — macro collection runs AFTER `include` completes (the
+        // loader spliced every fragment into this block's token range already)
+        // and BEFORE any function body compiles. A block's macros are visible
+        // block-wide regardless of textual position: a function declared
+        // before a `define` expands it exactly like one declared after. The
+        // old sequential law (a body only saw the macros declared above it)
+        // is retired; `hygienize_locals` still receives the full avoid-name
+        // set because every body compiles with this complete table.
+        for (def, at) in collect_block_macros(
+            state,
+            state.idx,
+            block_close_index(&state.tokens, state.idx),
+        )? {
+            if state.macros.iter().any(|m| m.name == def.name) {
+                return Err(state.errf_at(at, format!("duplicate macro '{}'", def.name)));
+            }
+            // WP-C (§3.2.3): macros share the unit namespace with unit
+            // functions and consts.
+            if state.unit_fns.iter().any(|f| f.name == def.name) {
+                return Err(state.errf_at(
+                    at,
+                    format!(
+                        "redeclaration: macro '{}' is already declared as a function \
+                         or inline function of this unit",
+                        def.name
+                    ),
+                ));
+            }
+            state.macros.push(def);
+        }
         state.call_table = block_tables.get(parsed_blocks).cloned().unwrap_or_default();
         parsed_blocks += 1;
 
@@ -173,7 +204,10 @@ pub fn parse_top_level(state: &mut ParseState) -> Ret<()> {
         match state.current() {
             None => break,
             Some(Identifier(word)) if word == "debug" => parse_debug_section(state)?,
-            Some(Identifier(word)) if word == "include" => parse_include(state)?,
+            // `include` is a hard keyword (plan §preprocess). The vm-level entry
+            // records the path only — loading is the fitshc loader's job
+            // (include.rs splices before the vm sees the stream).
+            Some(Keyword(KwTy::Include)) => parse_include(state)?,
             Some(_) => {
                 return errf!(
                     "{}unexpected token {} after contract/lockscript end (expected 'debug <name> {{ .. }}' or 'include \"path\"')",
@@ -348,6 +382,19 @@ fn parse_optional_const_type(state: &mut ParseState) -> Ret<Option<ValueTy>> {
     Ok(Some(ty))
 }
 
+/// One item of a `contract`/`lockscript` block's DOMAIN TABLE (plan §domain-table):
+/// the rows are the top-level functions (incl. the `inline` / `rv64im`
+/// forms), `const` and `library`; `define` macros are collected after
+/// `include` completes and occupy no row; `inherit` is stored SEPARATELY as
+/// the parent-contract list (`Contract::inh` — never a lib row). The call
+/// slot indexes are fixed when a compile unit PROJECTS the table: user
+/// slots ascend `0..=USER_SLOT_MAX` in `library` declaration order (the
+/// on-chain contract lib table, `ContractSto.library`), 200 slots — the
+/// compiler cap (the chain's own `SpaceCap::library = 64` and the tx
+/// `AddrOrList` limit stay tighter). `lib <name> = <slot>` declarations are
+/// a DEBUG-SEGMENT grammar only — never legal at contract top level: the
+/// injected slot band (200..=255) and the harness names main/test do not
+/// exist here.
 fn parse_contract_body_item(state: &mut ParseState) -> Ret<()> {
     state.skip_soft_separators();
     if matches!(state.current(), Some(Identifier(word)) if word == "define") {
@@ -365,24 +412,42 @@ fn parse_contract_body_item(state: &mut ParseState) -> Ret<()> {
             state.advance();
             let explicit_ty = parse_optional_const_type(state)?;
 
-            // Expect '='
-            if let Some(Keyword(KwTy::Assign)) = state.current() {
+            // PLAN §value: the initial value is OPTIONAL (`const NAME: ty`) — the
+            // value comes from the override chain (fitsh.toml [const] <
+            // state.json `const`/`addr` < CLI --const); the parse fails only
+            // when no source provides one. A written initial value stays the
+            // lowest-priority default (an override of the same name replaces
+            // it).
+            let literal = if let Some(Keyword(KwTy::Assign)) = state.current() {
                 state.advance();
-            } else {
-                return errf!("{}expected '=' after const name", state.pos_here());
-            }
 
-            // Parse the const value
-            let token = state
-                .current()
-                .cloned()
-                .ok_or_else(|| "expected const value but got EOF".to_string())?;
-            state.advance();
-            let inferred = inferred_const_ty(&token);
-            let mut literal = crate::lang::parse_const_literal(token, explicit_ty)?;
-            if let Some((_, over)) = state.const_overrides.iter().find(|(n, _)| n == &name) {
-                literal.node = apply_const_override(explicit_ty.or(inferred), over)?;
-            }
+                // Parse the const value
+                let token = state
+                    .current()
+                    .cloned()
+                    .ok_or_else(|| "expected const value but got EOF".to_string())?;
+                state.advance();
+                let inferred = inferred_const_ty(&token);
+                let mut literal = crate::lang::parse_const_literal(token, explicit_ty)?;
+                if let Some((_, over)) = state.const_overrides.iter().find(|(n, _)| n == &name) {
+                    literal.node = apply_const_override(explicit_ty.or(inferred), over)?;
+                }
+                literal
+            } else {
+                let Some((_, over)) = state.const_overrides.iter().find(|(n, _)| n == &name) else {
+                    return errf!(
+                        "{}const '{}' has no initial value and no override provides one \
+                         (set [const] {name} = … in fitsh.toml, pass --const {name}=…, \
+                         or add a state.json const/addr entry)",
+                        state.pos_here(),
+                        name
+                    );
+                };
+                crate::lang::ConstLiteral {
+                    node: apply_const_override(explicit_ty, over)?,
+                    display: format!("override({name})"),
+                }
+            };
 
             if state.consts.iter().any(|(n, _)| n == &name) {
                 return errf!("{}duplicate const '{}'", state.pos_here(), name);
@@ -409,6 +474,20 @@ fn parse_contract_body_item(state: &mut ParseState) -> Ret<()> {
                 state.pos_here()
             );
         }
+        // plan §domain-table: `lib <name> = <slot>` is a debug-segment declaration
+        // (the injected slot band and the harness names live there). A
+        // contract block projects its `library` rows to user slots at
+        // compile time — the slot numbers are never written in contract
+        // source. (Inside function bodies the standalone `lib` statement
+        // keeps its own law — `parse_lib_stmt`.)
+        Some(Keyword(KwTy::Lib)) => {
+            return errf!(
+                "{}'lib <name> = <slot>' declarations belong to debug segments only (plan \
+                 §domain-table); contract lib rows are 'library [Names]' lines and their call slots \
+                 are fixed at projection (0.. ascending), never written in source",
+                state.pos_here()
+            );
+        }
         Some(Keyword(KwTy::Library)) => {
             state.advance();
             let libs = parse_addr_list_kind(state, "library")?;
@@ -424,11 +503,15 @@ fn parse_contract_body_item(state: &mut ParseState) -> Ret<()> {
                 }
             }
             for (name, addr) in libs {
-                if state.libs.len() >= u8::MAX as usize {
+                // plan §domain-table: the projected lib table tops at 200 user
+                // slots (0..=199) — a compile error beyond the cap.
+                if state.libs.len() > usize::from(USER_SLOT_MAX) {
                     return errf!(
-                        "{}too many contract libraries: max {}",
+                        "{}too many contract libraries: the projected lib table tops at {} \
+                         user slots (0..={}; chain caps are tighter still)",
                         state.pos_here(),
-                        u8::MAX
+                        usize::from(USER_SLOT_MAX) + 1,
+                        USER_SLOT_MAX
                     );
                 }
                 // WP2 F2.11: each library name binds once per contract block —
@@ -577,10 +660,11 @@ fn parse_contract_body_item(state: &mut ParseState) -> Ret<()> {
                 .map(|(n, t)| (n.clone(), t.expect("abstract parameters are typed")))
                 .collect();
             let mut warnings = Vec::new();
-            let libs_some: Vec<(String, Option<field::Address>)> = state
+            let libs_some: Vec<super::compile_body::LibSlotEntry> = state
                 .libs
                 .iter()
-                .map(|(n, a)| (n.clone(), Some(*a)))
+                .enumerate()
+                .map(|(i, (n, a))| (n.clone(), i as u8, Some(*a)))
                 .collect();
             let (_irnodes, compiled, source_map) = compile_body_with_macros(
                 body_tokens,
@@ -745,79 +829,116 @@ fn take_rv64im_func(state: &mut ParseState) -> Ret<()> {
     Ok(())
 }
 
-fn parse_macro_definition(state: &mut ParseState) -> Ret<()> {
-    state.advance(); // define
-    let Some(Identifier(name)) = state.current() else {
-        return errf!("{}expected macro name after 'define'", state.pos_here());
+/// Parse one `define name($params) { body }` from the token stream at
+/// absolute index `at`. Returns the definition and the index past its
+/// closing brace. Shared by the per-block pre-collection (the sole
+/// collector) and the sequential walker (which only re-validates the shape
+/// and consumes the tokens).
+fn parse_macro_def_tokens(state: &ParseState, at: usize) -> Ret<(MacroDef, usize)> {
+    let mut i = at;
+    i += 1; // `define`
+    let Some(Identifier(name)) = state.tokens.get(i) else {
+        return Err(state.errf_at(i, "expected macro name after 'define'"));
     };
     let name = name.clone();
-    state.advance();
-    state.eat_partition('(')?;
+    i += 1;
+    match state.tokens.get(i) {
+        Some(Partition('(')) => i += 1,
+        _ => return Err(state.errf_at(i, "expected '(' in macro definition")),
+    }
     let mut params = Vec::new();
     loop {
-        state.skip_soft_separators();
-        if matches!(state.current(), Some(Partition(')'))) {
-            state.advance();
+        // Soft separators are normalized away by the tokenizer; a stray one
+        // is tolerated for robustness (same as the old cursor walk).
+        while matches!(state.tokens.get(i), Some(Partition(','))) {
+            i += 1;
+        }
+        if matches!(state.tokens.get(i), Some(Partition(')'))) {
+            i += 1;
             break;
         }
-        let Some(Identifier(param)) = state.current() else {
-            return errf!("{}expected $-prefixed macro parameter", state.pos_here());
+        let Some(Identifier(param)) = state.tokens.get(i) else {
+            return Err(state.errf_at(i, "expected $-prefixed macro parameter"));
         };
         if !param.starts_with('$') || param.len() < 2 {
-            return errf!(
-                "{}macro parameter '{}' must start with '$'",
-                state.pos_here(),
-                param
-            );
+            return Err(state.errf_at(i, format!("macro parameter '{param}' must start with '$'")));
         }
         if params.contains(param) {
-            return errf!("{}duplicate macro parameter '{}'", state.pos_here(), param);
+            return Err(state.errf_at(i, format!("duplicate macro parameter '{param}'")));
         }
         params.push(param.clone());
-        state.advance();
-        if matches!(state.current(), Some(Partition(','))) {
-            state.advance();
-        } else if !matches!(state.current(), Some(Partition(')'))) {
-            return errf!(
-                "{}expected ',' or ')' in macro parameter list",
-                state.pos_here()
-            );
+        i += 1;
+        match state.tokens.get(i) {
+            Some(Partition(',')) => i += 1,
+            Some(Partition(')')) => {}
+            _ => return Err(state.errf_at(i, "expected ',' or ')' in macro parameter list")),
         }
     }
-    state.eat_partition('{')?;
+    match state.tokens.get(i) {
+        Some(Partition('{')) => i += 1,
+        _ => return Err(state.errf_at(i, "expected '{{' to open the macro body")),
+    }
     let mut body = Vec::new();
     let mut depth = 1usize;
-    while state.idx < state.max {
-        let token = &state.tokens[state.idx];
-        match token {
+    while i < state.max {
+        match &state.tokens[i] {
             Partition('{') => depth += 1,
             Partition('}') => {
                 depth -= 1;
                 if depth == 0 {
-                    state.advance();
-                    if state.macros.iter().any(|m| m.name == name) {
-                        return errf!("{}duplicate macro '{}'", state.pos_here(), name);
-                    }
-                    // WP-C (§3.2.3): macros share the unit namespace with
-                    // unit functions and consts.
-                    if state.unit_fns.iter().any(|f| f.name == name) {
-                        return errf!(
-                            "{}redeclaration: macro '{}' is already declared as a function \
-                             or inline function of this unit",
-                            state.pos_here(),
-                            name
-                        );
-                    }
-                    state.macros.push(MacroDef { name, params, body });
-                    return Ok(());
+                    return Ok((MacroDef { name, params, body }, i + 1));
                 }
             }
             _ => {}
         }
-        body.push(token.clone());
-        state.advance();
+        body.push(state.tokens[i].clone());
+        i += 1;
     }
-    errf!("bracket mismatch in macro definition (missing '}}')")
+    Err(state.errf_at(i, "bracket mismatch in macro definition (missing '}')"))
+}
+
+/// Collect every `define` macro of one contract/lockscript block's token
+/// range, before any function body of the block compiles (plan §preprocess).
+/// Runs AFTER `include` completed — the loader already spliced every
+/// fragment into the block's tokens, so an included fragment's macros join
+/// the same block-wide table. A definition-shaped token sequence is exactly
+/// `define <name> (`; nothing else in the language produces it, so the scan
+/// cannot misfire inside function bodies.
+fn collect_block_macros(
+    state: &ParseState,
+    start: usize,
+    end: usize,
+) -> Ret<Vec<(MacroDef, usize)>> {
+    let mut out = Vec::new();
+    let mut i = start;
+    while i < end {
+        if matches!(state.tokens.get(i), Some(Identifier(w)) if w == "define")
+            && matches!(state.tokens.get(i + 1), Some(Identifier(_)))
+            && matches!(state.tokens.get(i + 2), Some(Partition('(')))
+        {
+            let (def, next) = parse_macro_def_tokens(state, i)?;
+            if out
+                .iter()
+                .any(|(m, _): &(MacroDef, usize)| m.name == def.name)
+            {
+                return Err(state.errf_at(i, format!("duplicate macro '{}'", def.name)));
+            }
+            out.push((def, i));
+            i = next;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn parse_macro_definition(state: &mut ParseState) -> Ret<()> {
+    // Collection happened per block before any body compiled
+    // (`collect_block_macros`); this sequential pass only validates the
+    // definition's shape and consumes its tokens.
+    let (_def, next) = parse_macro_def_tokens(state, state.idx)?;
+    state.idx = next;
+    Ok(())
 }
 
 #[allow(dead_code)]
@@ -862,6 +983,11 @@ fn apply_const_override(
         ),
         Int(n) => (push_num(*n), ValueTy::U128),
         Address(addr) => (push_addr(*addr), ValueTy::Address),
+        Bytes(bytes) => (
+            crate::ir::push_bytes(bytes)
+                .map_err(|e| sys::Error::fault(format!("const override: {e}")))?,
+            ValueTy::Bytes,
+        ),
     };
     if let Some(ty) = declared {
         crate::lang::Syntax::check_literal_as_cast(node.as_ref(), ty)?;
@@ -1038,6 +1164,146 @@ mod parse_top_defensive_tests {
         let src = "pragma fitsh 1.0.0\ncontract C {\n    const X: u8 = 5\n    function f() -> u64 { return X }\n}\n";
         parse_with_override(src, ("X", ConstOverride::Int(200)))
             .unwrap_or_else(|e| panic!("in-range override must compile: {e}"));
+    }
+
+    /// PLAN §value: the initial value is OPTIONAL — `const NAME: ty` takes its
+    /// value from the override chain. With an override armed the value-less
+    /// form compiles; without one the parse fails with the directed
+    /// "no override provides one" error.
+    #[test]
+    fn valueless_const_takes_the_override_or_errors() {
+        let src = "pragma fitsh 1.0.0\ncontract C {\n    const X: u8\n    function f() -> u64 { return X }\n}\n";
+        parse_with_override(src, ("X", ConstOverride::Int(200)))
+            .unwrap_or_else(|e| panic!("value-less const with override must compile: {e}"));
+        let err = parse_with_override(src, ("Y", ConstOverride::Int(1)))
+            .expect_err("a value-less const without any override must fail");
+        assert!(
+            err.contains("no initial value") && err.contains("no override provides one"),
+            "{err}"
+        );
+        assert!(err.contains("'X'"), "{err}");
+    }
+
+    /// PLAN §value: the override chain carries `bytes` (`0x`-hex literal text,
+    /// bare `0x` = the empty byte string) on top of bool / integer / address.
+    #[test]
+    fn bytes_override_compiles_including_empty() {
+        let src = "pragma fitsh 1.0.0\ncontract C {\n    const K: bytes\n    function f() -> bytes { return K }\n}\n";
+        parse_with_override(src, ("K", ConstOverride::Bytes(vec![1, 2, 3])))
+            .unwrap_or_else(|e| panic!("bytes override must compile: {e}"));
+        parse_with_override(src, ("K", ConstOverride::Bytes(Vec::new())))
+            .unwrap_or_else(|e| panic!("bare-0x (empty bytes) override must compile: {e}"));
+        // A written initial value stays valid as the lowest-priority default.
+        let with_value = "pragma fitsh 1.0.0\ncontract C {\n    const K: bytes = 0x09\n    function f() -> bytes { return K }\n}\n";
+        parse_with_override(with_value, ("K", ConstOverride::Bytes(vec![7])))
+            .unwrap_or_else(|e| panic!("default-value const with override must compile: {e}"));
+    }
+
+    /// plan §domain-table: `lib <name> = <slot>` declarations are a debug-segment
+    /// grammar — contract top level gets the directed rejection.
+    #[test]
+    fn lib_slot_declaration_is_rejected_at_contract_top_level() {
+        let src = "pragma fitsh 1.0.0\ncontract C {\n    lib main = 255\n    function f() -> u64 { return 1 }\n}\n";
+        let err = match crate::fitshc::compile_with_names(src, &[]) {
+            Ok(_) => panic!("contract-top lib = slot must be rejected"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("belong to debug segments only"), "{err}");
+    }
+
+    /// plan §domain-table: the projected contract lib table tops at 200 user slots
+    /// (0..=199) — a compile error beyond the cap.
+    #[test]
+    fn contract_library_cap_is_two_hundred_user_slots() {
+        let addrs: Vec<(String, field::Address)> = (0..201)
+            .map(|i| {
+                let mut bytes = [0u8; field::Address::SIZE];
+                bytes[0] = field::Address::VERSION_CONTRACT;
+                bytes[1] = (i / 256) as u8;
+                bytes[2] = (i % 256) as u8;
+                (format!("L{i}"), field::Address::from(bytes))
+            })
+            .collect();
+        let src = format!(
+            "pragma fitsh 1.0.0\ncontract C {{\n{}    function f() -> u64 {{ return 1 }}\n}}\n",
+            addrs
+                .iter()
+                .map(|(n, _)| format!("    library [{n}]\n"))
+                .collect::<String>()
+        );
+        let err = match crate::fitshc::compile_with_names(&src, &addrs) {
+            Ok(_) => panic!("library #201 must exceed the 200-slot cap"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("tops at 200 user slots"), "{err}");
+        // 200 libraries (the full user band) still compile.
+        let addrs: Vec<(String, field::Address)> = (0..200)
+            .map(|i| {
+                let mut bytes = [0u8; field::Address::SIZE];
+                bytes[0] = field::Address::VERSION_CONTRACT;
+                bytes[1] = (i / 256) as u8;
+                bytes[2] = (i % 256) as u8;
+                (format!("L{i}"), field::Address::from(bytes))
+            })
+            .collect();
+        let src = format!(
+            "pragma fitsh 1.0.0\ncontract C {{\n{}    function f() -> u64 {{ return 1 }}\n}}\n",
+            addrs
+                .iter()
+                .map(|(n, _)| format!("    library [{n}]\n"))
+                .collect::<String>()
+        );
+        crate::fitshc::compile_with_names(&src, &addrs)
+            .unwrap_or_else(|e| panic!("200 libraries sit inside the user band: {e}"));
+    }
+
+    /// plan §domain-table — function-body `lib` rules: a bare slot 0 (the
+    /// main-call signer slot) and the whole injected band 200..=255 are
+    /// directed errors (a body-local lib line IS a link line — the band
+    /// never goes to link lines; 254/255 are additionally the harness
+    /// pair); slot 0 WITH an explicit contract address stays legal — that
+    /// is the standalone P2SH lockbox link (its adrlibs table starts at 0
+    /// and has no signer); a user-band slot with an explicit address also
+    /// still compiles (the standalone path).
+    #[test]
+    fn body_lib_statement_slot_law() {
+        let compile = |body: &str| {
+            let src = format!(
+                "pragma fitsh 1.0.0\ncontract C {{\n    function f() -> u64 {{\n{body}\n        return 1\n    }}\n}}\n"
+            );
+            match crate::fitshc::compile_with_names(&src, &[]) {
+                Ok(_) => None,
+                Err(e) => Some(e.to_string()),
+            }
+        };
+        let err = compile("        lib X = 0").expect("bare slot 0 must be rejected");
+        assert!(err.contains("cannot take slot 0"), "{err}");
+        // Slot 0 with an explicit contract address is the standalone P2SH
+        // lockbox link: no main-call signer exists on that path.
+        let mut bytes = [0u8; field::Address::SIZE];
+        bytes[0] = field::Address::VERSION_CONTRACT;
+        bytes[1] = 0x42;
+        let addr_lit = field::Address::from(bytes).to_readable();
+        assert!(
+            compile(&format!("        lib X = 0: {addr_lit}")).is_none(),
+            "a slot-0 link line with an explicit contract address compiles"
+        );
+        for slot in [200u8, 250, 253, 254, 255] {
+            let err = compile(&format!("        lib X = {slot}"))
+                .unwrap_or_else(|| panic!("slot {slot} must be rejected"));
+            assert!(
+                err.contains("injected slot") && err.contains(&slot.to_string()),
+                "slot {slot}: {err}"
+            );
+        }
+        assert!(
+            compile("        lib X = 1").is_none(),
+            "a user-band binding compiles"
+        );
+        assert!(
+            compile("        lib X = 199").is_none(),
+            "the top user slot compiles"
+        );
     }
 
     /// Golden T7 C7 (misuse → no error): a source without any `pragma fitsh`

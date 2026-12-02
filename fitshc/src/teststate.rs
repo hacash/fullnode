@@ -1,10 +1,14 @@
 //! T6: `state.json` — the simulation prelude (height, author, balances,
-//! asset_metas, contract storage). Names inside stay strings here; the
-//! runner resolves them against the name table (PLAN: one table for
-//! annotations, state.json keys and debug sections; conflicts are errors).
+//! asset_metas, contract storage, the unified `addr` world layer and the
+//! `const` overrides). Names inside stay strings here; the runner resolves
+//! them against the name table (PLAN: one table for annotations, state.json
+//! keys and debug sections; conflicts are errors).
 //!
 //! Unknown fields are errors. `--args`-style literal text (`"10"`,
-//! `"0x01"`, readable address) is parsed into `ArgLiteral`.
+//! `"0x01"`, readable address) is parsed into `ArgLiteral`; the `const`
+//! entries and every other override source ride the ONE literal grammar in
+//! `crate::fitshcfg::parse_const_scalar` (bool / decimal integer / readable
+//! address / 0x-hex bytes).
 //!
 //! Parsing goes through `simcore::sim::posjson` so every diagnostic —
 //! syntax, unknown field, bad value — carries the offending line:
@@ -75,35 +79,54 @@ impl ArgLiteral {
 #[derive(Debug, Clone, Default)]
 pub struct StateJson {
     pub height: u64,
-    /// `None` = absent → all-zero address (the chain default author).
-    pub author: Option<field::Address>,
+    /// Raw text (PLAN §value): a NAME from the `addr` map (resolved chain-side
+    /// through `resolve_state_key`) or a readable address. `None` = absent →
+    /// all-zero address (the chain default author).
+    pub author: Option<String>,
     pub balances: Vec<BalanceEntry>,
     pub asset_metas: Vec<AssetMetaEntry>,
     pub storage: Vec<StorageEntry>,
-    /// World-layer name base (REFACTOR-LIST §4.1): the fifth legal top-level
-    /// field `names`, entries in JSON object order (= semantic order; posjson
-    /// keeps order and lines). Two entry forms: `"name": "readable address"`
-    /// (fixed anchor / display name) and `"name": {"pass": "passphrase"}` (derived account).
-    /// The frozen track carries the field without reading it (§4.6 old-track
-    /// tolerance) — anchors come from deploy-name preallocation and balance
-    /// keys from the plan.rs name table there, so behavior is unchanged.
-    pub names: Vec<WorldNameEntry>,
+    /// World-layer name base, UNIFIED (PLAN §value): the one legal top-level
+    /// field `addr` (the old `names` spelling is retired — unknown field),
+    /// entries in JSON object order (= semantic order; posjson keeps order
+    /// and lines). Three entry shapes:
+    /// - `{"pass": "..."}` — a derivable signable account (default `by` pool,
+    ///   rendering);
+    /// - a non-contract readable address — a keyless anchor (balances /
+    ///   author / account …);
+    /// - a contract readable address — BOTH a world anchor (balances /
+    ///   storage / asset_metas / author) AND an override of `fitsh.toml
+    ///   [addr]` for `library` / `inherit`.
+    pub addr: Vec<WorldAddrEntry>,
+    /// Top-level `const` overrides (PLAN §value, priority level 3): name →
+    /// literal-form value, JSON object order.
+    pub consts: Vec<WorldConstEntry>,
 }
 
-/// One `names` entry of the world layer (REFACTOR-LIST §4).
+/// One `addr` entry of the world layer (the former `names` entry).
 #[derive(Debug, Clone)]
-pub struct WorldNameEntry {
+pub struct WorldAddrEntry {
     pub name: String,
     pub line: usize,
-    pub form: WorldNameForm,
+    pub form: WorldAddrForm,
 }
 
 #[derive(Debug, Clone)]
-pub enum WorldNameForm {
-    /// `"name": "readable address"` — a fixed anchor / display name.
+pub enum WorldAddrForm {
+    /// `"name": "readable address"` — a fixed anchor; contract-version
+    /// addresses additionally override `fitsh.toml [addr]` for
+    /// `library`/`inherit`.
     Anchor(field::Address),
     /// `"name": {"pass": "passphrase"}` — an account derived from the passphrase.
     Pass(String),
+}
+
+/// One `const` entry of the world layer (PLAN §value, priority level 3).
+#[derive(Debug, Clone)]
+pub struct WorldConstEntry {
+    pub name: String,
+    pub line: usize,
+    pub value: vm::fitshc::ConstOverride,
 }
 
 #[derive(Debug, Clone)]
@@ -160,13 +183,13 @@ pub fn parse_state_json(text: &str) -> Result<StateJson, String> {
                     .ok_or_else(|| ferr("height must be an integer".to_string()))?;
             }
             "author" => {
-                let s = value
-                    .as_str()
-                    .ok_or_else(|| ferr("author must be a readable address string".to_string()))?;
-                out.author = Some(
-                    field::Address::from_readable(s)
-                        .map_err(|e| ferr(format!("author '{s}' invalid: {e}")))?,
-                );
+                // PLAN §value: a NAME from the `addr` map or a readable address —
+                // kept raw here; the chain-side parser resolves it through
+                // `resolve_state_key` (names first, address fallback).
+                let s = value.as_str().ok_or_else(|| {
+                    ferr("author must be a name from addr or a readable address string".to_string())
+                })?;
+                out.author = Some(s.to_string());
             }
             "balances" => {
                 let map = value
@@ -221,18 +244,33 @@ pub fn parse_state_json(text: &str) -> Result<StateJson, String> {
                     }
                 }
             }
-            "names" => {
+            "addr" => {
                 let map = value
                     .as_obj()
-                    .ok_or_else(|| ferr("names must be an object".to_string()))?;
+                    .ok_or_else(|| ferr("addr must be an object".to_string()))?;
                 for n in map {
-                    out.names.push(parse_world_name_entry(n)?);
+                    out.addr.push(parse_world_addr_entry(n)?);
+                }
+            }
+            "const" => {
+                let map = value
+                    .as_obj()
+                    .ok_or_else(|| ferr("const must be an object".to_string()))?;
+                for kv in map {
+                    out.consts.push(parse_state_const_entry(kv)?);
                 }
             }
             other => {
+                if other == "names" {
+                    return Err(format!(
+                        "state.json: line {}: unknown field 'names' — the world layer \
+                         was UNIFIED into 'addr' (PLAN §value); rename the field",
+                        entry.key_line
+                    ));
+                }
                 return Err(format!(
                     "state.json: line {}: unknown field '{other}' \
-                     (supported: height / author / balances / asset_metas / storage / names)",
+                     (supported: height / author / balances / asset_metas / storage / addr / const)",
                     entry.key_line
                 ));
             }
@@ -241,16 +279,17 @@ pub fn parse_state_json(text: &str) -> Result<StateJson, String> {
     Ok(out)
 }
 
-/// One `names` entry (REFACTOR-LIST §4.1): `"<name>": "<readable address>"`
-/// (fixed anchor) or `"<name>": { "pass": "<passphrase>" }` (derived
-/// account). Anything
+/// One `addr` entry (PLAN §value, the former `names` entry):
+/// `"<name>": "<readable address>"` (anchor; a contract-version address is
+/// ALSO a `[addr]` override for `library`/`inherit`) or
+/// `"<name>": { "pass": "<passphrase>" }` (derived account). Anything
 /// else is an error, with the offending line.
-fn parse_world_name_entry(entry: &Entry) -> Result<WorldNameEntry, String> {
+fn parse_world_addr_entry(entry: &Entry) -> Result<WorldAddrEntry, String> {
     let ferr =
-        |line: usize, msg: String| format!("state.json: line {line}: names.{}: {msg}", entry.key);
+        |line: usize, msg: String| format!("state.json: line {line}: addr.{}: {msg}", entry.key);
     let form = match &entry.val.value {
         posjson::PValue::Str(s) => {
-            WorldNameForm::Anchor(field::Address::from_readable(s).map_err(|e| {
+            WorldAddrForm::Anchor(field::Address::from_readable(s).map_err(|e| {
                 ferr(
                     entry.val.line,
                     format!("'{s}' is not a readable address: {e}"),
@@ -280,7 +319,7 @@ fn parse_world_name_entry(entry: &Entry) -> Result<WorldNameEntry, String> {
                     }
                 }
             }
-            WorldNameForm::Pass(pass.ok_or_else(|| {
+            WorldAddrForm::Pass(pass.ok_or_else(|| {
                 ferr(
                     entry.val.line,
                     "entry must carry a 'pass' field".to_string(),
@@ -294,10 +333,39 @@ fn parse_world_name_entry(entry: &Entry) -> Result<WorldNameEntry, String> {
             ));
         }
     };
-    Ok(WorldNameEntry {
+    Ok(WorldAddrEntry {
         name: entry.key.clone(),
         line: entry.key_line,
         form,
+    })
+}
+
+/// One `const` entry (PLAN §value, priority level 3): `"<name>":
+/// "<literal>"` through the ONE override grammar
+/// (`crate::fitshcfg::parse_const_scalar`); native JSON booleans/integers
+/// ride the same law via their text form.
+fn parse_state_const_entry(entry: &Entry) -> Result<WorldConstEntry, String> {
+    let raw = match &entry.val.value {
+        posjson::PValue::Str(s) => s.clone(),
+        posjson::PValue::Bool(b) => b.to_string(),
+        _ => {
+            let n = entry.val.as_u64().ok_or_else(|| {
+                format!(
+                    "state.json: line {}: const.{} must be a literal string \
+                     (bool / decimal integer / readable address / 0x hex), a boolean, \
+                     or an integer",
+                    entry.val.line, entry.key
+                )
+            })?;
+            n.to_string()
+        }
+    };
+    let value = crate::fitshcfg::parse_const_scalar(&entry.key, &raw)
+        .map_err(|e| format!("state.json: line {}: {}", entry.key_line, e))?;
+    Ok(WorldConstEntry {
+        name: entry.key.clone(),
+        line: entry.key_line,
+        value,
     })
 }
 
@@ -566,16 +634,15 @@ fn arg_field(obj: &[Entry], key: &str, where_: &str) -> Result<ArgLiteral, Strin
     })
 }
 
-/// Parse `--args`-style literal text: decimal integer, `0x` hex bytes, or a
-/// readable address.
+/// Parse `--args`-style literal text: decimal integer, `0x` hex bytes (bare
+/// `0x` = the empty byte string, PLAN §value), or a readable address.
 pub fn parse_arg_text(s: &str) -> Option<ArgLiteral> {
     let s = s.trim();
     if s.is_empty() {
         return None;
     }
     if let Some(hexpart) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        if !hexpart.is_empty()
-            && hexpart.len() % 2 == 0
+        if hexpart.len() % 2 == 0
             && let Ok(b) = hex::decode(hexpart)
         {
             return Some(ArgLiteral::Bytes(b));
@@ -771,13 +838,13 @@ mod teststate_tests {
     }
 
     #[test]
-    fn parses_names_in_json_order_with_both_forms() {
+    fn parses_addr_in_json_order_with_both_forms() {
         let mut cbytes = [1u8; field::Address::SIZE]; // contract-version anchor
         cbytes[1] = 7;
         let canchor = field::Address::from(cbytes);
         let text = format!(
             r#"{{
-  "names": {{
+  "addr": {{
     "vault": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9",
     "wacct": {{ "pass": "world-pass" }},
     "canchor": "{}"
@@ -786,59 +853,151 @@ mod teststate_tests {
             canchor.to_readable()
         );
         let st = parse_state_json(&text).unwrap_or_else(|e| panic!("{e}"));
-        let names: Vec<&str> = st.names.iter().map(|w| w.name.as_str()).collect();
+        let names: Vec<&str> = st.addr.iter().map(|w| w.name.as_str()).collect();
         assert_eq!(
             names,
             ["vault", "wacct", "canchor"],
             "JSON order = semantic order"
         );
-        assert!(matches!(&st.names[0].form, WorldNameForm::Anchor(a)
+        assert!(matches!(&st.addr[0].form, WorldAddrForm::Anchor(a)
             if a.to_readable() == "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9"));
-        assert!(matches!(&st.names[1].form, WorldNameForm::Pass(p) if p == "world-pass"));
-        assert!(matches!(&st.names[2].form, WorldNameForm::Anchor(a) if *a == canchor));
+        assert!(matches!(&st.addr[1].form, WorldAddrForm::Pass(p) if p == "world-pass"));
+        assert!(matches!(&st.addr[2].form, WorldAddrForm::Anchor(a) if *a == canchor));
         // lines carry (key lines: 3/4/5)
         assert_eq!(
-            (st.names[0].line, st.names[1].line, st.names[2].line),
+            (st.addr[0].line, st.addr[1].line, st.addr[2].line),
             (3, 4, 5)
         );
     }
 
     #[test]
-    fn names_entry_bad_values_carry_lines() {
+    fn names_field_is_retired_with_a_directed_error() {
+        let err = parse_state_json(r#"{ "names": { "x": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9" } }"#)
+            .unwrap_err();
+        assert!(
+            err.contains("unknown field 'names'") && err.contains("into 'addr'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn addr_entry_bad_values_carry_lines() {
         // not an address
-        let err = parse_state_json(r#"{ "names": { "x": "not-an-addr" } }"#).unwrap_err();
+        let err = parse_state_json(r#"{ "addr": { "x": "not-an-addr" } }"#).unwrap_err();
         assert!(
             err.contains("line 1") && err.contains("not a readable address"),
             "{err}"
         );
         // unknown field inside a pass object
         let err =
-            parse_state_json(r#"{ "names": { "x": { "pass": "p", "nope": 1 } } }"#).unwrap_err();
+            parse_state_json(r#"{ "addr": { "x": { "pass": "p", "nope": 1 } } }"#).unwrap_err();
         assert!(
             err.contains("line 1") && err.contains("unknown field 'nope'"),
             "{err}"
         );
         // missing pass
-        let err = parse_state_json(r#"{ "names": { "x": { } } }"#).unwrap_err();
+        let err = parse_state_json(r#"{ "addr": { "x": { } } }"#).unwrap_err();
         assert!(
             err.contains("line 1") && err.contains("must carry a 'pass'"),
             "{err}"
         );
         // wrong entry shape (integer)
-        let err = parse_state_json(r#"{ "names": { "x": 5 } }"#).unwrap_err();
+        let err = parse_state_json(r#"{ "addr": { "x": 5 } }"#).unwrap_err();
         assert!(
             err.contains("line 1") && err.contains("readable address string"),
             "{err}"
         );
-        // names itself must be an object
-        let err = parse_state_json(r#"{ "names": [] }"#).unwrap_err();
-        assert!(err.contains("names must be an object"), "{err}");
+        // addr itself must be an object
+        let err = parse_state_json(r#"{ "addr": [] }"#).unwrap_err();
+        assert!(err.contains("addr must be an object"), "{err}");
     }
 
     #[test]
-    fn names_field_absent_by_default() {
+    fn addr_field_absent_by_default() {
         let st = parse_state_json("{}").unwrap();
-        assert!(st.names.is_empty());
+        assert!(st.addr.is_empty());
+        assert!(st.consts.is_empty());
+    }
+
+    #[test]
+    fn const_entries_parse_through_the_unified_grammar() {
+        let text = r#"{
+  "const": {
+    "FLAG": "true",
+    "N": "42",
+    "OWNER": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9",
+    "RAW": "0x0a0b",
+    "EMPTY": "0x",
+    "NATURAL": 7,
+    "NATURAL_BOOL": false
+  }
+}"#;
+        let st = parse_state_json(text).unwrap_or_else(|e| panic!("{e}"));
+        use vm::fitshc::ConstOverride;
+        let get = |n: &str| {
+            st.consts
+                .iter()
+                .find(|c| c.name == n)
+                .map(|c| c.value.clone())
+                .unwrap_or_else(|| panic!("missing const {n}"))
+        };
+        assert_eq!(get("FLAG"), ConstOverride::Bool(true));
+        assert_eq!(get("N"), ConstOverride::Int(42));
+        assert!(matches!(get("OWNER"), ConstOverride::Address(_)));
+        assert_eq!(get("RAW"), ConstOverride::Bytes(vec![0x0a, 0x0b]));
+        assert_eq!(get("EMPTY"), ConstOverride::Bytes(Vec::new()));
+        assert_eq!(get("NATURAL"), ConstOverride::Int(7));
+        assert_eq!(get("NATURAL_BOOL"), ConstOverride::Bool(false));
+        // JSON object order preserved.
+        let names: Vec<&str> = st.consts.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "FLAG",
+                "N",
+                "OWNER",
+                "RAW",
+                "EMPTY",
+                "NATURAL",
+                "NATURAL_BOOL"
+            ]
+        );
+    }
+
+    #[test]
+    fn const_entry_bad_values_carry_lines() {
+        let err = parse_state_json(r#"{ "const": { "X": "nope" } }"#).unwrap_err();
+        assert!(
+            err.contains("line 1") && err.contains("is not a bool"),
+            "{err}"
+        );
+        let err = parse_state_json(r#"{ "const": { "X": 1.5 } }"#).unwrap_err();
+        assert!(err.contains("must be a literal string"), "{err}");
+        let err = parse_state_json(r#"{ "const": { "X": "0x1" } }"#).unwrap_err();
+        assert!(err.contains("not valid 0x-prefixed hex"), "{err}");
+        // const itself must be an object
+        let err = parse_state_json(r#"{ "const": [] }"#).unwrap_err();
+        assert!(err.contains("const must be an object"), "{err}");
+    }
+
+    #[test]
+    fn author_stays_raw_text() {
+        let st = parse_state_json(
+            r#"{ "author": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9", "addr": { "vault": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9" } }"#,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            st.author.as_deref(),
+            Some("1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9")
+        );
+        // A NAME from the addr map is accepted raw (resolved chain-side).
+        let st = parse_state_json(
+            r#"{ "author": "vault", "addr": { "vault": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9" } }"#,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(st.author.as_deref(), Some("vault"));
+        let err = parse_state_json(r#"{ "author": 5 }"#).unwrap_err();
+        assert!(err.contains("author must be a name from addr"), "{err}");
     }
 
     #[test]
@@ -853,6 +1012,8 @@ mod teststate_tests {
             Some(ArgLiteral::Address(_))
         ));
         assert_eq!(parse_arg_text("0x1"), None);
+        // PLAN §value: bare `0x` = the empty byte string.
+        assert_eq!(parse_arg_text("0x"), Some(ArgLiteral::Bytes(Vec::new())));
         assert_eq!(parse_arg_text(""), None);
         assert_eq!(parse_arg_text("1.5"), None);
     }

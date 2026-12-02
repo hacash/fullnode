@@ -187,13 +187,14 @@ pub fn call_addrlist(
             addrs.push(addr);
         }
     }
-    // Lib table mirrors the addrlist; index 0 (the by account) is an
+    // Lib table mirrors the addrlist; slot 0 (the by account) is an
     // addressless dummy binding no call body can reference by name.
     let mut libs = vec![CallBodyLib {
         name: "__main__".to_string(),
+        slot: 0,
         addr: None,
     }];
-    for addr in addrs.iter().skip(1) {
+    for (i, addr) in addrs.iter().enumerate().skip(1) {
         // Only contracts get a real binding; signer accounts occupy their
         // addrlist slot as addressless dummies (lib addresses must be
         // CONTRACT-type, and no call body can name them anyway).
@@ -208,7 +209,11 @@ pub fn call_addrlist(
         } else {
             None
         };
-        libs.push(CallBodyLib { name, addr });
+        libs.push(CallBodyLib {
+            name,
+            slot: i as u8,
+            addr,
+        });
     }
     Ok((addrs, libs))
 }
@@ -1032,7 +1037,7 @@ mod txbuild_tests {
 #[cfg(test)]
 mod wp10_payload_tests {
     use super::*;
-    use crate::testrt_front::{DeployCounters, compile_deploy_source};
+    use crate::testrt_front::{BackfillScope, DeployCounters, compile_deploy_source};
     use std::path::PathBuf;
 
     /// Temporary loading face after fixture inlining: contract sources come
@@ -1074,15 +1079,27 @@ mod wp10_payload_tests {
     fn compile(n: &Names, name: &str) -> ContractSto {
         let by = n.addr_of("alice").unwrap();
         let mut counters = DeployCounters::default();
+        let empty_bound = std::collections::BTreeSet::new();
+        let empty_rt = std::collections::BTreeMap::new();
+        let empty_cli = std::collections::BTreeMap::new();
+        let empty_world = std::collections::HashMap::new();
+        let scope = BackfillScope {
+            prelude_bound: &empty_bound,
+            names: n,
+            runtime_deploys: &empty_rt,
+            addr_cli: &empty_cli,
+            world_forms: &empty_world,
+        };
         compile_deploy_source(
             &fixture(name),
             &by,
             &mut counters,
-            n,
+            &scope,
             false,
             None,
             false,
             false,
+            Vec::new(),
         )
         .unwrap_or_else(|e| panic!("compile {name}: {e}"))
     }

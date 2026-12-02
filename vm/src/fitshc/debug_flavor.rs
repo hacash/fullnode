@@ -139,7 +139,11 @@ fn at_item_boundary(t: Option<&Token>) -> bool {
             | KwTy::Const
             | KwTy::Library
             | KwTy::Inherit
-            | KwTy::Deploy,
+            | KwTy::Deploy
+            // `include` is a hard keyword; its statement ends the previous
+            // declaration (the loader splices it away before the vm parse
+            // on the fitshc path).
+            | KwTy::Include,
         )) => true,
         Some(Identifier(w)) => w == "define",
         _ => false,
@@ -896,6 +900,19 @@ impl Stripper {
                     if expect_operand =>
                 {
                     i += 1;
+                    break;
+                }
+                // `include` is a hard keyword (plan §preprocess). A function-body
+                // `include "path"` is never spliced (depth ≥ 2) — the compile
+                // fails later as keyword misuse; here it only needs a correct
+                // statement extent: the keyword plus its path string, then the
+                // statement ends, so flavor statements after it keep exact
+                // bounds in both artifacts.
+                Some(Keyword(KwTy::Include)) if expect_operand => {
+                    i += 1;
+                    if matches!(self.tk(i), Some(Bytes(_))) {
+                        i += 1;
+                    }
                     break;
                 }
                 // Complete value keywords (`nil`, `true`, `false`, `self`,

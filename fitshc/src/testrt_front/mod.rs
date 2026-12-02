@@ -58,7 +58,9 @@
 //! - **Main-call template ×N**: the unit scope is *all* main-call functions
 //!   ∪ *all* inline helpers (mutual bare-name calls splice → self-contained
 //!   template; test roots are NOT in scope). Compiled through the call-body
-//!   law (assert→require rewrite, no `return`, trailing `return nil`) —
+//!   law (assert→require rewrite; §function-body-ending: bodies end under the shared
+//!   `end` completion rule — no synthesized `return nil`, no `return`
+//!   prohibition, a non-zero return value is rejected by the on-chain entry) —
 //!   zero-param templates via [`vm::fitshc::call_body::compile_call_body_unit`],
 //!   parameterized templates via [`vm::fitshc::compile_unit_body`] with the
 //!   declared params (their param prelogue unpacks the one burned argv value).
@@ -66,21 +68,29 @@
 //!   (main-calls are NOT in scope — bare-name unreachable; `main.<name>(…)` is
 //!   the only bridge). Same call-body law.
 //!
-//! # Symbol injection (§3.2.4, probe P5; REFACTOR §1.A; GP-T456 T4)
+//! # Symbol injection (§3.2.4 as revised by plan §domain-table; REFACTOR §1.A)
 //!
-//! Accounts inject as address consts only; contract names inject doubly
-//! (address const + lib callable) in every unit kind; the `test` hook binding
-//! and the `main` submit binding ride the `with_libs` channel into
-//! **test-body units** (lib indexes 1 and 2 — the main binding injects
-//! NO T3 signature header: the call-body path carries no header checks and
-//! the argument-count check is the driver's, not a header's). Main-call
-//! units bind `main` never: a nested `main.*` stays the natural `no lib
-//! binding 'main'` compile error. The `test` binding joins a main-call unit
-//! only when its splice closure actually calls a `test.*` hook — the old
-//! blanket source-level rejection is retired (GP-T456 T4): the misuse now
-//! compiles and fails at chain-side execution, where the hook's slot address
-//! has no contract (deterministic `cannot find contract edition` on the
-//! synthetic slot).
+//! Accounts inject as address consts only. Contract names inject as address
+//! consts in every unit kind; the CALLABLE lib projection is per-unit:
+//! - **test-body units** (roots) project EXACTLY the injected pair — the
+//!   `test` hook binding at slot 254 and the `main` submit binding at slot
+//!   255 (the segment's `lib main = 255` / `lib test = 254` declarations;
+//!   the parse layer guarantees the pair whenever the source calls
+//!   `main.`/`test.`). The slots ride the bytecode's CALLEXT immediates and
+//!   the host redirect answers them BEFORE any lib_table lookup — they
+//!   never enter an addr table. Link rows (`deploy`, imported contract
+//!   anchors) and `account` rows are ADDRESS VALUES only: calling a
+//!   contract directly from a root is the natural `no lib binding '<name>'`
+//!   compile error. The main binding injects NO T3 signature header: the
+//!   call-body path carries no header checks and the argument-count check
+//!   is the driver's, not a header's.
+//! - **main-call units** project NEITHER `main` NOR `test`: their addr
+//!   table slot 0 is the submitter (the `__main__` dummy), and only the
+//!   callable contracts ACTUALLY REFERENCED by the maincall (its body plus
+//!   its splice closure) append at slots 1.. in first-use order, dedup by
+//!   address. A `main.*` / `test.*` call inside a main-call unit is the
+//!   natural `no lib binding` compile error (the GP-T456 T4 chain-side
+//!   retirement shape is itself retired).
 //!
 //! # Roles (§3.2.7 — call-graph derived, no keywords; REFACTOR §1.A)
 //!
@@ -115,7 +125,9 @@ pub use compose::{
     CallPrelude, execute_prelude, prepare_call_prelude, prepare_file, prepare_file_in_flavor,
 };
 pub use resolve::with_prefix;
-pub(crate) use resolve::{compile_deploy_source, resolve_deploy_source, resolve_deploy_source_in};
+pub(crate) use resolve::{
+    BackfillScope, compile_deploy_source, resolve_deploy_source, resolve_deploy_source_in,
+};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -163,6 +175,10 @@ fn test_cfg(
     debug_flavor: bool,
     assert_lines: bool,
     require_as_assert: bool,
+    // The EFFECTIVE const override chain (PLAN §value): already merged low →
+    // high (fitsh.toml < state.json < CLI) by [`merge_const_overrides`] —
+    // not the toml layer alone.
+    const_overrides: Vec<(String, vm::fitshc::ConstOverride)>,
 ) -> Result<crate::BuildConfig, String> {
     Ok(crate::BuildConfig {
         emit_artifacts: false,
@@ -170,36 +186,106 @@ fn test_cfg(
         require_as_assert,
         debug_flavor,
         src_map: toml.src.clone(),
-        const_overrides: fitshcfg::const_scalar_overrides(toml)?,
+        const_overrides,
         ..Default::default()
     })
 }
 
-/// Lib index of the `test` binding inside a compiled test-body unit
-/// (index 0 is the addrlist `by` dummy, mirroring the call-addrlist law).
-pub const TEST_LIB_IDX: u8 = 1;
-
-/// Lib index of the `main` binding inside a compiled test-body unit
-/// (REFACTOR §1.A: the injected client submit face — after `test`, before
-/// every contract name).
-pub const MAIN_LIB_IDX: u8 = 2;
-
-/// Placeholder address for the `test` lib binding (probe P2: version-1 form,
-/// never read — the redirect answers before lib_table lookups).
-fn test_slot_address() -> Address {
-    let mut bytes = [1u8; Address::SIZE];
-    bytes[20] = 0x7e;
-    Address::from(bytes)
+/// CLI-provided run overrides (PLAN §value priority level 4, the highest):
+/// `fitshc test|call|gas --addr Name=address` / `--const NAME=VAL`.
+#[derive(Default, Clone, Debug)]
+pub struct RunOverrides {
+    pub addrs: BTreeMap<String, Address>,
+    pub consts: Vec<(String, vm::fitshc::ConstOverride)>,
 }
 
-/// Placeholder address for the `main` lib binding (REFACTOR §1.A): its own
-/// synthetic slot address, distinct from the `test` slot's — same probe-P2
-/// family (version-1 form, never read by the redirect path).
-fn main_slot_address() -> Address {
-    let mut bytes = [1u8; Address::SIZE];
-    bytes[20] = 0x7d;
-    Address::from(bytes)
+impl RunOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.addrs.is_empty() && self.consts.is_empty()
+    }
+
+    /// Parse one `--addr Name=address` CLI argument into this override layer
+    /// (CONTRACT addresses only; repeated name replaces).
+    pub fn parse_addr_arg(&mut self, raw: &str) -> Result<(), String> {
+        let (name, addr) = raw
+            .split_once('=')
+            .ok_or("--addr expects Name=address (e.g. --addr LibMath=d6x…)")?;
+        let adr = Address::from_readable(addr.trim())
+            .map_err(|e| format!("--addr {name}: invalid address '{addr}': {e}"))?;
+        if !adr.is_contract() {
+            return Err(format!(
+                "--addr {}: address {} must be CONTRACT type",
+                name.trim(),
+                addr.trim()
+            ));
+        }
+        self.addrs.insert(name.trim().to_string(), adr);
+        Ok(())
+    }
+
+    /// Parse one `--const NAME=VAL` CLI argument into this override layer
+    /// through the unified literal grammar (repeated name replaces).
+    pub fn parse_const_arg(&mut self, raw: &str) -> Result<(), String> {
+        let (name, val) = raw
+            .split_once('=')
+            .ok_or("--const expects NAME=VAL (e.g. --const FLAG=true, --const K=0x0a0b)")?;
+        let key = name.trim();
+        let over =
+            fitshcfg::parse_const_scalar(key, val.trim()).map_err(|e| format!("--const: {e}"))?;
+        if let Some(slot) = self.consts.iter_mut().find(|(n, _)| n == key) {
+            slot.1 = over;
+        } else {
+            self.consts.push((key.to_string(), over));
+        }
+        Ok(())
+    }
 }
+
+/// Fold the const override chain low → high (PLAN §value): the compiler keeps
+/// the source initial value as the lowest rung; this merges levels 2–4
+/// (layered fitsh.toml < state.json `const`/`addr` contract entries < CLI).
+/// Same-name later entries replace earlier ones, so the first-match lookup
+/// in the compiler sees exactly one entry per name.
+pub(crate) fn merge_const_overrides(
+    layers: &[Vec<(String, vm::fitshc::ConstOverride)>],
+) -> Vec<(String, vm::fitshc::ConstOverride)> {
+    let mut merged: BTreeMap<String, vm::fitshc::ConstOverride> = BTreeMap::new();
+    for layer in layers {
+        for (n, v) in layer {
+            merged.insert(n.clone(), v.clone());
+        }
+    }
+    merged.into_iter().collect()
+}
+
+/// The level-3 const values carried by state.json (PLAN §value): every
+/// CONTRACT-version `addr` entry is a value for a same-name const, and each
+/// `const` entry carries its parsed literal (later in the list = wins).
+pub(crate) fn state_const_layer(
+    state: &crate::teststate::StateJson,
+) -> Vec<(String, vm::fitshc::ConstOverride)> {
+    let mut out: Vec<(String, vm::fitshc::ConstOverride)> = state
+        .addr
+        .iter()
+        .filter_map(|w| match &w.form {
+            crate::teststate::WorldAddrForm::Anchor(a)
+                if vm::ContractAddress::from_addr(*a).is_ok() =>
+            {
+                Some((w.name.clone(), vm::fitshc::ConstOverride::Address(*a)))
+            }
+            _ => None,
+        })
+        .collect();
+    for c in &state.consts {
+        out.push((c.name.clone(), c.value.clone()));
+    }
+    out
+}
+
+// plan §domain-table — the slot bands live on the compiler core (`vm::fitshc`);
+// this module re-exports them for the test frontend's parse/resolve layers
+// and the run backend's redirect mirror.
+pub use vm::fitshc::{INJECTED_SLOT_MIN, MAIN_LIB_SLOT, TEST_LIB_SLOT, USER_SLOT_MAX};
 
 // ---------------------------------------------------------------------------
 // Parsed section model (production closed set + function area)
@@ -231,6 +317,35 @@ struct DeployRt {
     gas: Option<u64>,
     construct: Option<Vec<u8>>,
     line: u32,
+}
+
+/// One `lib <name> = <slot>` row of a debug segment's domain table
+/// (plan §domain-table: the top-level `lib name = slot` syntax exists ONLY in debug
+/// segments). The slot is stored VERBATIM — call indexes are fixed when a
+/// compile unit PROJECTS the table, never at declaration time. The reserved
+/// pair is validated at parse: `main` must declare 255, `test` must declare
+/// 254, no other name may take 254/255. Other names (user slots 0..=199 or
+/// injected 200..=253) are legal table rows that nothing projects — they
+/// reserve the NAME in the segment's one namespace and nothing else.
+#[derive(Debug, Clone)]
+struct SectionLibSlot {
+    name: String,
+    slot: u8,
+    line: u32,
+}
+
+impl SectionLibSlot {
+    /// Whether this row is the segment's `main` binding declaration
+    /// (`lib main = 255`).
+    fn is_main(&self) -> bool {
+        self.name == "main"
+    }
+
+    /// Whether this row is the segment's `test` binding declaration
+    /// (`lib test = 254`).
+    fn is_test(&self) -> bool {
+        self.name == "test"
+    }
 }
 
 /// One `const <name> = <literal>` production. v1 RHS = address / bytes /
@@ -303,6 +418,13 @@ enum StepRt {
 }
 
 /// One parsed debug section (the closed production set + function area).
+///
+/// This struct IS the segment's domain table (plan §domain-table): top-level
+/// functions, `const`, `deploy`, `account` and `lib` rows all land here in
+/// source order; `include` completed before the table was built (A1), and
+/// `define` macros are collected after include without occupying rows.
+/// Call slot indexes are determined when a compile unit projects this table
+/// (`compose.rs` / `resolve.rs`), never at declaration time.
 pub(crate) struct SectionRt {
     name: String,
     /// File label for diagnostics (the section's own origin path).
@@ -311,6 +433,9 @@ pub(crate) struct SectionRt {
     /// import (`account X`, REFACTOR-LIST §5.1) — the world-layer identity
     /// under that name; `Some` is the RHS declaration/override form.
     accounts: Vec<(String, Option<Vec<u8>>, u32)>,
+    /// `lib <name> = <slot>` rows in source order (the segment's slot
+    /// declarations; see [`SectionLibSlot`]).
+    libs: Vec<SectionLibSlot>,
     lockscripts: Vec<LockscriptAccountRt>,
     /// The ordered prelude steps (deploys only — GP-B1 T2), in source order.
     steps: Vec<StepRt>,
@@ -332,34 +457,6 @@ pub(crate) struct SectionRt {
     body_line_off: u32,
     files: Vec<String>,
     file_lines: Vec<Vec<String>>,
-    /// Include fragments merged into this section (WP2 F2.8): one entry per
-    /// `include "path"` in declaration order. A fragment's tokens carry
-    /// merge-unique shifted line numbers (`base + fragment line - 1`), so
-    /// its assert sites resolve to the fragment's own text, file label and
-    /// real line instead of colliding with the entry file's early lines.
-    frag_sources: Vec<FragSource>,
-}
-
-/// One merged include fragment's line table (WP2 F2.8).
-#[derive(Debug, Clone)]
-struct FragSource {
-    /// Shift base: fragment line `L` (1-based) carries span line
-    /// `base + L - 1`.
-    base: u32,
-    /// The fragment's source lines (for assert-text lookup).
-    lines: Vec<String>,
-    /// The path as written in the `include "path"` directive — the report
-    /// label for the fragment's assert sites.
-    label: String,
-}
-
-impl FragSource {
-    /// Map a shifted span line back to (fragment line, source text).
-    fn resolve(&self, line: u32) -> Option<(u32, String)> {
-        let idx = line.checked_sub(self.base)?;
-        let text = self.lines.get(idx as usize)?;
-        Some((idx + 1, text.clone()))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -368,10 +465,10 @@ impl FragSource {
 
 /// One compiled main-call template (§3.2.6). `codes` is the param prelude
 /// (unpacks the one burned argv value) + body with unit splicing already
-/// applied. `contracts` is the resolved addrlist order its CALLEXT indices
-/// imply (index 0 = the `by` account, appended by the submitter; GP-T456
-/// T4: a leading test-slot entry rides here exactly when the template's
-/// splice closure calls a `test.*` hook).
+/// applied. `contracts` is the resolved addrlist order its CALLEXT slots
+/// imply (plan §domain-table: slot 0 = the submitter's `by` account, appended by
+/// the submitter; slots 1.. = the referenced callable contracts in
+/// first-use order, dedup by address — `main`/`test` never project here).
 pub struct MaincallTemplate {
     pub codes: Vec<u8>,
     pub contracts: Vec<Address>,
@@ -384,8 +481,11 @@ pub struct MaincallTemplate {
 pub struct PreparedRoot {
     pub name: String,
     pub codes: Vec<u8>,
-    /// This unit's lib bindings (name, idx) — `test` sits at idx 1, `main`
-    /// at idx 2 (REFACTOR §1.A).
+    /// This unit's lib bindings (name, slot) — plan §domain-table: EXACTLY the
+    /// injected pair when the segment declares it (`test` = 254, `main` =
+    /// 255, redirect-answered; never an addr-table entry) plus the slot-0
+    /// `__main__` dummy that keeps the signer slot taken. Nothing else
+    /// projects: link/account rows are address values only.
     pub libs: Vec<(String, u8)>,
     /// Assert line → source text (require-fault rendering, old pinned law).
     pub assert_lines: BTreeMap<u32, AssertSite>,
@@ -412,6 +512,9 @@ pub struct PreparedDeploy {
     /// frozen track's `DeployTarget::Code` law — no Construct, no receipt).
     /// `Some` only for `<name>.code` sources; the `sto` is then empty.
     pub code: Option<Vec<u8>>,
+    /// Compiled source-file path (`None` when loaded from `.code`); when the failure report builds the sourcemap
+    /// it collects function names directly by this path (covering aliased `deploy Alias = Other.fitsh`).
+    pub source_path: Option<PathBuf>,
     pub line: u32,
 }
 
@@ -522,6 +625,25 @@ pub struct PreparedSection {
     /// GP-B1 T8 ②: this section's deployed contracts' kernel image ids
     /// (sorted, deduped — the section slice of the lock header's `kernels`).
     pub kernel_ids: Vec<String>,
+    /// The EFFECTIVE const override chain (PLAN §value, levels 2–4 folded low →
+    /// high by [`merge_const_overrides`]). Rides the section so the runtime
+    /// `test.deploy` / `test.update` compiles see the same chain the
+    /// prepare-phase compiles saw (and the compile cache keys it).
+    pub const_overrides: Vec<(String, vm::fitshc::ConstOverride)>,
+    /// Names bound by THIS RUN during prelude planning (explicit/implicit
+    /// deploys and lockscript instances) — separates this-run bindings from
+    /// `state.json addr` contract anchors inside `names.contracts` so runtime
+    /// `test.deploy` / `test.update` backfill applies the exact same priority
+    /// chain as `PreludeCtx::resolve_dep`.
+    pub runtime_bound: BTreeSet<String>,
+    /// CLI `--addr` overrides (PLAN §value level 4) — carried into the runtime
+    /// `test.deploy` / `test.update` backfill (below this-run deploys/bindings,
+    /// above `state.json addr` and `fitsh.toml [addr]`).
+    pub addr_cli: BTreeMap<String, Address>,
+    /// World-layer `state.json addr` entries (PLAN §value level 3) — carried into
+    /// runtime backfill so contract anchors sit below CLI `--addr` and
+    /// non-contract / pass entries produce the same directed error as prepare.
+    pub world_forms: HashMap<String, crate::teststate::WorldAddrForm>,
 }
 
 /// The whole prepared file — everything the run backend needs.
@@ -581,6 +703,16 @@ pub(crate) struct PreludeCtx {
     src_map: BTreeMap<String, PathBuf>,
     /// fitsh.toml `[addr]` — used only when Names has no deploy for the name.
     addr_fallback: BTreeMap<String, Address>,
+    /// CLI `--addr` (PLAN §value level 4): above state.json `addr` contract
+    /// entries and `[addr]`, below THIS RUN's deploys / bindings.
+    addr_cli: BTreeMap<String, Address>,
+    /// Names bound BY THIS RUN after the world base loaded (planned deploys,
+    /// lockscript instances) — they outrank the CLI layer in `resolve_dep`.
+    runtime_bound: BTreeSet<String>,
+    /// The EFFECTIVE const override chain (merged levels 2–4; see
+    /// [`merge_const_overrides`]) — every compile this planner runs
+    /// (pass-2 deploy backfills) carries it.
+    consts: Vec<(String, vm::fitshc::ConstOverride)>,
     /// The toml overlay this preparation reads (Debug for `test`, Release
     /// for `call`/`gas`).
     overlay: Overlay,
@@ -616,7 +748,7 @@ pub(crate) struct PreludeCtx {
     pub lockscripts: std::collections::HashMap<Address, vm::fitshc::CompiledLockscript>,
     /// The world layer's name forms (bare `account X` import checks and the
     /// §3.5 default-`by` fallback read it).
-    world_forms: HashMap<String, crate::teststate::WorldNameForm>,
+    world_forms: HashMap<String, crate::teststate::WorldAddrForm>,
     /// The same names in state.json JSON order — the §3.5 level-2 fallback
     /// ("the world layer's first passphrase entry, JSON order") iterates
     /// THIS, not the HashMap (whose order is unspecified). T8 fix: the T6

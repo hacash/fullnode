@@ -4,14 +4,20 @@
 //! ContractMainCall transaction. Differences from a normal function body:
 //!
 //! - `<name>.f()` / `<name>:f()` / `<name>::f()` resolve through lib bindings the runner
-//!   injects up front (`lib <name> = <index>: <address>`): the array index here is the
-//!   address-list index of the transaction, so the runner builds the addrlist
-//!   in the same order.
+//!   injects up front (`lib <name> = <slot>[: <address>]`): an ascending
+//!   binding's slot is its address-list position (the runner builds the
+//!   addrlist in the same order); the harness' injected slots (`test` 254 /
+//!   `main` 255 — plan §domain-table) ride their fixed band values and are answered
+//!   by the host redirect, never by an addr-table entry.
 //! - `assert <condition>` is rewritten to `require <line>, <condition>` — the receipt then
 //!   reads `require failed: <line>` and the runner maps the line back to
 //!   file, line and the assertion's original text.
-//! - The body cannot return a value; a trailing `return nil` is appended so
-//!   the main-call return check (`check_vm_return_value`) always sees Nil.
+//! - The body ends under the SAME rule every function body uses
+//!   (TESTRT §function-body-ending): when it has no trailing terminator the compiler
+//!   appends `end` (which returns Nil, so the main-call zero-return check
+//!   `check_vm_return_value` still passes). A hand-written `return` is no
+//!   longer a compile error: a non-zero return value is rejected by the
+//!   on-chain entry (`zero_return_reject_detail`), not by the compiler.
 
 use field::Address;
 use sys::{Ret, errf};
@@ -21,13 +27,21 @@ use crate::rt::Token;
 use crate::rt::Token::*;
 use crate::rt::{KwTy, TokenSpan};
 
-/// One injected lib binding: `lib <name> = <index>: <address>`. The index is the array
-/// position in `libs`, which the runner mirrors in the transaction addrlist.
+/// One injected lib binding: `lib <name> = <slot>[: <address>]`. The slot is
+/// the CALLEXT immediate the compiled body encodes for this name (plan
+/// §domain-table: the index is fixed at unit projection). Ascending bindings pass
+/// the list position (`slot` = position mirrors the transaction addrlist
+/// one-to-one); the harness' injected slots ride their fixed band values
+/// (`main` = 255, `test` = 254 — answered by the host redirect, never by a
+/// lib_table entry).
 #[derive(Debug, Clone)]
 pub struct CallBodyLib {
     pub name: String,
-    /// `None` for the addrlist dummy at index 0 (the `by` account): the
-    /// binding exists only to keep CALLEXT indices aligned with the addrlist.
+    /// The CALLEXT immediate this binding resolves to.
+    pub slot: u8,
+    /// `None` for the addrlist dummy at slot 0 (the `by` account): the
+    /// binding exists only to keep CALLEXT slots aligned with the addrlist,
+    /// and for the redirect-backed injected slots (no address anywhere).
     pub addr: Option<Address>,
 }
 
@@ -82,32 +96,6 @@ pub fn rewrite_asserts(tokens: &[Token], spans: &[TokenSpan]) -> Ret<(Vec<Token>
     Ok((out, out_spans))
 }
 
-/// `return` is a hard error in call bodies: the main-call entry only accepts
-/// a Nil return (the compiler appends `return nil` itself), and FitSH has no
-/// bare `return` spelling — a hand-written `return <value>` could only ever
-/// fail the transaction.
-///
-/// TESTRT WP-H: public for the same reason as [`rewrite_asserts`] — the test
-/// backend compiles test roots and main-call templates under this law.
-pub fn check_no_returns(tokens: &[Token], spans: &[TokenSpan]) -> Ret<()> {
-    for (i, token) in tokens.iter().enumerate() {
-        if let Keyword(KwTy::Return) = token {
-            let at = spans
-                .get(i)
-                .copied()
-                .filter(|s| s.known())
-                .map(|s| format!("{s}: "))
-                .unwrap_or_default();
-            return errf!(
-                "{at}call body cannot `return`; the main-call entry accepts \
-                 only nil and the compiler appends `return nil` itself — \
-                 restructure the body instead of returning"
-            );
-        }
-    }
-    Ok(())
-}
-
 /// Compile a call body to main-call bytecode.
 ///
 /// `body_tokens` / `body_spans` are the tokens inside the call's `{ }`;
@@ -126,12 +114,10 @@ pub fn compile_call_body(
 
 /// TESTRT WP-H (§3.2.6 unit composition): [`compile_call_body`] with the
 /// unit's spliceable functions injected — the call-body law (assert rewrite,
-/// no `return`, trailing `return nil`, no empty-args prelude) plus WP-C
-/// splicing. The test backend compiles test-root bodies (root + inline
-/// helpers) and constant-folded main-call payloads (folded body + the
-/// main-call unit's functions) through this entry, so both stay byte-shaped
-/// like the frozen track's call bodies while bare-name calls into the unit
-/// splice.
+/// `end` completion, no empty-args prelude) plus WP-C splicing. The test
+/// backend compiles test-root bodies (root + inline helpers) and main-call
+/// templates through this entry, so both stay byte-shaped like the frozen
+/// track's call bodies while bare-name calls into the unit splice.
 pub fn compile_call_body_unit(
     body_tokens: &[Token],
     body_spans: &[TokenSpan],
@@ -159,69 +145,47 @@ pub fn compile_call_body_unit_with_macros(
     unit_fns: Vec<crate::lang::SpliceFn>,
     macros: &[super::state::MacroDef],
 ) -> Ret<Vec<u8>> {
-    check_no_returns(body_tokens, body_spans)?;
+    // §function-body-ending: no `return nil` synthesis and no hand-written `return`
+    // prohibition — the body keeps only the shared function-body rule
+    // (`compile_body_with_macros` appends the terminal `end`; the parser's
+    // redundant-terminal-end skipping absorbs it when the body already
+    // ends with a terminator). NOTE: consts are not name-reserved here
+    // (macro hygiene handles its own names).
     let (tokens, spans) = rewrite_asserts(body_tokens, body_spans)?;
-    let lib_pairs: Vec<(String, Option<Address>)> =
-        libs.iter().map(|l| (l.name.clone(), l.addr)).collect();
+    let lib_pairs: Vec<super::compile_body::LibSlotEntry> = libs
+        .iter()
+        .map(|l| (l.name.clone(), l.slot, l.addr))
+        .collect();
     if lib_pairs.len() > u8::MAX as usize {
         return errf!("too many call-body libs: max {}", u8::MAX);
     }
-
-    // The body must end returning Nil (the main-call entry rejects any other
-    // return value). If the body already terminates (abort, throw, `end`, or
-    // an if/else whose branches all terminate) appending another statement
-    // would be unreachable code — retry without it. NOTE: consts are not
-    // name-reserved here (macro hygiene handles its own names).
-    let attempts: [bool; 2] = [true, false];
-    let mut last_err = None;
-    for append_nil in attempts.iter() {
-        let mut attempt_tokens = tokens.clone();
-        let mut attempt_spans = spans.clone();
-        if *append_nil {
-            attempt_tokens.push(Keyword(KwTy::Return));
-            attempt_tokens.push(Keyword(KwTy::Nil));
-            attempt_spans.push(TokenSpan::NONE);
-            attempt_spans.push(TokenSpan::NONE);
+    match compile_body_with_macros(
+        tokens,
+        Vec::new(),
+        &lib_pairs,
+        consts,
+        false,
+        macros,
+        &spans,
+        file,
+        // T6 call bodies are runner drivers — no header call checks.
+        &Default::default(),
+        &mut Vec::new(),
+        true,
+        // WP-C: the unit's spliceable functions (empty on the frozen
+        // track's plain call bodies — byte-identical to pre-WP-C).
+        unit_fns.clone(),
+        // WP5 (C-2): call bodies keep their own token-level
+        // `rewrite_asserts` law — never double-rewrite here.
+        false,
+        false,
+    ) {
+        Ok((_, CompiledCode::Bytecode(codes), _)) => Ok(codes),
+        Ok((_, CompiledCode::IrCode(_), _)) => {
+            errf!("call body compiled to IR (internal: bytecode expected)")
         }
-        match compile_body_with_macros(
-            attempt_tokens,
-            Vec::new(),
-            &lib_pairs,
-            consts,
-            false,
-            macros,
-            &attempt_spans,
-            file,
-            // T6 call bodies are runner drivers — no header call checks.
-            &Default::default(),
-            &mut Vec::new(),
-            true,
-            // WP-C: the unit's spliceable functions (empty on the frozen
-            // track's plain call bodies — byte-identical to pre-WP-C).
-            unit_fns.clone(),
-            // WP5 (C-2): call bodies keep their own token-level
-            // `rewrite_asserts` law — never double-rewrite here.
-            false,
-            false,
-        ) {
-            Ok((_, CompiledCode::Bytecode(codes), _)) => return Ok(codes),
-            Ok((_, CompiledCode::IrCode(_), _)) => {
-                return errf!("call body compiled to IR (internal: bytecode expected)");
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                if *append_nil && msg.contains("unreachable code") {
-                    last_err = Some(msg);
-                    continue;
-                }
-                return Err(e);
-            }
-        }
+        Err(e) => Err(e),
     }
-    errf!(
-        "call body failed to compile: {}",
-        last_err.unwrap_or_else(|| "unknown error".to_string())
-    )
 }
 
 #[cfg(test)]
@@ -250,35 +214,57 @@ mod call_body_tests {
         vec![
             CallBodyLib {
                 name: "__main__".to_string(),
+                slot: 0,
                 addr: None,
             },
             CallBodyLib {
                 name: "Pool".to_string(),
+                slot: 1,
                 addr: Some(contract_addr(1)),
             },
             CallBodyLib {
                 name: "MockOracle".to_string(),
+                slot: 2,
                 addr: Some(contract_addr(2)),
             },
         ]
     }
 
     #[test]
-    fn plain_body_appends_return_nil() {
+    fn plain_body_appends_end() {
         let codes = compile("log('a', 1)", &[]).unwrap();
-        // RET present; compiled bytecode always ends with the entry return.
-        assert!(disasm_contains(&codes, Bytecode::RET));
+        // §function-body-ending: the body ends with the auto-appended `end` (which
+        // returns Nil) — no synthesized `return nil` (PNIL+RET) tail.
+        assert!(disasm_contains(&codes, Bytecode::END));
+        assert!(!disasm_contains(&codes, Bytecode::RET));
     }
 
     #[test]
-    fn return_is_rejected() {
-        for src in ["return 5", "return", "if 1 > 0 { return }"] {
-            let err = match compile(src, &[]) {
-                Ok(_) => panic!("expected return error for {src}"),
-                Err(e) => e.to_string(),
-            };
-            assert!(err.contains("cannot `return`"), "{err} (src={src})");
-        }
+    fn hand_written_return_compiles() {
+        // No compile-time return prohibition anymore: a nil return ends the
+        // body like any terminator; a non-zero return value is rejected by
+        // the on-chain entry (`zero_return_reject_detail`), not here.
+        let codes = compile("return nil", &[]).unwrap();
+        assert!(disasm_contains(&codes, Bytecode::RET));
+        let codes = compile("return 5", &[]).unwrap();
+        assert!(disasm_contains(&codes, Bytecode::RET));
+        // The appended `end` after a terminating `return` is absorbed.
+        assert!(!disasm_contains(&codes, Bytecode::END));
+    }
+
+    #[test]
+    fn bare_return_hits_the_shared_language_rule() {
+        // FitSH has no bare `return` spelling outside splices — the SAME
+        // natural parse error an ordinary contract function body gets. This
+        // is the language's own rule, not a call-body prohibition.
+        let err = match compile("return", &[]) {
+            Ok(_) => panic!("bare return must still fail to parse"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("return arguments must be expressions with return values"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -330,8 +316,8 @@ mod call_body_tests {
 
     #[test]
     fn unterminated_if_branches_all_terminate_still_compiles() {
-        // All-terminating if/else: appending `return nil` would be
-        // unreachable; the retry path must handle it.
+        // All-terminating if/else: the auto-appended `end` is absorbed by
+        // the parser's redundant-terminal-end skipping (no unreachable code).
         compile("if 1 > 0 { abort } else { throw 1 }", &[]).expect("all-terminated if/else");
     }
 }

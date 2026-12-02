@@ -56,6 +56,15 @@ pub(crate) const HOOK_NAMES: &[&str] = &[
     "log",
     // WP9b (F9.3): log receipts the root expects (a pass/fail assertion).
     "expect_log",
+    // O4 (plan §4.8, orchestration §1.5): the structured failure facts of a
+    // submitted receipt — `fail_kind` / `fail_code` / `fail_value`. The
+    // lookup is the `expect_log` law (by the receipt's first six tuple
+    // items, last equal wins); nil = the transaction succeeded or never
+    // reached a VM entry. Adding the rows here is the whole syntax change —
+    // the frontend validates against this table (check_hook_names).
+    "fail_kind",
+    "fail_code",
+    "fail_value",
     "new_tx",
     // F8.10: the inline envelope primitive (additive; the draft form stays).
     "submit",

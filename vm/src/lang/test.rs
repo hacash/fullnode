@@ -1022,8 +1022,10 @@ mod token_t {
     fn test_codecall_without_source_end_is_valid() {
         use super::lang_to_irnode;
 
+        // plan §domain-table: a BARE body-local `lib` line may not take slot 0
+        // (the main-call signer slot) — the fixture binds slot 1.
         let script = r#"
-            lib C = 0
+            lib C = 1
             codecall C.probe
         "#;
         let result = lang_to_irnode(script);
@@ -1038,7 +1040,7 @@ mod token_t {
         use super::lang_to_irnode;
 
         let script = r#"
-            lib C = 0
+            lib C = 1
             codecall C.probe
             end
         "#;

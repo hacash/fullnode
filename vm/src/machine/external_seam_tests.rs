@@ -65,6 +65,7 @@ fn run_main(codes: &[u8], lib_table: Arc<[Address]>, ctx: &mut TestCtx) -> Resul
         &fnobj,
         FrameBindings::root(Address::default(), lib_table),
         None,
+        None,
     )
 }
 

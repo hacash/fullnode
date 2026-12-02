@@ -1,21 +1,79 @@
-//! Compile-time `include "path"` loading. One reader for contract bodies,
-//! lockscript bodies, top-level splices and `debug` sections. Each file keeps
-//! its own line numbers; `TokenSpan::file` indexes `LoadedSource::files`.
-//! The vm stays filesystem-free.
+//! Compile-time `include "path"` loading — the SINGLE include entry point
+//! (plan §preprocess). One reader for file-top splices, `contract`/`lockscript`
+//! block bodies and `debug` section bodies. Each file keeps its own line
+//! numbers; `TokenSpan::file` indexes `LoadedSource::files`. The vm stays
+//! filesystem-free.
+//!
+//! `include` is a language hard keyword (`KwTy::Include`), written
+//! `include "path"` — never a function call. Splice scopes (file top,
+//! contract/lockscript block, debug section) are recognized by brace depth:
+//! depth 0 is the file top, depth 1 is a block/section body; depth ≥ 2 is a
+//! nested block (a function body, a macro body) — `include` there is NEVER
+//! spliced and fails later as keyword misuse.
+//!
+//! # Include Interaction Law (Single Source of Truth)
+//!
+//! Paths are resolved relative to the including file and lexically normalized
+//! (`.` / `..`). Existence is always checked first at every splice site — a
+//! nonexistent path ALWAYS errors (`include file '…' not found`), even on a
+//! repeated or otherwise deduped site. Thereafter, precedence is strict:
+//!
+//! 1. **Stack back-edge → error (checked FIRST).** If the normalized path is
+//!    already on the CURRENT expansion stack, loading fails immediately with
+//!    `include cycle: A -> B -> A` (rendering the active stack suffix through
+//!    the closing repeat). This check runs BEFORE any per-scope dedup lookup,
+//!    so a stack-resident path is never silently absorbed as a no-op.
+//! 2. **Per-scope dedup (otherwise).** If not on the current stack, the same
+//!    normalized path splices at most once per scope: the file top, each
+//!    `contract`/`lockscript` block, or each `debug` segment. Transitive
+//!    top-level includes inside an included file inherit the root include's
+//!    scope. A repeat in the same scope is a no-op (the `include` statement is
+//!    dropped, nothing splices, and `LoadedSource::includes` is unchanged).
+//! 3. **Scope independence.** Distinct scopes keep independent dedup sets: the
+//!    same fragment can be included separately by file top, multiple `debug`
+//!    segments, and multiple `contract`/`lockscript` blocks, splicing once
+//!    into each.
+//!
+//! ## Distinguished Shapes
+//!
+//! - **Diamond (no stack back-edge) → OK:**
+//!   - Across scopes: `debug S1 { include "b" }` and `debug S2 { include "c" }`
+//!     with `b -> d`, `c -> d`. `S1` and `S2` are independent (rule 3), so each
+//!     splices its own `d`.
+//!   - Within one scope: `debug S { include "b"; include "c" }` with `b -> d`,
+//!     `c -> d`. `d` finishes and pops off the stack before `c` reaches it, so
+//!     rule 1 passes and rule 2 merges `d` once.
+//! - **Back-edge closing a cycle in one scope → `include cycle` error:**
+//!   - `debug S { include "a" }` with `a -> b` and `b -> a` (or a diamond
+//!     `a -> b -> d`, `a -> c -> d` where `d -> a`): when the closing edge
+//!     reaches `a`, `a` is both in `S`'s scope set AND on the current stack;
+//!     rule 1 fires first and errors with `include cycle: …/a -> …/b -> …/a`.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use vm::Token;
 use vm::lang::{TokenSpan, Tokenizer};
+use vm::{KwTy, Token};
 
-/// One loaded compilation: tokens from every included file, original lines.
-#[derive(Clone)]
+/// One loaded compilation: tokens from every spliced file, each retaining its
+/// original per-file line numbers.
+///
+/// Under the module's include interaction law:
+/// - `includes` lists every actually-loaded normalized path ONCE in global
+///   first-seen order (the entry is omitted; dedup no-ops add nothing).
+/// - `files` / `file_lines` gain an entry per non-deduped splice (entry is
+///   index 0); a fragment spliced into two independent scopes therefore gets
+///   two `file_id`s, while a same-scope repeat adds none.
+/// - `tokens` and `spans` stay 1:1, with each `TokenSpan::file` indexing
+///   `files` and `file_lines`.
+#[derive(Clone, Debug)]
 pub struct LoadedSource {
     /// Display paths. Index 0 is the entry. `TokenSpan::file` indexes this.
     pub files: Vec<String>,
     /// Source lines of `files`, for diagnostics and assert-text lookup.
     pub file_lines: Vec<Vec<String>>,
     /// Included files in first-seen order (the entry is not in this list).
+    /// A per-scope dedup no-op does not add an entry (nothing loaded).
     pub includes: Vec<PathBuf>,
     /// Spliced text. Inspect and string-based tools still read this.
     pub text: String,
@@ -23,17 +81,27 @@ pub struct LoadedSource {
     pub spans: Vec<TokenSpan>,
 }
 
-/// Load `entry`, splicing `include "path"` at file top, inside
-/// `contract`/`lockscript` blocks, and inside `debug` sections. Golden T7
-/// C10: an `include` inside a function body (depth ≥ 2) is left unexpanded —
-/// no directed error; the body compiler then fails deterministically on the
-/// unknown `include` function. Included files drop a leading `pragma fitsh`.
-/// Cycles report `A -> B -> A`.
+/// Load `entry`, splicing `include "path"` at file top (depth 0) and inside
+/// `contract`/`lockscript` blocks and `debug` segments (depth 1).
+///
+/// Enforces the module's strict precedence law at every splice site:
+/// 0. Resolve & lexically normalize path; nonexistent files always error.
+/// 1. Stack back-edge check FIRST → `include cycle: A -> B -> A` error.
+/// 2. Per-scope dedup otherwise (file top / per block / per segment;
+///    transitive includes inherit the root include's scope; repeat = no-op).
+/// 3. Scopes are independent (same fragment splices once per scope).
+///
+/// `include` at brace depth ≥ 2 (function or macro body) is never spliced and
+/// fails later as keyword misuse. Included files drop a leading `pragma fitsh`.
 pub fn load_source(entry: &Path, source: &str) -> Result<LoadedSource, String> {
     let mut stack = Vec::new();
     let mut files = Vec::new();
     let mut file_lines = Vec::new();
     let mut includes = Vec::new();
+    // The entry compilation's file-top scope: every include spliced at top
+    // level — in the entry or in any file reached from a top-level include —
+    // dedups against this one set.
+    let mut top_scope = BTreeSet::new();
     let piece = load_one(
         entry,
         source,
@@ -41,6 +109,7 @@ pub fn load_source(entry: &Path, source: &str) -> Result<LoadedSource, String> {
         &mut files,
         &mut file_lines,
         &mut includes,
+        &mut top_scope,
     )?;
     Ok(LoadedSource {
         files,
@@ -64,6 +133,18 @@ struct Piece {
     spans: Vec<TokenSpan>,
 }
 
+/// One splice site found during the scan. `block_open` is the token index of
+/// the enclosing block's `{` when the site sits at depth 1 (a
+/// contract/lockscript block or debug section) — each such block is its own
+/// dedup scope; `None` marks a file-top site (the inherited scope).
+struct Site {
+    start_i: usize,
+    end_i: usize,
+    rel: String,
+    block_open: Option<usize>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn load_one(
     file: &Path,
     source: &str,
@@ -71,6 +152,7 @@ fn load_one(
     files: &mut Vec<String>,
     file_lines: &mut Vec<Vec<String>>,
     includes: &mut Vec<PathBuf>,
+    scope: &mut BTreeSet<PathBuf>,
 ) -> Result<Piece, String> {
     let canon = lexical(file);
     if let Some(i) = stack.iter().position(|p| p == &canon) {
@@ -95,21 +177,33 @@ fn load_one(
         span.file = file_id;
     }
     let line_starts = line_starts(source);
-    // (token index of `include`, token index of the path, relative path)
-    let mut sites: Vec<(usize, usize, String)> = Vec::new();
+    // Dedup sets of THIS file's own block scopes, keyed by the opening
+    // brace's token index. File-top sites reuse the inherited `scope`.
+    let mut block_sets: Vec<(usize, BTreeSet<PathBuf>)> = Vec::new();
+    let mut sites: Vec<Site> = Vec::new();
     let mut depth = 0i32;
+    let mut block_open: Option<usize> = None;
     let mut i = 0usize;
     while i < tokens.len() {
         match &tokens[i] {
-            Token::Partition('{') => depth += 1,
-            Token::Partition('}') => depth -= 1,
-            Token::Identifier(w) if w == "include" => {
-                // Golden T7 C10: an include at depth >= 2 (inside a function
-                // body / any nested block) is NOT expanded and carries NO
-                // directed error — it stays in the token stream, and the
-                // function body's compiler answers with the deterministic
-                // unknown-function error for `include`. Only depth < 2 (file
-                // top / contract block / debug section) is a splice site.
+            Token::Partition('{') => {
+                if depth == 0 {
+                    block_open = Some(i);
+                }
+                depth += 1;
+            }
+            Token::Partition('}') => {
+                depth -= 1;
+                if depth == 0 {
+                    block_open = None;
+                }
+            }
+            // `include` is a hard keyword. Only depth < 2 (file top /
+            // contract / lockscript / debug bodies) is a splice scope; at
+            // depth ≥ 2 (a function body, a macro body) the statement is
+            // left in the stream and the function compiler fails it as
+            // keyword misuse.
+            Token::Keyword(KwTy::Include) => {
                 if depth < 2 {
                     let at = spans.get(i).copied().unwrap_or(TokenSpan::NONE);
                     let loc = format!("{}:{}:{}", file.display(), at.line, at.col);
@@ -119,7 +213,12 @@ fn load_one(
                     };
                     let path = String::from_utf8(b.clone())
                         .map_err(|_| format!("{loc}: include path must be valid UTF-8"))?;
-                    sites.push((i, i + 1, path));
+                    sites.push(Site {
+                        start_i: i,
+                        end_i: i + 1,
+                        rel: path,
+                        block_open,
+                    });
                 }
                 i += 2;
                 continue;
@@ -143,7 +242,13 @@ fn load_one(
     let mut out_spans = Vec::new();
     let mut pos = 0usize;
     let mut tok_pos = 0usize;
-    for (start_i, end_i, rel) in sites {
+    for site in sites {
+        let Site {
+            start_i,
+            end_i,
+            rel,
+            block_open,
+        } = site;
         let start = span_off(&line_starts, spans.get(start_i), source.len());
         let end = spans
             .get(end_i + 1)
@@ -165,13 +270,56 @@ fn load_one(
                 at.col
             ));
         }
+        // A back-edge on the CURRENT expansion stack is a cycle (plan
+        // §preprocess). The check runs BEFORE the per-scope dedup: a stack-resident
+        // path must error even when it is already in the scope set — the
+        // dedup no-op used to absorb the closing edge of `A → B → A` inside
+        // one scope, so the file compiled green instead of failing.
+        if let Some(i) = stack.iter().position(|p| p == &inc_path) {
+            stack.push(inc_path);
+            let cycle = stack[i..]
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            return Err(format!("include cycle: {cycle}"));
+        }
+        // Per-scope dedup: pick the site's scope set — the inherited one for
+        // a file-top site, the enclosing block's own set otherwise (created
+        // on first use) — and make a repeat a no-op (drop the statement,
+        // splice nothing). Siblings are never a cycle: they are not on the
+        // stack any more once their own expansion finished, so a diamond
+        // still merges exactly once below.
+        let scope_set: &mut BTreeSet<PathBuf> = match block_open {
+            None => scope,
+            Some(open) => {
+                let found = block_sets.iter().position(|(idx, _)| *idx == open);
+                let at = match found {
+                    Some(at) => at,
+                    None => {
+                        block_sets.push((open, BTreeSet::new()));
+                        block_sets.len() - 1
+                    }
+                };
+                &mut block_sets[at].1
+            }
+        };
+        if !scope_set.insert(inc_path.clone()) {
+            pos = end;
+            tok_pos = end_i + 1;
+            continue;
+        }
         if !includes.iter().any(|p| p == &inc_path) {
             includes.push(inc_path.clone());
         }
         let inc_text = std::fs::read_to_string(&inc_path)
             .map_err(|e| format!("reading {}: {e}", inc_path.display()))?;
         let stripped = strip_pragma(&inc_text).to_string();
-        let expanded = load_one(&inc_path, &stripped, stack, files, file_lines, includes)?;
+        // The recursion inherits this site's scope set: everything the child
+        // splices at ITS top level belongs to the same scope.
+        let expanded = load_one(
+            &inc_path, &stripped, stack, files, file_lines, includes, scope_set,
+        )?;
         text.push_str(&expanded.text);
         if !text.ends_with('\n') {
             text.push('\n');
@@ -348,7 +496,7 @@ mod tests {
         let dir = tmp("pragma-exact");
         // `pragma_x` is an ordinary identifier, not the directive: the line
         // must survive the splice (it used to be swallowed whole, so the
-        // definition below reported "not find: pragma_x").
+        // definition below reported "not found: pragma_x").
         write(
             &dir,
             "Lib.fitsh",
@@ -394,7 +542,8 @@ mod tests {
 
     /// Golden T7 C10 (load-face proof): an `include` inside a function body
     /// (depth ≥ 2) is NOT expanded and NO directed error fires at load time —
-    /// the tokens survive verbatim into the spliced stream.
+    /// the tokens survive verbatim into the spliced stream (now as the hard
+    /// keyword plus its path string).
     #[test]
     fn t7_c10_function_body_include_stays_unexpanded_at_load() {
         let dir = tmp("t7c10-load");
@@ -427,12 +576,13 @@ mod tests {
         );
     }
 
-    /// Golden T7 C10 (compile-face proof): the unexpanded function-body
-    /// include then fails the compile deterministically as the unified
-    /// unknown-name diagnostic (`not find: include`) — the referenced
-    /// function's error, with no directed "not expanded" wording.
+    /// Golden T7 C10 (compile-face proof): with `include` a hard keyword, the
+    /// unexpanded function-body include fails the compile deterministically
+    /// as a keyword-misuse diagnostic — the function body's expression parser
+    /// answers `unsupported token 'include'` (the old unknown-function
+    /// wording answered only while `include` was an ordinary identifier).
     #[test]
-    fn t7_c10_unexpanded_include_fails_as_unknown_function() {
+    fn t7_c10_unexpanded_include_fails_as_keyword_misuse() {
         let dir = tmp("t7c10-compile");
         write(
             &dir,
@@ -450,10 +600,329 @@ mod tests {
             Ok(_) => panic!("an unexpanded function-body include must fail the compile"),
             Err(e) => e.to_string(),
         };
-        assert!(err.contains("not find: include"), "{err}");
-        assert!(
-            !err.contains("not expanded"),
-            "no directed wording may remain: {err}"
+        assert!(err.contains("unsupported token 'include'"), "{err}");
+    }
+
+    /// Golden T7 C10 (raw-bytecode face, audit §6b): an unexpanded include in
+    /// a `function bytecode` body rides the assembler, which reads the
+    /// keyword as the mnemonic word `include` and answers its deterministic
+    /// unknown-word error (never a splice, never a silent pass).
+    #[test]
+    fn t7_c10_bytecode_body_include_fails_as_unknown_mnemonic() {
+        let dir = tmp("t7c10-bytecode");
+        write(
+            &dir,
+            "frag.fitsh",
+            "function injected() -> u64 { return 1 }\n",
         );
+        let entry = write(
+            &dir,
+            "App.fitsh",
+            "pragma fitsh 1.0.0\ncontract App {\n    function bytecode f() {\n        include \"frag.fitsh\"\n    }\n}\n",
+        );
+        let src = std::fs::read_to_string(&entry).unwrap();
+        let loaded = load_source(&entry, &src).expect("load face");
+        let err = match vm::fitshc::compile_with_names(&loaded.text, &[]) {
+            Ok(_) => panic!("a bytecode-body include must fail the compile"),
+            Err(e) => e.to_string(),
+        };
+        // asm_pretty: the keyword renders as the mnemonic word `include`,
+        // which no Bytecode::parse_intro matches.
+        assert!(err.contains("bytecode include not found"), "{err}");
+    }
+
+    // ------------------------------------------------------------------
+    // Per-scope dedup (plan §preprocess)
+    // ------------------------------------------------------------------
+
+    /// Same file, one debug section, twice: the second include is a no-op —
+    /// the fragment splices once.
+    #[test]
+    fn repeat_include_in_one_scope_is_a_noop() {
+        let dir = tmp("dedup-repeat");
+        write(&dir, "frag.fitsh", "const FROM_FRAG = 1\n");
+        let entry = write(
+            &dir,
+            "t.test.fitsh",
+            "pragma fitsh 1.0.0\ndebug S {\n    include \"frag.fitsh\"\n    include \"frag.fitsh\"\n}\n",
+        );
+        let src = std::fs::read_to_string(&entry).unwrap();
+        let loaded = load_source(&entry, &src).unwrap();
+        assert_eq!(
+            loaded.text.matches("FROM_FRAG").count(),
+            1,
+            "the fragment splices exactly once: {}",
+            loaded.text
+        );
+        assert_eq!(loaded.includes.len(), 1, "one load");
+    }
+
+    /// Two debug sections each including the same fragment: the scopes are
+    /// independent — each section gets its own splice.
+    #[test]
+    fn two_sections_each_get_the_fragment() {
+        let dir = tmp("dedup-two-segments");
+        write(&dir, "frag.fitsh", "function shared() { }\n");
+        let entry = write(
+            &dir,
+            "t.test.fitsh",
+            "pragma fitsh 1.0.0\ndebug S1 {\n    include \"frag.fitsh\"\n}\ndebug S2 {\n    include \"frag.fitsh\"\n}\n",
+        );
+        let src = std::fs::read_to_string(&entry).unwrap();
+        let loaded = load_source(&entry, &src).unwrap();
+        assert_eq!(
+            loaded.text.matches("function shared").count(),
+            2,
+            "each section splices the fragment: {}",
+            loaded.text
+        );
+    }
+
+    /// Diamond inside ONE scope: the section includes B and C, and B and C
+    /// each include D — D splices once (all of it is the section's scope).
+    #[test]
+    fn diamond_inside_one_scope_merges_once() {
+        let dir = tmp("dedup-diamond-one-scope");
+        write(&dir, "d.frag", "const FROM_D = 1\n");
+        write(&dir, "b.frag", "include \"d.frag\"\nconst FROM_B = 1\n");
+        write(&dir, "c.frag", "include \"d.frag\"\nconst FROM_C = 1\n");
+        let entry = write(
+            &dir,
+            "t.test.fitsh",
+            "pragma fitsh 1.0.0\ndebug S {\n    include \"b.frag\"\n    include \"c.frag\"\n}\n",
+        );
+        let src = std::fs::read_to_string(&entry).unwrap();
+        let loaded = load_source(&entry, &src).unwrap();
+        assert_eq!(
+            loaded.text.matches("FROM_D").count(),
+            1,
+            "D merges once through the diamond: {}",
+            loaded.text
+        );
+        assert!(loaded.text.contains("FROM_B"));
+        assert!(loaded.text.contains("FROM_C"));
+    }
+
+    /// Diamond across DIFFERENT scopes: two sections sharing the same B/C/D
+    /// fragments each assemble their own copy — fine, not a cycle.
+    #[test]
+    fn diamond_across_scopes_is_fine() {
+        let dir = tmp("dedup-diamond-two-scopes");
+        write(&dir, "d.frag", "const FROM_D = 1\n");
+        write(&dir, "b.frag", "include \"d.frag\"\nconst FROM_B = 1\n");
+        write(&dir, "c.frag", "include \"d.frag\"\nconst FROM_C = 1\n");
+        let entry = write(
+            &dir,
+            "t.test.fitsh",
+            "pragma fitsh 1.0.0\ndebug S1 {\n    include \"b.frag\"\n}\ndebug S2 {\n    include \"c.frag\"\n}\n",
+        );
+        let src = std::fs::read_to_string(&entry).unwrap();
+        let loaded = load_source(&entry, &src).unwrap();
+        assert!(loaded.text.contains("FROM_B"), "{}", loaded.text);
+        assert!(loaded.text.contains("FROM_C"), "{}", loaded.text);
+        assert_eq!(
+            loaded.text.matches("FROM_D").count(),
+            2,
+            "each scope assembles its own D: {}",
+            loaded.text
+        );
+    }
+
+    /// A back-edge inside one scope (A → B → A) is a cycle, reported
+    /// `A -> B -> A`.
+    #[test]
+    fn back_edge_inside_one_scope_is_a_cycle() {
+        let dir = tmp("dedup-cycle");
+        write(
+            &dir,
+            "t.test.fitsh",
+            "pragma fitsh 1.0.0\ndebug S {\n    include \"b.frag\"\n}\n",
+        );
+        write(&dir, "b.frag", "include \"t.test.fitsh\"\n");
+        let entry = dir.join("t.test.fitsh");
+        let src = std::fs::read_to_string(&entry).unwrap();
+        let err = load_source(&entry, &src).unwrap_err();
+        assert!(err.contains("include cycle"), "{err}");
+        assert!(err.contains("->"), "{err}");
+    }
+
+    /// A two-file back-edge INSIDE one debug-section scope (A → B → A, the
+    /// corpus `cyc.test.fitsh` shape) is a cycle: the expansion-stack check
+    /// runs before the per-scope dedup, so the scope set must not absorb the
+    /// closing edge as a no-op (that used to compile green).
+    #[test]
+    fn two_file_cycle_inside_one_scope_errors() {
+        let dir = tmp("dedup-cycle-two-file");
+        write(&dir, "frag_a.frag", "include \"frag_b.frag\"\n");
+        write(&dir, "frag_b.frag", "include \"frag_a.frag\"\n");
+        let entry = write(
+            &dir,
+            "t.test.fitsh",
+            "pragma fitsh 1.0.0\ndebug S {\n    include \"frag_a.frag\"\n    function root_y() { }\n}\n",
+        );
+        let src = std::fs::read_to_string(&entry).unwrap();
+        let err = load_source(&entry, &src).unwrap_err();
+        assert!(err.contains("include cycle"), "{err}");
+        assert!(err.contains("frag_a"), "{err}");
+        assert!(err.contains("frag_b"), "{err}");
+        assert!(err.contains("->"), "{err}");
+    }
+
+    /// The same shape WITHOUT the closing back-edge is still per-scope
+    /// dedup: the section includes A (which splices B), then includes B
+    /// directly — B merges once and no cycle fires (B is no longer on the
+    /// expansion stack when the repeat arrives).
+    #[test]
+    fn repeat_after_chain_without_back_edge_still_dedups() {
+        let dir = tmp("dedup-chain-repeat");
+        write(
+            &dir,
+            "frag_a.frag",
+            "include \"frag_b.frag\"\nconst FROM_A = 1\n",
+        );
+        write(&dir, "frag_b.frag", "const FROM_B = 1\n");
+        let entry = write(
+            &dir,
+            "t.test.fitsh",
+            "pragma fitsh 1.0.0\ndebug S {\n    include \"frag_a.frag\"\n    include \"frag_b.frag\"\n    function root_y() { }\n}\n",
+        );
+        let src = std::fs::read_to_string(&entry).unwrap();
+        let loaded = load_source(&entry, &src).unwrap();
+        assert_eq!(
+            loaded.text.matches("FROM_B").count(),
+            1,
+            "B merges once: {}",
+            loaded.text
+        );
+        assert!(loaded.text.contains("FROM_A"), "{}", loaded.text);
+    }
+
+    /// The same fragment under two contract blocks: each block is its own
+    /// scope and gets the splice; a repeat within ONE block is a no-op.
+    #[test]
+    fn contract_block_scopes_are_independent() {
+        let dir = tmp("dedup-blocks");
+        write(
+            &dir,
+            "frag.fitsh",
+            "function helper() -> u64 { return 1 }\n",
+        );
+        let entry = write(
+            &dir,
+            "App.fitsh",
+            "pragma fitsh 1.0.0\ncontract A {\n    include \"frag.fitsh\"\n}\ncontract B {\n    include \"frag.fitsh\"\n    include \"frag.fitsh\"\n}\n",
+        );
+        let src = std::fs::read_to_string(&entry).unwrap();
+        let loaded = load_source(&entry, &src).unwrap();
+        assert_eq!(
+            loaded.text.matches("function helper").count(),
+            2,
+            "each block splices the fragment once: {}",
+            loaded.text
+        );
+    }
+
+    /// File-top dedup: the whole top level of the compilation is one scope —
+    /// a file reached through two different top-level chains merges once
+    /// (the file-level diamond).
+    #[test]
+    fn file_top_diamond_merges_once() {
+        let dir = tmp("dedup-top-diamond");
+        write(&dir, "d.frag", "function d() { }\n");
+        write(&dir, "b.frag", "include \"d.frag\"\nfunction b() { }\n");
+        write(&dir, "c.frag", "include \"d.frag\"\nfunction c() { }\n");
+        let entry = write(
+            &dir,
+            "App.fitsh",
+            "pragma fitsh 1.0.0\ninclude \"b.frag\"\ninclude \"c.frag\"\ncontract App {\n    function f() -> u64 { return 1 }\n}\n",
+        );
+        let src = std::fs::read_to_string(&entry).unwrap();
+        let loaded = load_source(&entry, &src).unwrap();
+        assert_eq!(
+            loaded.text.matches("function d").count(),
+            1,
+            "the file-top diamond merges D once: {}",
+            loaded.text
+        );
+        assert!(loaded.text.contains("function b"));
+        assert!(loaded.text.contains("function c"));
+    }
+
+    /// A fragment included at file top AND inside a debug section: different
+    /// scopes — both splices happen.
+    #[test]
+    fn file_top_and_section_scopes_are_independent() {
+        let dir = tmp("dedup-top-vs-section");
+        write(&dir, "frag.fitsh", "function shared() { }\n");
+        let entry = write(
+            &dir,
+            "t.test.fitsh",
+            "pragma fitsh 1.0.0\ninclude \"frag.fitsh\"\ndebug S {\n    include \"frag.fitsh\"\n}\n",
+        );
+        let src = std::fs::read_to_string(&entry).unwrap();
+        let loaded = load_source(&entry, &src).unwrap();
+        assert_eq!(
+            loaded.text.matches("function shared").count(),
+            2,
+            "{}",
+            loaded.text
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Splice span sidecar vs section body bounds (corpus C2a BUG-2)
+    // ------------------------------------------------------------------
+
+    /// A debug segment that SPLICES a fragment and then fails a
+    /// declaration-area check reports the DIRECTED error — the missing
+    /// `lib test = 254` slot — never a bogus bounds diagnostic. Spliced
+    /// tokens keep their original per-file spans, so the vm's bounds
+    /// extraction must not derive them by mapping those spans through the
+    /// spliced text's line starts: on a net line delta (here the comment-only
+    /// fragment plus the blank line shrink the body by one line, so the
+    /// body's first entry-owned token and the closing brace land out of
+    /// order) the old derivation failed the whole compile with `section body
+    /// bounds inverted` / `end position out of range` and masked the real
+    /// error.
+    #[test]
+    fn spliced_segment_missing_lib_slot_reports_the_directed_error() {
+        let dir = tmp("splice-missing-lib");
+        write(&dir, "frag.frag", "// segment prelude comment\n");
+        let entry = write(
+            &dir,
+            "t.test.fitsh",
+            "pragma fitsh 1.0.0\ndebug S {\n    include \"frag.frag\"\n\n    function root_y() { test.height() }\n}\n",
+        );
+        let err = match crate::testrt_front::prepare_file(&entry, "{}") {
+            Ok(_) => panic!("a segment using `test.` without `lib test = 254` must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            !err.contains("bounds inverted"),
+            "the splice must not invert the section bounds: {err}"
+        );
+        assert!(
+            !err.contains("out of range"),
+            "the splice must not misplace the section bounds: {err}"
+        );
+        assert!(err.contains("lib test = 254"), "{err}");
+    }
+
+    /// The law that stays: a spliced segment WITH the `lib main` / `lib test`
+    /// pair present still prepares green (the splice itself never breaks a
+    /// valid section), on the same line-delta shape as the directed-error
+    /// pin above.
+    #[test]
+    fn spliced_segment_with_lib_pair_prepares_green() {
+        let dir = tmp("splice-with-lib-pair");
+        write(&dir, "frag.frag", "// segment prelude comment\n");
+        let entry = write(
+            &dir,
+            "t.test.fitsh",
+            "pragma fitsh 1.0.0\ndebug S {\n    lib main = 255\n    lib test = 254\n    include \"frag.frag\"\n\n    function root_y() { test.height() }\n}\n",
+        );
+        let pf = crate::testrt_front::prepare_file(&entry, "{}").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(pf.sections.len(), 1);
+        assert_eq!(pf.sections[0].section, "S");
     }
 }

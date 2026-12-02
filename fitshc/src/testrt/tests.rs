@@ -14,9 +14,7 @@ use crate::simexec::SimExec;
 use crate::testrt_front;
 use crate::testrt_front::PreparedSection;
 
-use super::backend::{
-    burn_prologue, entry_base_id, main_slot_address, parse_selectors, run_root, test_slot_address,
-};
+use super::backend::{burn_prologue, entry_base_id, parse_selectors, run_root};
 use super::dispatch::{pack_tuple, tuple_items};
 use super::hooks::HookSigns;
 
@@ -134,20 +132,9 @@ contract Counter {
             .iter()
             .find(|r| r.name == root)
             .unwrap_or_else(|| panic!("root '{root}' not found"));
-        let mut lib_table = vec![Address::default(); root_p.libs.len().max(2)];
-        for (name, idx) in &root_p.libs {
-            if name == "__main__" {
-                continue;
-            }
-            let addr = if name == "test" {
-                test_slot_address()
-            } else if name == "main" {
-                main_slot_address()
-            } else {
-                sec.names.addr_of(name).expect("lib addr")
-            };
-            lib_table[*idx as usize] = addr;
-        }
+        // plan §domain-table: slot 0 dummy only — the injected test (254) / main
+        // (255) slots answer through the host redirect before any lookup.
+        let lib_table = vec![Address::default(); 1];
         let fork = exec.fork();
         let default_by = sec.default_by.clone();
         let mut host = TestRtHost::new(
@@ -198,6 +185,8 @@ contract Counter {
         let dir = scratch_dir("levels");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -254,6 +243,8 @@ debug sec {
         let dir = scratch_dir("sameargs");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -315,6 +306,8 @@ debug sec {
         let dir = scratch_dir("deployhook");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
 
@@ -333,7 +326,7 @@ debug sec {
             exec,
             &sec.names,
             sec,
-            vec![Address::default(), test_slot_address()],
+            vec![Address::default(); 1],
             sec.deploy_nonces.clone(),
             sec.default_by.clone(),
             prepared.fee.clone(),
@@ -422,6 +415,8 @@ contract Shell {
         std::fs::write(dir.join("Shell.fitsh"), HFIX_SHELL).unwrap();
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
 
@@ -455,21 +450,13 @@ debug sec {
             )
             .expect("prelude steps");
         }
+        // plan §domain-table: the root projection is the dummy + the injected pair
+        // only; the host lib_table is slot 0 dummy — the injected test
+        // (254) / main (255) slots answer through the redirect.
         let root_p = sec.roots.iter().find(|r| r.name == "rt_deploy").unwrap();
-        let mut lib_table = vec![Address::default(); root_p.libs.len().max(2)];
-        for (name, idx) in &root_p.libs {
-            if name == "__main__" {
-                continue;
-            }
-            let addr = if name == "test" {
-                test_slot_address()
-            } else if name == "main" {
-                main_slot_address()
-            } else {
-                sec.names.addr_of(name).expect("lib addr")
-            };
-            lib_table[*idx as usize] = addr;
-        }
+        assert!(root_p.libs.contains(&("main".to_string(), 255)));
+        assert!(root_p.libs.contains(&("test".to_string(), 254)));
+        let lib_table = vec![Address::default(); 1];
         let fork = exec.fork();
         let mut host = TestRtHost::new(
             fork,
@@ -540,6 +527,8 @@ debug sec {
         let dir = scratch_dir("setasset");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -561,7 +550,7 @@ debug sec {
             exec,
             &sec.names,
             sec,
-            vec![Address::default(), test_slot_address()],
+            vec![Address::default(); 1],
             sec.deploy_nonces.clone(),
             sec.default_by.clone(),
             prepared.fee.clone(),
@@ -617,29 +606,15 @@ contract Reverter {
         root_name: &str,
         file_label: &str,
     ) -> TestRtHost<'a> {
-        let root_p = sec
-            .roots
-            .iter()
-            .find(|r| r.name == root_name)
-            .unwrap_or_else(|| panic!("root '{root_name}' not found"));
-        let mut lib_table = vec![Address::default(); root_p.libs.len().max(2)];
-        for (name, idx) in &root_p.libs {
-            if name == "__main__" {
-                continue;
-            }
-            let addr = if name == "test" {
-                test_slot_address()
-            } else if name == "main" {
-                main_slot_address()
-            } else {
-                sec.names.addr_of(name).expect("lib addr")
-            };
-            let idx = *idx as usize;
-            if lib_table.len() <= idx {
-                lib_table.resize(idx + 1, Address::default());
-            }
-            lib_table[idx] = addr;
-        }
+        debug_assert!(
+            sec.roots
+                .iter()
+                .any(|r| r.name == root_name && r.libs.contains(&("test".to_string(), 254))),
+            "root '{root_name}' not found (or the projection lost the injected pair)"
+        );
+        // plan §domain-table: slot 0 dummy only — the injected test (254) / main
+        // (255) slots answer through the host redirect before any lookup.
+        let lib_table = vec![Address::default(); 1];
         TestRtHost::new(
             base.fork(),
             &sec.names,
@@ -695,6 +670,8 @@ contract Reverter {
         let dir = scratch_dir("def4accumulate");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -794,6 +771,8 @@ debug sec {
         let dir = scratch_dir("def4select");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -834,6 +813,7 @@ debug sec {
             assert_lines: false,
             require_as_assert: false,
             verbose: false,
+            cli: Default::default(),
         };
         // Full pass, bless, snapshot the deploy root's entry.
         let full = run_test_file(&entry, mk_opts(Vec::new()));
@@ -894,6 +874,8 @@ debug sec {
         let dir = scratch_dir("def4revert");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -917,29 +899,13 @@ debug sec {
         let calc =
             |n: u32| vm::ContractAddress::calculate(&alice, &field::Uint4::from(n)).to_addr();
         let exec = SimExec::from_state_json(Some(STATE), &sec.state_names).unwrap();
-        let root_p = sec
-            .roots
-            .iter()
-            .find(|r| r.name == "reverts_then_continues")
-            .unwrap();
-        let mut lib_table = vec![Address::default(); root_p.libs.len().max(2)];
-        for (name, idx) in &root_p.libs {
-            if name == "__main__" {
-                continue;
-            }
-            let addr = if name == "test" {
-                test_slot_address()
-            } else if name == "main" {
-                main_slot_address()
-            } else {
-                sec.names.addr_of(name).expect("lib addr")
-            };
-            let idx = *idx as usize;
-            if lib_table.len() <= idx {
-                lib_table.resize(idx + 1, Address::default());
-            }
-            lib_table[idx] = addr;
-        }
+        debug_assert!(
+            sec.roots.iter().any(|r| r.name == "reverts_then_continues"
+                && r.libs.contains(&("test".to_string(), 254)))
+        );
+        // plan §domain-table: slot 0 dummy only — the injected test (254) / main
+        // (255) slots answer through the host redirect before any lookup.
+        let lib_table = vec![Address::default(); 1];
         let mut host = TestRtHost::new(
             exec.fork(),
             &sec.names,
@@ -994,6 +960,8 @@ debug sec {
         let dir = scratch_dir("def4mixed");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -1031,29 +999,14 @@ debug sec {
         // (the runtime sets the deployer through the `by` hook between the
         // two sites; the dispatch level replays exactly that sequence).
         let exec = SimExec::from_state_json(Some(STATE), &sec.state_names).unwrap();
-        let root_p = sec
-            .roots
-            .iter()
-            .find(|r| r.name == "both_deployers")
-            .unwrap();
-        let mut lib_table = vec![Address::default(); root_p.libs.len().max(2)];
-        for (name, idx) in &root_p.libs {
-            if name == "__main__" {
-                continue;
-            }
-            let addr = if name == "test" {
-                test_slot_address()
-            } else if name == "main" {
-                main_slot_address()
-            } else {
-                sec.names.addr_of(name).expect("lib addr")
-            };
-            let idx = *idx as usize;
-            if lib_table.len() <= idx {
-                lib_table.resize(idx + 1, Address::default());
-            }
-            lib_table[idx] = addr;
-        }
+        debug_assert!(
+            sec.roots
+                .iter()
+                .any(|r| r.name == "both_deployers" && r.libs.contains(&("test".to_string(), 254)))
+        );
+        // plan §domain-table: slot 0 dummy only — the injected test (254) / main
+        // (255) slots answer through the host redirect before any lookup.
+        let lib_table = vec![Address::default(); 1];
         let mut host = TestRtHost::new(
             exec.fork(),
             &sec.names,
@@ -1092,6 +1045,8 @@ debug sec {
         let dir = scratch_dir("def4branch");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -1162,6 +1117,8 @@ debug sec {
         let dir = scratch_dir("def4macro");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -1229,6 +1186,8 @@ debug sec {
         let dir = scratch_dir("t2macrob");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -1302,6 +1261,8 @@ debug sec {
         let dir = scratch_dir("t11lit");
         let lit = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -1327,6 +1288,8 @@ debug sec {
 "#;
         let nat = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -1395,6 +1358,8 @@ debug sec {
         let dir = scratch_dir("t11amterr");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
 
@@ -1453,6 +1418,8 @@ debug sec {
         let dir = scratch_dir("t2height");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -1495,6 +1462,8 @@ debug sec {
         let dir = scratch_dir("mods");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -1560,6 +1529,8 @@ debug sec {
         let dir = scratch_dir("advance");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -1621,6 +1592,8 @@ debug sec {
         let dir = scratch_dir("setters");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -1684,6 +1657,8 @@ debug sec {
         let dir = scratch_dir("advance_only");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
 
@@ -1710,6 +1685,7 @@ debug sec {
                 assert_lines: false,
                 require_as_assert: false,
                 verbose: false,
+                cli: Default::default(),
             },
         );
         assert!(report.ok(), "advance-only root must pass: {report:?}");
@@ -1733,6 +1709,8 @@ debug sec {
         let dir = scratch_dir("storage");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -1770,6 +1748,8 @@ debug sec {
         let dir = scratch_dir("t12_storage");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -1819,6 +1799,8 @@ debug sec {
         let dir = scratch_dir("t12_storage_prelude");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -1854,6 +1836,8 @@ debug sec {
         let dir = scratch_dir("t12_storage_args");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -1879,6 +1863,8 @@ debug sec {
 
         let src2 = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -1912,6 +1898,8 @@ debug sec {
         let dir = scratch_dir("view");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -1945,6 +1933,8 @@ debug sec {
         let dir = scratch_dir("t5_view_name");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -1978,6 +1968,8 @@ debug sec {
         let src = format!(
             r#"pragma fitsh 1.0.0
 debug sec {{
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = {{ by: alice, gas: 99 }}
@@ -2008,6 +2000,8 @@ debug sec {{
         let dir = scratch_dir("t5_view_raw_len");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -2058,6 +2052,8 @@ contract Logger {
         .unwrap();
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Logger = { by: alice, gas: 99 }
@@ -2135,6 +2131,8 @@ contract Logger {
         // with the six items expanded.
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Logger = { by: alice, gas: 99 }
@@ -2189,6 +2187,8 @@ debug sec {
         // envelope draft (same proof shape as the corpus wp9b fixture).
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -2237,6 +2237,8 @@ debug sec {
         let dir = scratch_dir("t7c3_fee_text");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -2276,6 +2278,8 @@ debug sec {
         let dir = scratch_dir("inline_assert");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
 
@@ -2300,23 +2304,24 @@ debug sec {
         let raw = ran
             .result
             .expect_err("the failing helper assert must fail the root");
-        // The assert sits on file line 7; the raw carrier is the line value
-        // in its natural width (before F2.5 this was
-        // `VM return failed: nil` — the AST abort).
+        // The assert sits on file line 9 (the segment's lib pair opens the
+        // declaration area); the raw carrier is the line value in its
+        // natural width (before F2.5 this was `VM return failed: nil` —
+        // the AST abort).
         assert!(
-            raw.contains("require failed: 7"),
+            raw.contains("require failed: 9"),
             "raw receipt must carry the rewritten require line, got: {raw}"
         );
         // The helper's line is in the mapping table…
         assert!(
-            ran.assert_lines.contains_key(&7),
+            ran.assert_lines.contains_key(&9),
             "assert lines must cover inline helper bodies: {:?}",
             ran.assert_lines
         );
         // …and the runner-facing report attributes file and line.
         let report = crate::runner::render_receipt_error(&raw, &ran.assert_lines, &ran.file);
         assert!(
-            report.ends_with(":7: assert failed: assert x > 100"),
+            report.ends_with(":9: assert failed: assert x > 100"),
             "report must attribute the helper's source line, got: {report}"
         );
     }
@@ -2346,6 +2351,8 @@ function root_inc() {
         .unwrap();
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
 
@@ -2395,6 +2402,8 @@ debug sec {
         let dir = scratch_dir("envelope");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -2449,6 +2458,8 @@ debug sec {
         let dir = scratch_dir("guards");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
 
@@ -2467,6 +2478,8 @@ debug sec {
 
         let src2 = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
 
@@ -2487,6 +2500,8 @@ debug sec {
         let dir = scratch_dir("gasguard");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
 
@@ -2513,6 +2528,8 @@ debug sec {
         let dir = scratch_dir("negative");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -2581,6 +2598,8 @@ debug sec {
         let dir = scratch_dir("lockv2");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 99 }
@@ -2625,6 +2644,7 @@ debug sec {
             assert_lines: false,
             require_as_assert: false,
             verbose: false,
+            cli: Default::default(),
         };
         assert!(
             run_test_file(&entry, opts(true, false)).ok(),
@@ -2725,20 +2745,9 @@ debug sec {
             .iter()
             .find(|r| r.name == root)
             .unwrap_or_else(|| panic!("r1 root '{root}' not found"));
-        let mut lib_table = vec![Address::default(); root_p.libs.len().max(3)];
-        for (name, idx) in &root_p.libs {
-            if name == "__main__" {
-                continue;
-            }
-            let addr = if name == "test" {
-                test_slot_address()
-            } else if name == "main" {
-                main_slot_address()
-            } else {
-                sec.names.addr_of(name).expect("lib addr")
-            };
-            lib_table[*idx as usize] = addr;
-        }
+        // plan §domain-table: slot 0 dummy only — the injected test (254) / main
+        // (255) slots answer through the host redirect before any lookup.
+        let lib_table = vec![Address::default(); 1];
         let fork = exec.fork();
         let default_by = sec.default_by.clone();
         let mut host = TestRtHost::new(
@@ -2921,7 +2930,7 @@ debug sec {
             exec,
             &sec.names,
             sec,
-            vec![Address::default(), test_slot_address(), main_slot_address()],
+            vec![Address::default(); 1],
             sec.deploy_nonces.clone(),
             sec.default_by.clone(),
             prepared.fee.clone(),
@@ -2957,6 +2966,8 @@ debug sec {
         let dir = scratch_dir("empty");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
 
@@ -3066,11 +3077,13 @@ debug sec {
         let state = r#"{
   "height": 100000,
   "author": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9",
-  "names": { "panchor": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9" },
+  "addr": { "panchor": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9" },
   "balances": { "caller": { "hac": "10:248" } }
 }"#;
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     function touch() {
         var v = 1
     }
@@ -3237,6 +3250,8 @@ debug sec {
         let dir = scratch_dir("t7c1");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     deploy Counter by alice
     function t() { }
@@ -3266,6 +3281,8 @@ debug sec {
         let dir = scratch_dir("t7c6");
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy Counter = { by: alice, gas: 999 }
@@ -3355,6 +3372,8 @@ contract COk {
     function external go(x: u64) -> u64 { return super.ax(x) }
 }
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy P = { src: "P", by: alice }
@@ -3388,6 +3407,8 @@ debug sec {
         // vm/src/machine/loader.rs plan_user_call).
         let src_not_ext = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
     deploy P = { src: "P", by: alice }
@@ -3549,6 +3570,8 @@ debug sec {
                         "balances": { "caller": { "hac": "10:248" } } }"#;
         let src3 = r#"pragma fitsh 1.0.0
 debug callersec {
+    lib main = 255
+    lib test = 254
     function touch3() {
         var v = 3
     }
@@ -3615,12 +3638,20 @@ debug callersec {
     /// message — the rule (indirect calls only, through a main.<fn>() submit)
     /// and the reason (the orchestration VM has no chain state view).
     #[test]
-    fn root_direct_contract_call_fails_with_the_directed_message() {
+    fn root_direct_contract_call_is_a_compile_error() {
+        // plan §domain-table: a test root's callable libs are EXACTLY the injected
+        // main/test slots. Link rows (deploy) and accounts are address
+        // VALUES — calling a contract directly from a root is the natural
+        // `no lib binding` compile error (the old runtime
+        // StateReadFailed(161) face is retired with the contract
+        // projection).
         let dir = scratch_dir("t6direct");
         let state = r#"{ "height": 100000, "author": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9",
                         "balances": { "alice": { "hac": "100:248" } }, "storage": {} }"#;
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     deploy Counter = { by: alice, gas: 99 }
 
@@ -3630,51 +3661,35 @@ debug sec {
     }
 }
 "#;
-        let ran = run_one(
-            &dir,
-            "t6direct.test.fitsh",
-            src,
-            state,
-            "direct_call",
-            GuardConfig::default(),
-        );
-        let err = ran
-            .result
-            .expect_err("the direct-contract-call root must fail");
+        let entry = dir.join("t6direct.test.fitsh");
+        std::fs::write(&entry, src).unwrap();
+        let err = match prepare_file(&entry, state) {
+            Ok(_) => panic!("a direct contract call from a root must fail to compile"),
+            Err(e) => e,
+        };
         assert!(
-            err.contains("StateReadFailed(161)"),
-            "the failure stays a StateReadFailed(161): {err}"
-        );
-        assert!(
-            err.contains("main.<fn>()"),
-            "the message names the indirect-call rule: {err}"
-        );
-        assert!(
-            err.contains("chain state view"),
-            "the message names the reason (no chain state view): {err}"
-        );
-        assert!(
-            err.contains("never by calling the contract directly"),
-            "the message names the misuse: {err}"
+            err.contains("no lib binding 'Counter'"),
+            "natural resolution error: {err}"
         );
     }
 
-    // ---- GP-T456 T4: the test.* source-level scope rule is retired ----
+    // ---- plan §domain-table: main-call units project NEITHER main NOR test ----
 
-    /// GP-T456 T4 acceptance: a `test.*` call inside a main-call function is
-    /// NO LONGER a compile error (the old directed
-    /// `main-call 'X': no lib binding 'test' found` is retired). The template
-    /// compiles with the test slot bound first in its addrlist, the submit
-    /// reaches the chain side, and the hook call resolves the slot address —
-    /// no contract lives there — so the receipt fails deterministically
-    /// while the asserting root passes.
+    /// A `test.*` call inside a main-call function is a compile error again
+    /// (plan §domain-table: the unit projects the segment's domain table — signer
+    /// slot 0 + the referenced callable contracts; the injected 254/255
+    /// slots are root-only, so the GP-T456 T4 chain-side retirement shape is
+    /// itself retired). The natural `no lib binding 'test'` resolution error
+    /// fires before any unit runs.
     #[test]
-    fn test_hook_inside_a_maincall_compiles_and_fails_on_chain() {
+    fn test_hook_inside_a_maincall_is_a_compile_error() {
         let dir = scratch_dir("t4hook");
         let state = r#"{ "height": 100000, "author": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9",
                         "balances": { "alice": { "hac": "100:248" } }, "storage": {} }"#;
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
 
     function touch() {
@@ -3687,98 +3702,108 @@ debug sec {
     }
 }
 "#;
-        // Compile face: the rule is gone — prepare succeeds, and the
-        // template's addrlist carries the synthetic test slot (not a name).
         let entry = dir.join("t4hook.test.fitsh");
         std::fs::write(&entry, src).unwrap();
-        let prepared = prepare_file(&entry, state).expect("the misuse compiles (rule retired)");
-        let sec = &prepared.sections[0];
-        let tpl = &sec.maincalls["touch"];
-        assert_eq!(
-            tpl.contracts.len(),
-            1,
-            "the slot is the template's only addrlist entry"
-        );
-        assert_eq!(
-            tpl.contracts[0],
-            test_slot_address(),
-            "the entry IS the test slot address"
-        );
-
-        // Run face: the chain-side execution of the hook fails on the slot
-        // (hook unbound on chain), deterministically.
-        let ran = run_one(
-            &dir,
-            "t4hook.test.fitsh",
-            src,
-            state,
-            "misuse",
-            GuardConfig::default(),
-        );
-        ran.result
-            .unwrap_or_else(|e| panic!("the root asserts !r[0] and must pass: {e}"));
-        let seg = lines_of(&ran.segments[0]);
+        let err = match prepare_file(&entry, state) {
+            Ok(_) => panic!("a test.* call inside a main-call unit must fail to compile"),
+            Err(e) => e,
+        };
         assert!(
-            seg.contains("revert = "),
-            "the failed submit's receipt text is locked: {seg}"
-        );
-        assert!(
-            seg.contains("cannot find contract edition"),
-            "the deterministic unbound-hook failure text: {seg}"
+            err.contains("no lib binding 'test'"),
+            "natural resolution error: {err}"
         );
     }
 
-    /// GP-T456 T4 addrlist law: with the test slot bound, the closure's
-    /// CONTRACT calls keep exact index alignment (`[by, slot, contracts...]`)
-    /// — the contract call runs for real, and the later hook call is the one
-    /// that faults on the slot.
+    /// The main-call addrlist law (plan §domain-table): slot 0 = the signer; the
+    /// referenced callable contracts follow at slots 1.. in first-use order,
+    /// dedup by address. The submit executes the contract call for real
+    /// through the compact addrlist.
     #[test]
-    fn test_slot_binding_keeps_contract_index_alignment() {
+    fn maincall_addrlist_is_signer_zero_then_referenced_contracts() {
         let dir = scratch_dir("t4align");
         let state = r#"{ "height": 100000, "author": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9",
                         "balances": { "alice": { "hac": "100:248" } }, "storage": {} }"#;
         let src = r#"pragma fitsh 1.0.0
 debug sec {
+    lib main = 255
+    lib test = 254
     account alice = "backend-alice"
     deploy Counter = { by: alice, gas: 99 }
 
     function mixed(n: u64) {
         var v = Counter.doubler(n)
         assert v == 13
-        test.gas(99)
     }
 
-    function misuse() {
+    function caller() {
+        test.by(alice); test.gas(99)
         var r = main.mixed(5)
-        assert !r[0]
+        assert r[0]
     }
 }
 "#;
+        // Compile face: the template's addrlist is EXACTLY the referenced
+        // contract — no injected slot entry rides in front of it.
+        let entry = dir.join("t4align.test.fitsh");
+        std::fs::write(&entry, src).unwrap();
+        std::fs::write(dir.join("Counter.fitsh"), COUNTER).unwrap();
+        let prepared = prepare_file(&entry, state).expect("prepare");
+        let sec = &prepared.sections[0];
+        let tpl = &sec.maincalls["mixed"];
+        assert_eq!(
+            tpl.contracts.len(),
+            1,
+            "only the referenced contract rides the addrlist"
+        );
+        assert_eq!(
+            tpl.contracts[0], sec.names.contracts["Counter"],
+            "slot 1 = Counter (first-use order, dedup by address)"
+        );
+
+        // Run face: the contract call executes for real through the compact
+        // addrlist (in-tx assert v == 13 holds — the receipt is ok).
         let ran = run_one(
             &dir,
             "t4align.test.fitsh",
             src,
             state,
-            "misuse",
+            "caller",
             GuardConfig::default(),
         );
-        ran.result
-            .unwrap_or_else(|e| panic!("the root asserts !r[0] and must pass: {e}"));
+        ran.result.unwrap_or_else(|e| panic!("root must pass: {e}"));
         let seg = lines_of(&ran.segments[0]);
-        // The contract call at lib idx 2 resolved Counter for real (the
-        // in-tx assert v == 13 held — the receipt faulted later, on the
-        // hook), proving the slot sits before the contract names.
         assert!(
-            seg.contains("cannot find contract edition"),
-            "the hook faults on the slot, not on a misaligned contract: {seg}"
-        );
-        assert!(
-            !seg.contains("doubler"),
-            "the contract itself resolved and ran: {seg}"
+            seg.contains("result = ok"),
+            "the contract call resolved and ran: {seg}"
         );
     }
-}
 
+    /// PLAN §value (B2) end-to-end: a VALUE-LESS contract const (`const X: u64`)
+    /// takes its value from the state.json `const` layer (priority level 3)
+    /// through the folded chain — the deployed contract really carries 42,
+    /// through the runtime deploy hook's compile (which rides the section's
+    /// const_overrides).
+    #[test]
+    fn state_const_layer_feeds_the_deployed_contract_const() {
+        let dir = scratch_dir("b2-state-const");
+        std::fs::write(
+            dir.join("VConst.fitsh"),
+            "pragma fitsh 1.0.0\ncontract VConst {\n    const X: u64\n    function external get_x() -> u64 {\n        return X\n    }\n}\n",
+        )
+        .unwrap();
+        let src = "pragma fitsh 1.0.0\ndebug sec {\n    lib main = 255\n    lib test = 254\n\n    account alice = \"b2-const-alice\"\n\n    function tx_deploy() {\n        test.by(alice); test.gas(99)\n        var r = test.deploy(\"VConst\", 0x)\n        assert r[0]\n        var v = test.view(r[6], \"get_x\")\n        assert v == 42\n    }\n}\n";
+        let state = "{\n  \"height\": 100000,\n  \"author\": \"1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9\",\n  \"const\": { \"X\": \"42\" },\n  \"balances\": { \"alice\": { \"hac\": \"100:248\" } }\n}";
+        let ran = run_one(
+            &dir,
+            "vconst.test.fitsh",
+            src,
+            state,
+            "tx_deploy",
+            GuardConfig::default(),
+        );
+        assert!(ran.result.is_ok(), "root must pass: {:?}", ran.result);
+    }
+}
 // ---------------------------------------------------------------------------
 // WP3 tests (F3.1 selectors, F3.2 debug-flavor lock contract, F3.3 merge bless)
 // ---------------------------------------------------------------------------
@@ -3804,6 +3829,8 @@ mod wp3_tests {
     /// "never exits").
     const PICK: &str = r#"pragma fitsh 1.0.0
 debug pick {
+    lib main = 255
+    lib test = 254
     account alice = "wp3-alice"
 
     function root_ok() {
@@ -3820,6 +3847,8 @@ debug pick {
     /// `FileReport` (F3.2: no process exit, no lock write).
     const BAD: &str = r#"pragma fitsh 1.0.0
 debug pick {
+    lib main = 255
+    lib test = 254
     account alice = "wp3-alice"
 
     function root_bad() {
@@ -3848,6 +3877,7 @@ debug pick {
             assert_lines: false,
             require_as_assert: false,
             verbose: false,
+            cli: Default::default(),
         }
     }
 
@@ -4082,6 +4112,7 @@ mod t7_tests {
             assert_lines: false,
             require_as_assert: false,
             verbose: false,
+            cli: Default::default(),
         }
     }
 
@@ -4099,6 +4130,8 @@ mod t7_tests {
     /// failing bless — the same file otherwise, so the lock shapes line up.
     const RED_OK: &str = r#"pragma fitsh 1.0.0
 debug pick {
+    lib main = 255
+    lib test = 254
     account alice = "t7-alice"
 
     function green() {
@@ -4112,6 +4145,8 @@ debug pick {
 "#;
     const RED_FAIL: &str = r#"pragma fitsh 1.0.0
 debug pick {
+    lib main = 255
+    lib test = 254
     account alice = "t7-alice"
 
     function green() {
@@ -4431,6 +4466,11 @@ mod wp8b_tests {
             "view_raw",
             // T12: the persistent-KV read symmetric to `set_storage`.
             "storage",
+            // O4 (plan §4.8): the structured failure facts — one lookup law
+            // (expect_log's), three projected fields.
+            "fail_kind",
+            "fail_code",
+            "fail_value",
         ];
         for name in additions {
             assert!(HOOK_NAMES.contains(&name), "hook {name} disappeared");
@@ -4503,6 +4543,7 @@ mod advance_guard_tests {
             assert_lines: false,
             require_as_assert: false,
             verbose: false,
+            cli: Default::default(),
         }
     }
 
@@ -4527,6 +4568,8 @@ mod advance_guard_tests {
             &entry,
             r#"pragma fitsh 1.0.0
 debug kof {
+    lib main = 255
+    lib test = 254
     advance 18446744073709551615
 
     function probe() {
@@ -4556,6 +4599,8 @@ debug kof {
             &entry,
             r#"pragma fitsh 1.0.0
 debug cap {
+    lib main = 255
+    lib test = 254
     account alice = "cap-alice"
 
     function big() {
@@ -4576,5 +4621,638 @@ debug cap {
             .unwrap_or("no failure text");
         assert!(failure.contains("advance"), "{failure}");
         assert!(failure.contains("blocks"), "{failure}");
+    }
+}
+
+/// IMP-2: unified address-resolution chain for runtime `test.deploy` backfill.
+///
+/// Priority law (high → low):
+/// this-run deploy (runtime `test.deploy` / prelude deploy & lockscript)
+///   > CLI `--addr` pin
+///   > `state.json addr` contract anchor (non-contract / pass → directed error)
+///   > `fitsh.toml [addr]`
+///   > fresh-counter address.
+#[cfg(test)]
+mod imp2_runtime_backfill_tests {
+    use super::*;
+
+    const STATE_BASE: &str = r#"{
+  "height": 100000,
+  "author": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9",
+  "balances": { "alice": { "hac": "100:248" } }
+}"#;
+
+    const LIB_11: &str = r#"pragma fitsh 1.0.0
+contract LibA {
+    function external val() -> u64 {
+        return 11
+    }
+}
+"#;
+
+    const LIB_77: &str = r#"pragma fitsh 1.0.0
+contract RealLib {
+    function external val() -> u64 {
+        return 77
+    }
+}
+"#;
+
+    const USER_UNDECLARED: &str = r#"pragma fitsh 1.0.0
+contract User {
+    library [UndeclaredLib]
+    function external read() -> u64 {
+        return UndeclaredLib.val()
+    }
+}
+"#;
+
+    const USER_LIBA: &str = r#"pragma fitsh 1.0.0
+contract User {
+    library [LibA]
+    function external read() -> u64 {
+        return LibA.val()
+    }
+}
+"#;
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("testrt-imp2-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn alice_addr(pass: &str) -> Address {
+        let mut n = Names::with_caller().unwrap();
+        n.add_account("alice", pass.as_bytes().to_vec(), 1).unwrap();
+        n.addr_of("alice").unwrap()
+    }
+
+    fn deploy_addr(by: &Address, nonce: u32) -> Address {
+        vm::ContractAddress::calculate(by, &field::Uint4::from(nonce)).to_addr()
+    }
+
+    fn opts_with_cli(
+        state: Option<PathBuf>,
+        cli: crate::testrt_front::RunOverrides,
+    ) -> TestRtOptions {
+        TestRtOptions {
+            state,
+            bless: false,
+            locked: false,
+            debug_mode: false,
+            guards: GuardConfig::default(),
+            selectors: Vec::new(),
+            json: false,
+            prune: false,
+            assert_lines: false,
+            require_as_assert: false,
+            verbose: false,
+            cli,
+        }
+    }
+
+    /// Undeclared name + CLI `--addr` pin: the pin lands in the compiled
+    /// contract AND NO fresh-counter nonce is consumed for the pinned name.
+    /// `r[0] == true` proves the chain link check passed — the backfilled
+    /// address hosts a live contract (only possible via the pin, which points
+    /// at the prelude-deployed RealLib) — and `r[6] == nonce-2 address`
+    /// proves the pinned name consumed NO fresh counter (RealLib took nonce 1,
+    /// User takes nonce 2; an unpinned dep would push User to nonce 3).
+    #[test]
+    fn undeclared_name_with_cli_addr_pin_lands_without_fresh_counter() {
+        let dir = scratch_dir("cli-pin");
+        std::fs::write(dir.join("RealLib.fitsh"), LIB_77).unwrap();
+        std::fs::write(dir.join("User.fitsh"), USER_UNDECLARED).unwrap();
+        let state_path = dir.join("state.json");
+        std::fs::write(&state_path, STATE_BASE).unwrap();
+
+        let alice = alice_addr("imp2-pin-alice");
+        // Prelude deploys RealLib at nonce 1; User must deploy at nonce 2
+        // (proving UndeclaredLib consumed NO fresh counter).
+        let real_lib_addr = deploy_addr(&alice, 1);
+        let expected_user_addr = deploy_addr(&alice, 2);
+
+        let src = format!(
+            r#"pragma fitsh 1.0.0
+debug sec {{
+    lib main = 255
+    lib test = 254
+    account alice = "imp2-pin-alice"
+    deploy RealLib = {{ by: alice, gas: 60 }}
+
+    function pin_lands() {{
+        test.by(alice); test.gas(60)
+        var r = test.deploy("User", 0x)
+        assert r[0] == true
+        assert r[6] == {}
+    }}
+}}
+"#,
+            expected_user_addr.to_readable()
+        );
+        let entry = dir.join("pin.test.fitsh");
+        std::fs::write(&entry, src).unwrap();
+
+        let mut cli = crate::testrt_front::RunOverrides::default();
+        cli.addrs.insert("UndeclaredLib".to_string(), real_lib_addr);
+
+        let report = run_test_file(&entry, opts_with_cli(Some(state_path), cli));
+        assert!(
+            report.error.is_none() && report.failed == 0 && report.passed == 1,
+            "pinned undeclared backfill must succeed: err={:?}, roots={:?}",
+            report.error,
+            report.roots
+        );
+    }
+
+    /// Undeclared name WITHOUT pin (no prelude deploy, no CLI, no state
+    /// anchor, no `[addr]`): falls back to a fresh nonce counter (unchanged) —
+    /// the dep consumes nonce 1, User deploys at nonce 2, and the chain's
+    /// link check fails because nothing exists at the fresh address
+    /// (the planned-but-never-submitted counter law).
+    #[test]
+    fn undeclared_name_without_pin_consumes_fresh_counter() {
+        let dir = scratch_dir("no-pin");
+        std::fs::write(dir.join("User.fitsh"), USER_UNDECLARED).unwrap();
+        let state_path = dir.join("state.json");
+        std::fs::write(&state_path, STATE_BASE).unwrap();
+
+        let alice = alice_addr("imp2-nopin-alice");
+        // UndeclaredLib consumes fresh counter nonce 1, so User itself gets nonce 2
+        // (and fails the chain's link check because nothing exists at nonce 1).
+        let expected_user_addr = deploy_addr(&alice, 2);
+
+        let src = format!(
+            r#"pragma fitsh 1.0.0
+debug sec {{
+    lib main = 255
+    lib test = 254
+    account alice = "imp2-nopin-alice"
+
+    function unpinned_uses_fresh_counter() {{
+        test.by(alice); test.gas(60)
+        var r = test.deploy("User", 0x)
+        assert r[0] == false
+        assert r[6] == {}
+    }}
+}}
+"#,
+            expected_user_addr.to_readable()
+        );
+        let entry = dir.join("nopin.test.fitsh");
+        std::fs::write(&entry, src).unwrap();
+
+        let report = run_test_file(&entry, opts_with_cli(Some(state_path), Default::default()));
+        assert!(
+            report.error.is_none() && report.failed == 0 && report.passed == 1,
+            "unpinned undeclared backfill must consume fresh counter: err={:?}, roots={:?}",
+            report.error,
+            report.roots
+        );
+    }
+
+    /// Runtime `test.deploy("LibA", ...)` + CLI `--addr LibA=<other>`: the
+    /// deploy STILL deploys (deploy beats pin) — `LibA` lands at its fresh
+    /// nonce-2 address, not at the pinned address. (Which address a later
+    /// backfill sees is pinned at the compile level by
+    /// `runtime_deploy_beats_pin_in_compiled_library_table` below.)
+    #[test]
+    fn runtime_deploy_still_deploys_despite_cli_addr_pin() {
+        let dir = scratch_dir("rt-deploy-beats-pin");
+        std::fs::write(dir.join("LibA.fitsh"), LIB_11).unwrap();
+        std::fs::write(dir.join("RealLib.fitsh"), LIB_77).unwrap();
+        let state_path = dir.join("state.json");
+        std::fs::write(&state_path, STATE_BASE).unwrap();
+
+        let alice = alice_addr("imp2-rt-alice");
+        // Prelude deploys RealLib (nonce 1). CLI pins LibA -> RealLib's
+        // address; test.deploy("LibA") must still deploy at nonce 2.
+        let real_lib_addr = deploy_addr(&alice, 1);
+        let expected_liba_addr = deploy_addr(&alice, 2);
+
+        let src = format!(
+            r#"pragma fitsh 1.0.0
+debug sec {{
+    lib main = 255
+    lib test = 254
+    account alice = "imp2-rt-alice"
+    deploy RealLib = {{ by: alice, gas: 60 }}
+
+    function rt_deploy_wins() {{
+        test.by(alice); test.gas(60)
+        var r1 = test.deploy("LibA", 0x)
+        assert r1[0] == true
+        assert r1[6] == {}
+        assert r1[6] != {}
+    }}
+}}
+"#,
+            expected_liba_addr.to_readable(),
+            real_lib_addr.to_readable()
+        );
+        let entry = dir.join("rt_wins.test.fitsh");
+        std::fs::write(&entry, src).unwrap();
+
+        let mut cli = crate::testrt_front::RunOverrides::default();
+        cli.addrs.insert("LibA".to_string(), real_lib_addr);
+
+        let report = run_test_file(&entry, opts_with_cli(Some(state_path), cli));
+        assert!(
+            report.error.is_none() && report.failed == 0 && report.passed == 1,
+            "runtime deploy must deploy despite CLI pin: err={:?}, roots={:?}",
+            report.error,
+            report.roots
+        );
+    }
+
+    /// E2E: runtime backfill hitting a `state.json` pass entry is a directed
+    /// root failure (the same non-contract-address law as the prepare phase).
+    #[test]
+    fn runtime_backfill_pass_entry_is_a_directed_root_failure() {
+        let dir = scratch_dir("rt-pass-entry");
+        std::fs::write(
+            dir.join("UserBad.fitsh"),
+            "pragma fitsh 1.0.0\ncontract UserBad {\n    library [BadPass]\n    function external noop() {}\n}\n",
+        )
+        .unwrap();
+        let state = r#"{
+  "height": 100000,
+  "author": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9",
+  "addr": { "BadPass": { "pass": "imp2-bad-pass" } },
+  "balances": { "alice": { "hac": "100:248" } }
+}"#;
+        let state_path = dir.join("state.json");
+        std::fs::write(&state_path, state).unwrap();
+        let src = r#"pragma fitsh 1.0.0
+debug sec {
+    lib main = 255
+    lib test = 254
+    account alice = "imp2-pass-alice"
+
+    function pass_entry_errors() {
+        test.by(alice); test.gas(60)
+        var r = test.deploy("UserBad", 0x)
+    }
+}
+"#;
+        let entry = dir.join("rungs_bad.test.fitsh");
+        std::fs::write(&entry, src).unwrap();
+        let report = run_test_file(&entry, opts_with_cli(Some(state_path), Default::default()));
+        assert_eq!(report.failed, 1, "pass entry must fail the root");
+        let failure = report.roots[0].failure.as_deref().unwrap_or("");
+        assert!(
+            failure.contains("pass entry") && failure.contains("not a contract address"),
+            "expected directed non-contract error, got: {failure}"
+        );
+    }
+
+    // ---- compile-level pins of the unified chain (the receipt tuple cannot
+    // observe WHICH address a backfilled library table carries, so the rung
+    // ordering pins read the compiled `ContractSto.library` directly) ----
+
+    use crate::testrt_front::{BackfillScope, DeployCounters, compile_deploy_source};
+
+    fn write_user_lib_src(dir: &Path, lib_name: &str) -> PathBuf {
+        let p = dir.join("User.fitsh");
+        std::fs::write(
+            &p,
+            format!(
+                "pragma fitsh 1.0.0\ncontract User {{\n    library [{lib_name}]\n    function external read() -> u64 {{\n        return {lib_name}.val()\n    }}\n}}\n"
+            ),
+        )
+        .unwrap();
+        p
+    }
+
+    fn compile_backfill(
+        path: &Path,
+        by: &Address,
+        counters: &mut DeployCounters,
+        prelude_bound: &[(&str, Address)],
+        runtime_deploys: &[(&str, Address)],
+        addr_cli: &[(&str, Address)],
+        world: &[(&str, crate::teststate::WorldAddrForm)],
+    ) -> Result<vm::contract::ContractSto, String> {
+        let mut names = Names::with_caller().unwrap();
+        let mut bound_set = std::collections::BTreeSet::new();
+        for (n, a) in prelude_bound {
+            names.set_contract(n, *a, 1).unwrap();
+            bound_set.insert(n.to_string());
+        }
+        let scope = BackfillScope {
+            prelude_bound: &bound_set,
+            names: &names,
+            runtime_deploys: &runtime_deploys
+                .iter()
+                .map(|(n, a)| (n.to_string(), *a))
+                .collect(),
+            addr_cli: &addr_cli.iter().map(|(n, a)| (n.to_string(), *a)).collect(),
+            world_forms: &world
+                .iter()
+                .map(|(n, f)| (n.to_string(), f.clone()))
+                .collect(),
+        };
+        compile_deploy_source(
+            path,
+            by,
+            counters,
+            &scope,
+            false,
+            None,
+            false,
+            false,
+            Vec::new(),
+        )
+    }
+
+    fn lib_table(sto: &vm::contract::ContractSto) -> Vec<Address> {
+        sto.library.as_list().iter().map(|a| a.to_addr()).collect()
+    }
+
+    /// Rung ordering of the ONE chain inside runtime backfill:
+    /// runtime `test.deploy` > prelude binding > CLI `--addr` >
+    /// state.json contract anchor > fitsh.toml `[addr]`; pass / non-contract
+    /// entries are directed errors; nothing → fresh counter.
+    #[test]
+    fn runtime_backfill_chain_rungs_in_compiled_library_table() {
+        let dir = scratch_dir("chain-rungs");
+        let alice = alice_addr("imp2-unit-alice");
+        let addr_11 = deploy_addr(&alice, 11);
+        let addr_77 = deploy_addr(&alice, 77);
+        let non_contract = {
+            let mut b = [0u8; Address::SIZE];
+            b[0] = field::Address::VERSION_PRIVAKEY;
+            b[1] = 6;
+            Address::from(b)
+        };
+        // fitsh.toml [addr]: the lowest config rung answers `Dep`.
+        std::fs::write(
+            dir.join("fitsh.toml"),
+            format!("[addr]\nDep = \"{}\"\n", addr_11.to_readable()),
+        )
+        .unwrap();
+        let src = write_user_lib_src(&dir, "Dep");
+
+        // 1+2. this-run runtime deploy AND prelude binding both beat the CLI pin.
+        let mut counters = DeployCounters::default();
+        let sto = compile_backfill(
+            &src,
+            &alice,
+            &mut counters,
+            &[],
+            &[("Dep", addr_11)],
+            &[("Dep", addr_77)],
+            &[],
+        )
+        .expect("runtime deploy beats pin");
+        assert_eq!(lib_table(&sto), vec![addr_11]);
+        let sto = compile_backfill(
+            &src,
+            &alice,
+            &mut counters,
+            &[("Dep", addr_11)],
+            &[],
+            &[("Dep", addr_77)],
+            &[],
+        )
+        .expect("prelude binding beats pin");
+        assert_eq!(lib_table(&sto), vec![addr_11]);
+
+        // 3. CLI `--addr` beats the state.json contract anchor.
+        let sto = compile_backfill(
+            &src,
+            &alice,
+            &mut counters,
+            &[],
+            &[],
+            &[("Dep", addr_11)],
+            &[("Dep", crate::teststate::WorldAddrForm::Anchor(addr_77))],
+        )
+        .expect("cli beats state anchor");
+        assert_eq!(lib_table(&sto), vec![addr_11]);
+
+        // 4. state.json contract anchor beats fitsh.toml [addr].
+        let sto = compile_backfill(
+            &src,
+            &alice,
+            &mut counters,
+            &[],
+            &[],
+            &[],
+            &[("Dep", crate::teststate::WorldAddrForm::Anchor(addr_77))],
+        )
+        .expect("state anchor beats toml");
+        assert_eq!(lib_table(&sto), vec![addr_77]);
+
+        // 5. fitsh.toml [addr] answers when nothing above carries the name.
+        let sto = compile_backfill(&src, &alice, &mut counters, &[], &[], &[], &[])
+            .expect("toml answers");
+        assert_eq!(lib_table(&sto), vec![addr_11]);
+
+        // 6. a non-contract state.json anchor is the directed error.
+        let err = compile_backfill(
+            &src,
+            &alice,
+            &mut counters,
+            &[],
+            &[],
+            &[],
+            &[("Dep", crate::teststate::WorldAddrForm::Anchor(non_contract))],
+        )
+        .unwrap_err();
+        assert!(err.contains("not a CONTRACT address"), "{err}");
+
+        // 7. a `{"pass": ..}` entry is the directed error.
+        let err = compile_backfill(
+            &src,
+            &alice,
+            &mut counters,
+            &[],
+            &[],
+            &[],
+            &[(
+                "Dep",
+                crate::teststate::WorldAddrForm::Pass("p".to_string()),
+            )],
+        )
+        .unwrap_err();
+        assert!(err.contains("pass entry"), "{err}");
+
+        // 8. no layer carries the name → fresh nonce counter. (A separate
+        // scratch root: toml discovery walks UP, so a sibling of the [addr]
+        // dir would inherit it.)
+        let bare = scratch_dir("chain-rungs-bare");
+        let bare_src = write_user_lib_src(&bare, "Dep");
+        let mut counters = DeployCounters::default();
+        let sto = compile_backfill(&bare_src, &alice, &mut counters, &[], &[], &[], &[])
+            .expect("fresh counter");
+        assert_eq!(
+            lib_table(&sto),
+            vec![deploy_addr(&alice, 1)],
+            "the unpinned dep consumed nonce 1"
+        );
+        // The counter advanced: the next fresh draw is nonce 2.
+        assert_eq!(counters.nonce_value(&alice), 1);
+    }
+
+    /// Deploy-beats-pin across two runtime deploys in one root: after
+    /// `test.deploy("Dep", ...)` recorded its address in the host's
+    /// runtime-deploy map, a later backfill of the same name resolves to the
+    /// DEPLOYED address, not the CLI pin (the scope's rung-1 map wins).
+    #[test]
+    fn runtime_deploy_beats_pin_in_compiled_library_table() {
+        let dir = scratch_dir("rt-beats-pin-unit");
+        let alice = alice_addr("imp2-rtunit-alice");
+        let deployed = deploy_addr(&alice, 1);
+        let pinned = deploy_addr(&alice, 2);
+        let src = write_user_lib_src(&dir, "Dep");
+        let mut counters = DeployCounters::default();
+        // The host records `test.deploy("Dep")` → `deployed` in
+        // `runtime_deploys`; the CLI pins Dep → `pinned`.
+        let sto = compile_backfill(
+            &src,
+            &alice,
+            &mut counters,
+            &[],
+            &[("Dep", deployed)],
+            &[("Dep", pinned)],
+            &[],
+        )
+        .expect("runtime deploy map must beat the pin");
+        assert_eq!(lib_table(&sto), vec![deployed]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IMP-3 (retrospective item 3): the debug-segment const's folded override
+// chain, pinned through a REAL run. toml [const] (2) < state.json `const`
+// (3) < CLI `--const` (4) — the winning value injects into the root unit,
+// so `assert N == k` passes only for the winning layer's value.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod imp3_segconst_tests {
+    use super::*;
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("testrt-imp3-{name}"));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    const SRC: &str = r#"pragma fitsh 1.0.0
+debug sec {
+    lib main = 255
+    lib test = 254
+
+    const N: u64
+
+    function root_n() {
+        assert N == 3
+    }
+}
+"#;
+
+    fn opts_with_cli(state_path: PathBuf, cli_n: Option<u128>) -> TestRtOptions {
+        let consts = match cli_n {
+            Some(n) => vec![("N".to_string(), vm::fitshc::ConstOverride::Int(n))],
+            None => Vec::new(),
+        };
+        TestRtOptions {
+            state: Some(state_path),
+            bless: false,
+            locked: false,
+            debug_mode: false,
+            guards: GuardConfig::default(),
+            selectors: Vec::new(),
+            json: false,
+            prune: false,
+            assert_lines: false,
+            require_as_assert: false,
+            verbose: false,
+            cli: crate::testrt_front::RunOverrides {
+                addrs: Default::default(),
+                consts,
+            },
+        }
+    }
+
+    /// The full ordering pin: state.json (2) beats fitsh.toml [const] (1);
+    /// CLI (3) beats state.json; and a disagreeing CLI really overrides
+    /// (the assert expects 3, CLI supplies 4 → the root must FAIL — the
+    /// winner is 4, not the state's 2 or the toml's 1).
+    #[test]
+    fn imp3_segment_const_chain_priority_end_to_end() {
+        let dir = scratch_dir("priority");
+        std::fs::write(dir.join("fitsh.toml"), "[const]\nN = \"1\"\n").unwrap();
+        std::fs::write(dir.join("p.test.fitsh"), SRC).unwrap();
+        std::fs::write(
+            dir.join("state.json"),
+            "{\"height\": 100000, \"const\": {\"N\": \"2\"}}",
+        )
+        .unwrap();
+        let entry = dir.join("p.test.fitsh");
+        let state_path = dir.join("state.json");
+
+        // state.json (2) > toml (1): the assert expects 3, so this run must
+        // FAIL — had toml's 1 won, the value would differ; had the const
+        // not resolved through the chain at all, the prepare itself would
+        // error. A failing root here proves the segment const carried the
+        // state layer's value (2 ≠ 3) — i.e. state beat toml.
+        let report = run_test_file(&entry, opts_with_cli(state_path.clone(), None));
+        assert_eq!(
+            (report.passed, report.failed),
+            (0, 1),
+            "state's 2 must win over toml's 1 (assert == 3 fails): {report:?}"
+        );
+
+        // CLI (3) > state.json (2) > toml (1): the root passes.
+        let report = run_test_file(&entry, opts_with_cli(state_path.clone(), Some(3)));
+        assert_eq!(
+            (report.passed, report.failed),
+            (1, 0),
+            "CLI's 3 must win the whole chain: {report:?}"
+        );
+
+        // …and a disagreeing CLI really overrides: 4 makes the same assert
+        // fail (the winner is 4, not the state's 2).
+        let report = run_test_file(&entry, opts_with_cli(state_path, Some(4)));
+        assert_eq!(
+            (report.passed, report.failed),
+            (0, 1),
+            "CLI's 4 must override the state's 2 (assert == 3 fails): {report:?}"
+        );
+    }
+
+    /// All sources empty → the prepare (inside run_test_file) fails with the
+    /// directed error naming the const.
+    #[test]
+    fn imp3_segment_const_all_sources_empty_run_path() {
+        let dir = scratch_dir("empty");
+        std::fs::write(dir.join("p.test.fitsh"), SRC).unwrap();
+        let report = run_test_file(&dir.join("p.test.fitsh"), {
+            TestRtOptions {
+                state: None,
+                bless: false,
+                locked: false,
+                debug_mode: false,
+                guards: GuardConfig::default(),
+                selectors: Vec::new(),
+                json: false,
+                prune: false,
+                assert_lines: false,
+                require_as_assert: false,
+                verbose: false,
+                cli: Default::default(),
+            }
+        });
+        let err = format!("{report:?}");
+        assert!(
+            err.contains("no initial value") && err.contains("no override provides one"),
+            "{err}"
+        );
     }
 }

@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::time::Instant;
 
-use base::{Context, GasBuckets, Vm, VmEntry};
+use base::{Context, GasBuckets, Vm, VmDiagLevel, VmEntry};
 use field::Address;
 use sys::{Rerr, Ret};
 
@@ -18,6 +18,21 @@ struct VmVolatileSnapshot {
 impl Vm for NativeVm {
     fn set_deadline(&mut self, deadline: Option<Instant>) {
         self.deadline = deadline;
+    }
+
+    /// Diag level: per-instance property, set once after creation before the
+    /// first entry (same pattern as `set_deadline`); consensus never calls it.
+    fn set_diag_level(&mut self, level: VmDiagLevel) {
+        self.diag.set_level(level);
+    }
+
+    /// Consuming read of the most recent failed outermost entry's observation.
+    /// The concrete type is `vm::diag::ExitObservation`; consumers that depend on
+    /// vm (simcore/fitshc) downcast (orchestration contract §1.1).
+    fn take_exit_observation(&mut self) -> Option<Box<dyn Any>> {
+        self.diag
+            .take_exit()
+            .map(|obs| Box::new(obs) as Box<dyn Any>)
     }
 
     fn call(&mut self, ctx: &mut dyn Context, entry: VmEntry) -> Ret<(GasBuckets, Box<dyn Any>)> {

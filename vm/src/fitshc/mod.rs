@@ -17,6 +17,8 @@ pub mod parse_top;
 pub mod state;
 
 #[cfg(test)]
+mod characterization_assert_lines_runtime_tests;
+#[cfg(test)]
 mod unit_splice_tests;
 #[cfg(test)]
 mod untyped_params_tests;
@@ -29,7 +31,34 @@ pub use collect::{
     collect_contract_refs, collect_func_decls, render_sig_tokens, scan_contract_refs,
     scan_header_signatures, scan_unit_functions,
 };
-pub use compile_body::{compile_body_optlibs, compile_unit_body};
+pub use compile_body::{LibSlotEntry, compile_body_optlibs, compile_unit_body};
+
+// ---------------------------------------------------------------------------
+// plan §domain-table — the lib slot bands (the compiler-wide law; the test frontend
+// re-exports these, the contract parse path and the lib statement parser
+// enforce them directly).
+// ---------------------------------------------------------------------------
+
+/// Injected lib slot of the `test` hook binding: injected slots count DOWN
+/// from 255; `test` is fixed at 254. The slot never enters an on-chain
+/// lib/addr table — the harness redirect answers before any lookup.
+pub const TEST_LIB_SLOT: u8 = 254;
+
+/// Injected lib slot of the `main` submit binding (the top of the injected
+/// band, fixed at 255). Same redirect law as [`TEST_LIB_SLOT`].
+pub const MAIN_LIB_SLOT: u8 = 255;
+
+/// The injected band's low end: 200..=255 may only ever be WRITTEN in
+/// `lib <name> = <slot>` lines (a debug segment's declaration area) and
+/// never enters an on-chain lib/addr table; link lines may not name these
+/// slots.
+pub const INJECTED_SLOT_MIN: u8 = 200;
+
+/// The user band's top end: projected user slots ascend 0..=199 (200 slots
+/// — the compiler cap; the chain's own caps `SpaceCap::library = 64` and
+/// the tx `AddrOrList` limit stay tighter). Exceeding it is a compile
+/// error.
+pub const USER_SLOT_MAX: u8 = 199;
 
 /// Clone a boxed IR node (pub wrapper over `dyn_clone::clone_box` for
 /// external consumers such as the fitshc runner).

@@ -252,6 +252,18 @@ impl Syntax {
         Ok(push_empty())
     }
 
+    /// plan §domain-table — the function-body `lib` statement: it serves ONLY the
+    /// standalone compile/decompile paths (no unit injection — a unit's
+    /// projection comes from its own domain table, never a body-local
+    /// line). Slot rules: no duplicate name / taken slot (`bind_lib`),
+    /// never the injected band 200..=255 — a body-local `lib` line IS a
+    /// link line (an address binding for the compact addr track), and the
+    /// injected band may never be given to a link line; 254/255
+    /// additionally are the harness `test`/`main` slots. Slot 0 is the
+    /// main-call signer slot, so a BARE `lib X = 0` is rejected; the
+    /// explicit-address form `lib X = 0: <contract>` stays legal — it is
+    /// the standalone P2SH lockbox link, whose adrlibs table starts at 0
+    /// and has no signer.
     fn parse_lib_stmt(&mut self) -> Ret<Box<dyn IRNode>> {
         let Token::Identifier(name) = self.cursor.next()? else {
             return errf!("lib statement format invalid");
@@ -264,6 +276,13 @@ impl Syntax {
         if idx > u8::MAX as u128 {
             return errf!("lib statement link index overflow");
         }
+        let idx = idx as u8;
+        if idx >= crate::fitshc::INJECTED_SLOT_MIN {
+            return errf!(
+                "lib '{name}' cannot take injected slot {idx} (200..=255 never go to link \
+                 lines; 254/255 are additionally the harness 'test'/'main' slots)"
+            );
+        }
         let addr = if self.cursor.eat_keyword(KwTy::Colon) {
             let Token::Address(addr) = self.cursor.next()? else {
                 return errf!("lib statement format invalid");
@@ -272,7 +291,13 @@ impl Syntax {
         } else {
             None
         };
-        self.bind_lib(name, idx as u8, addr)?;
+        if idx == 0 && addr.is_none() {
+            return errf!(
+                "lib '{name}' cannot take slot 0 without an explicit contract address \
+                 (the main-call signer slot; a standalone P2SH lockbox link may bind 0)"
+            );
+        }
+        self.bind_lib(name, idx, addr)?;
         Ok(push_empty())
     }
 

@@ -60,7 +60,15 @@ pub(super) fn cmd_build(args: &[String]) -> Result<(), String> {
             require_as_assert,
             debug_flavor,
             addr_overrides: fitshcfg::merge_addrs(common.addrs.clone(), &fcfg.addr),
-            const_overrides: fitshcfg::const_scalar_overrides(&fcfg)?,
+            // PLAN §value: [const] is the lower layer; CLI `--const` wins by name.
+            const_overrides: {
+                let mut merged: BTreeMap<String, vm::fitshc::ConstOverride> =
+                    fitshcfg::const_scalar_overrides(&fcfg)?
+                        .into_iter()
+                        .collect();
+                merged.extend(common.consts.clone());
+                merged.into_iter().collect()
+            },
             src_map: fcfg.src.clone(),
             header_paths,
         };

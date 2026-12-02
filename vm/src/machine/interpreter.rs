@@ -68,6 +68,40 @@ pub(crate) trait VmMachine {
         routing: TransferRouting,
         intent_scope: IntentScope,
     ) -> VmrtRes<()>;
+
+    // ---- exit-observation capture (crate::diag) ----
+    // No-op defaults: consensus machines run at diag level Off and never touch
+    // any of these (I3/I7). Capture sites call `diag_observing` once (I9) and
+    // only then invoke the individual stage methods.
+    /// Single level check per capture site when Off.
+    fn diag_observing(&self) -> bool {
+        false
+    }
+    /// Entry depth at the capture point; 0 = the outermost entry itself.
+    fn diag_entry_depth(&self) -> u32 {
+        0
+    }
+    fn diag_trap_require(
+        &mut self,
+        _value: &Value,
+        _pc: usize,
+        _codes: &[u8],
+        _bindings: &FrameBindings,
+    ) {
+    }
+    fn diag_trap_throw(
+        &mut self,
+        _value: &Value,
+        _pc: usize,
+        _codes: &[u8],
+        _bindings: &FrameBindings,
+    ) {
+    }
+    fn diag_trap_abort(&mut self, _pc: usize, _codes: &[u8], _bindings: &FrameBindings) {}
+    fn diag_trap_assert(&mut self, _pc: usize, _codes: &[u8], _bindings: &FrameBindings) {}
+    /// Commit the staged trap once the failing step survived gas settlement;
+    /// a gas death on the same instruction drops it (the real cause is OOG).
+    fn diag_commit_pending(&mut self) {}
 }
 
 impl VmMachine for NativeVm {
@@ -202,5 +236,49 @@ impl VmMachine for NativeVm {
         intent_scope: IntentScope,
     ) -> VmrtRes<()> {
         self.drive_transfer_inner(ctx, routing, intent_scope)
+    }
+
+    fn diag_observing(&self) -> bool {
+        self.diag.on()
+    }
+
+    fn diag_entry_depth(&self) -> u32 {
+        u32::try_from(self.entries.len().saturating_sub(1)).unwrap_or(u32::MAX)
+    }
+
+    fn diag_trap_require(
+        &mut self,
+        value: &Value,
+        pc: usize,
+        codes: &[u8],
+        bindings: &FrameBindings,
+    ) {
+        let depth = self.diag_entry_depth();
+        self.diag.stage_require(value, pc, codes, bindings, depth);
+    }
+
+    fn diag_trap_throw(
+        &mut self,
+        value: &Value,
+        pc: usize,
+        codes: &[u8],
+        bindings: &FrameBindings,
+    ) {
+        let depth = self.diag_entry_depth();
+        self.diag.stage_throw(value, pc, codes, bindings, depth);
+    }
+
+    fn diag_trap_abort(&mut self, pc: usize, codes: &[u8], bindings: &FrameBindings) {
+        let depth = self.diag_entry_depth();
+        self.diag.stage_abort(pc, codes, bindings, depth);
+    }
+
+    fn diag_trap_assert(&mut self, pc: usize, codes: &[u8], bindings: &FrameBindings) {
+        let depth = self.diag_entry_depth();
+        self.diag.stage_assert(pc, codes, bindings, depth);
+    }
+
+    fn diag_commit_pending(&mut self) {
+        self.diag.commit_pending();
     }
 }

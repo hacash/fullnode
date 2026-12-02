@@ -1294,11 +1294,28 @@ pub fn execute_code_in_frame<M: VmMachine + ?Sized, H: VmHost + base::Context + 
                 END => return Ok(Step::Exit(Finish)), // func end
                 ERR => {
                     validate_error_scalar(ops.peek()?, cap.value_size)?;
+                    // Diag capture site (ERR): record the trap at its production
+                    // point — kind must stay instruction-level because the merge
+                    // point cannot distinguish ABT/AST (plan §9). One level check
+                    // when Off (I9); no allocation, clone, or write below it.
+                    if machine.diag_observing() {
+                        machine.diag_trap_throw(ops.peek()?, *pc, codes, bindings);
+                    }
                     return Ok(Step::Exit(Throw));
                 } // throw <ERROR>
-                ABT => return Ok(Step::Exit(Abort)),  // panic
+                ABT => {
+                    // Diag capture site (ABT): see ERR.
+                    if machine.diag_observing() {
+                        machine.diag_trap_abort(*pc, codes, bindings);
+                    }
+                    return Ok(Step::Exit(Abort));
+                } // panic
                 AST => {
                     if !ops.pop()?.extract_bool()? {
+                        // Diag capture site (AST): see ERR.
+                        if machine.diag_observing() {
+                            machine.diag_trap_assert(*pc, codes, bindings);
+                        }
                         return Ok(Step::Exit(Abort));
                     }
                 } // assert(..)
@@ -1307,6 +1324,12 @@ pub fn execute_code_in_frame<M: VmMachine + ?Sized, H: VmHost + base::Context + 
                     let error_value = ops.pop()?;
                     validate_error_scalar(&error_value, cap.value_size)?;
                     if !condition {
+                        // Diag capture site (REQ): see ERR. The value is the
+                        // validated scalar; validation failure above is an
+                        // ordinary fault, not a trap (plan §3.1).
+                        if machine.diag_observing() {
+                            machine.diag_trap_require(&error_value, *pc, codes, bindings);
+                        }
                         return itr_err_fmt!(UserAbort, "require failed: {}", error_value);
                     }
                 } // require <errorValue>, <condition>
@@ -1336,9 +1359,18 @@ pub fn execute_code_in_frame<M: VmMachine + ?Sized, H: VmHost + base::Context + 
         VmHost::gas_rebate(host, step_gas_rebate)?;
         machine.commit_gas_use(next_gas_use);
         match step {
-            Ok(Step::Exit(exit)) => return Ok(exit),
+            Ok(Step::Exit(exit)) => {
+                // Diag commit point: the trap staged by this step survives only if
+                // the step's own gas settlement succeeded above; a gas death on
+                // the trap instruction never reaches these arms (plan §6 O1).
+                machine.diag_commit_pending();
+                return Ok(exit);
+            }
             Ok(Step::Continue) => {}
-            Err(e) => return Err(e),
+            Err(e) => {
+                machine.diag_commit_pending();
+                return Err(e);
+            }
         }
         // next
     }

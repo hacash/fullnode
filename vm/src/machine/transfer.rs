@@ -41,6 +41,7 @@ impl NativeVm {
             exec,
             &fnobj,
             FrameBindings::root(context_addr, libs).with_intent_scope(intent_scope),
+            None,
             Some(param),
         )
     }
@@ -74,7 +75,9 @@ impl NativeVm {
         // before dispatch, keeping the boundary robust against any future p2sh_set source.
         verify_p2sh_entry_inputs(ctx, code_conf, &libs, &codes, &param)?;
         let label = format!("p2sh transfer authorize {}", owner.to_readable());
-        let (cost, rv) = self.run_entry(ctx, EntryKind::P2sh, move |vm, ctx| {
+        let target = context_addr;
+        let outermost = self.entries.is_empty();
+        let (cost, rv) = self.run_entry(ctx, EntryKind::P2sh, Some(target), move |vm, ctx| {
             vm.p2sh_call_raw(
                 ctx,
                 code_conf.code_type(),
@@ -85,7 +88,16 @@ impl NativeVm {
                 param,
             )
         })?;
-        Self::check_vm_return_value(&rv, &label)?;
+        if let Err(e) = Self::check_vm_return_value(&rv, &label) {
+            self.diag_note_rejected_return(
+                EntryKind::P2sh,
+                Some(target),
+                &rv,
+                Some(cost),
+                outermost,
+            );
+            return Err(e);
+        }
         Ok((cost, Box::new(rv)))
     }
 
