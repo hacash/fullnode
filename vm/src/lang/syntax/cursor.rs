@@ -30,8 +30,36 @@ impl Cursor {
         self.idx >= self.tokens.len()
     }
 
+    /// True when the CURRENT token is the last one of the stream. The
+    /// auto-appended terminal `end` statement is always the last token on
+    /// the body-compile path ([`super::super::fitshc`]'s
+    /// `compile_body_with_macros` appends it after macro expansion), so on
+    /// that path a HAND-WRITTEN `end` can never satisfy this test — the
+    /// synthesized one always trails it. C2/G7 uses this to tell the
+    /// compiler-appended implicit `end` (a fall-through the language now
+    /// rejects for declared-return functions) from an explicit user `end`
+    /// (a listed terminating path).
+    pub(super) fn at_final_token(&self) -> bool {
+        self.idx + 1 == self.tokens.len()
+    }
+
+    pub(super) fn pos(&self) -> usize {
+        self.idx
+    }
+
+    pub(super) fn set_pos(&mut self, idx: usize) {
+        self.idx = idx;
+    }
+
     pub(super) fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.idx)
+    }
+
+    /// Token at a forward offset from the read head (0 == [`Self::peek`]).
+    /// Multi-token lookahead for shape disambiguation (e.g. the §8.6
+    /// `name.field` vs `name.selector(..)` dot forms); never advances.
+    pub(super) fn peek_at(&self, offset: usize) -> Option<&Token> {
+        self.tokens.get(self.idx + offset)
     }
 
     /// Span of the current token (with last-known fallback for EOF);

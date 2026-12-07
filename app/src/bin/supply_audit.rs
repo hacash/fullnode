@@ -1,5 +1,36 @@
 //! Full HAC supply audit over a (copy of a) state database.
 //!
+//! ===========================================================================
+//! !!! WARNING — DB BACKEND MISMATCH (read this before running, ever) !!!
+//! ===========================================================================
+//!
+//! `app`'s DEFAULT cargo feature is `db-sled`, but mainnet state dirs
+//! (`<data_dir>/state_v1`) are written by the C leveldb (`db-leveldb-sys`;
+//! backend priority in `db/src/lib.rs`: rocksdb > leveldb-sys >
+//! rusty-leveldb > sled). Opening a leveldb-format directory with the sled
+//! backend does NOT fail: sled silently creates a FRESH EMPTY store on top of
+//! it, and this audit then happily "reconciles" zero rows into a bogus
+//! `RESULT: HAC MISSING 0.109` verdict.
+//!
+//! Symptoms of the wrong backend: `state root height: 0`, empty text keys,
+//! `addresses with balance entry: 0`, empty prefix histogram.
+//!
+//! ALWAYS build and run with the leveldb-sys feature:
+//!
+//! ```sh
+//! cargo build -p app --bin supply_audit --features app/db-leveldb-sys
+//! ./target/debug/supply_audit \
+//!     --snapshot /home/jji/Desktop/hacash_node/hacash_mainnet_data_1/state_v1 \
+//!     --dump /tmp/supply_audit_balances.tsv --top 20
+//! ```
+//!
+//! Sanity gate on the output: `state root height` must be non-zero and
+//! `addresses with balance entry` must be in the tens of thousands on mainnet.
+//! Anything else means you built with the wrong backend — do NOT trust the
+//! verdict it prints.
+//!
+//! ===========================================================================
+//!
 //! Walks every KV entry of the state DB and reconciles the total HAC against
 //! the issuance identity used by the `/query/supply` API:
 //!
@@ -17,7 +48,7 @@
 //! of the issuance formula, so a healthy ledger shows
 //! delta = +0.109 HAC - rounding dust. Anything beyond that is a real bug.
 //!
-//! Usage:
+//! Usage (MUST build with `--features app/db-leveldb-sys`, see WARNING above):
 //!   supply_audit <state_db_dir> [--dump out.tsv] [--top N]
 //!   supply_audit --snapshot <live_state_dir> [--dump out.tsv] [--top N]
 //!

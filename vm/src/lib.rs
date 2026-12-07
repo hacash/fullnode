@@ -54,8 +54,13 @@ pub mod fitshc;
 // `OpTy` joins the set for the fitshc CLI drivers (the testrt frontend's
 // const-expression parser matches the `++` concat operator token).
 pub use rt::{
-    Bytecode, CodeConf, CodePkg, CodeType, ItrErrCode, KwTy, OpTy, Token, calc_func_sign,
+    Bytecode, CodeConf, CodePkg, CodeType, DecodedInst, ItrErrCode, KwTy, OpTy, Token,
+    calc_func_sign, decode_bytecode, is_burnable_jump,
 };
+// C9 task 7 corpus gates (fsr/c9g): the shape-invariant mask compares the
+// decoded instruction stream of the template against the burned artifact, so
+// the corpus-gate probe (an external test crate) needs the same two rt
+// helpers the table builder uses. Read-only additions; no behavior change.
 // Pure-compute subset extension (T9): the XLG mark codec — the fitsh
 // frontend never emits XLG, so the rv64 differential tests build the node
 // by hand and need the canonical (op, idx) -> mark encoding.

@@ -177,7 +177,13 @@ impl<'a> DecompilationHelper<'a> {
     fn build_param_line(&self, arr: &IRNodeArray, start_idx: usize) -> Option<String> {
         let names = self.infer_param_names(arr, start_idx)?;
         let indent = self.opt.indent.repeat(self.opt.tab);
-        let params = names.join(", ");
+        // §7.3.1 K7: keyword-named parameters render escaped (``param {
+        // `type` }``) so the line is legal source again.
+        let params = names
+            .iter()
+            .map(|n| crate::lang::escape_ident_name(n))
+            .collect::<Vec<_>>()
+            .join(", ");
         Some(format!("{}param {{ {} }}", indent, params))
     }
 

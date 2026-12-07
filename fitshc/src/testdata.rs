@@ -53,7 +53,7 @@ debug incsec {
     function root_include_positive() {
         test.by(carol)
         var r = main.inc(5)
-        assert r[0]
+        assert r["ok"]
     }
 }
 "#;
@@ -61,15 +61,13 @@ debug incsec {
 pub(crate) const MACRO_TEST: &str = r#"pragma fitsh 1.0.0
 
 // TESTRT WP-R4 fixture — test-domain `define` macros (REFACTOR-LIST §0.3
-// decision 2): declaration + body expansion positive, plus the documented
-// boundary: a main-call point hidden inside a macro body is invisible to
-// the static scans (roles / main points), so it answers at runtime.
-//
-// WP-R1 fixint note: the boundary case originally spelled
-// `test.run($nm)` — a macro-PARAMETER target. `main.<name>` takes an
-// identifier literal (decision 7: static and permanent), so the hidden point is
-// now a FIXED name `main.ghost()` (ghost is not a maincall — no
-// source-level main point ever references it).
+// decision 2): declaration + body expansion positive. CHANGES C7: the
+// expansion happens at the SEGMENT level (parse), before the role scan —
+// so this fixture also carries the expansion inside an INLINE helper (a
+// bare-call spliced body), the shape the old compile-time expansion never
+// reached (spliced bodies kept raw tokens then). A main-call point hidden
+// inside a macro body is a COMPILE error now (the role scan sees the
+// expanded bodies) — see MACRO_HIDDEN_MAIN_TEST.
 debug macrosec {
     lib main = 255
     lib test = 254
@@ -83,29 +81,50 @@ debug macrosec {
         assert out == 7
     }
 
-    // A macro whose body hides a main point from the static scan (the
-    // known boundary — no compile-time protection by design, §0.1).
-    define callhidden() {
-        var r = main.ghost()
-        assert r[0]
-    }
-
-    // Positive: the macro expands inside a main-call body.
-    function macro() {
+    // Positive: the macro expands inside a main-call body. The function is
+    // NAMED `macro` (§7.3 keyword) — spelled with the §7.3.1 escape; the
+    // `main.macro()` selector below rides the bare-keyword selector
+    // pass-through and stays byte-identical.
+    function `macro`() {
         var base = 6
         macro bump(base)
+    }
+
+    // C7: the macro expands inside an INLINE helper too — the spliced body
+    // arrives at the unit compile already expanded.
+    function inline bump_helper(v: u64) {
+        macro bump(v)
     }
 
     function root_macro_positive() {
         test.gas(99)
         var r = main.macro()
-        assert r[0]
+        assert r["ok"]
+        bump_helper(6u64)
+        var r2 = main.macro()
+        assert r2["ok"]
+    }
+}
+"#;
+
+/// C7 negative: a main-call point hidden inside a macro body — the segment
+/// expansion puts it in front of the role scan, so the unknown maincall is
+/// the compile-time directed error ("references no declared function"),
+/// not the old runtime selector-reverse-lookup miss.
+pub(crate) const MACRO_HIDDEN_MAIN_TEST: &str = r#"pragma fitsh 1.0.0
+debug macrosec {
+    lib main = 255
+    lib test = 254
+
+    account alice = "r4-alice-pass"
+
+    // A macro whose body hides a main point (ghost is not a maincall — no
+    // source-level main point ever references it).
+    define callhidden() {
+        var r = main.ghost()
+        assert r["ok"]
     }
 
-    // Boundary: "ghost" is not a maincall (no source-level main point
-    // ever referenced it) — the runtime main-slot dispatch faults naturally
-    // (selector reverse-lookup miss; the name itself is unrecoverable from
-    // the 4-byte selector).
     function root_macro_boundary() {
         macro callhidden()
     }
@@ -156,7 +175,7 @@ debug names {
     function root_anchor_resolution() {
         test.by(1PiEqWshHDFWH7B57LJu2byJr4NjrmLySX)
         var r = main.touch()
-        assert r[0]
+        assert r["ok"]
     }
 
     // (b) same-name override: the declared identity wins; the world data
@@ -164,7 +183,7 @@ debug names {
     function root_override() {
         test.by(dup)
         var r = main.touch()
-        assert r[0]
+        assert r["ok"]
     }
 
     // (c) render name: the passless world anchor "vault" (the sim author
@@ -197,7 +216,7 @@ debug r1 {
     account alice = "r1-alice-pass"
     account bob   = "r1-bob-pass"
 
-    deploy Counter = { src: "../Counter", by: alice, gas: 99 }
+    deploy Counter = { src: "../Counter", by: alice, gas_max: 99 }
 
     // The submitted main-call face (zero-param, reachable from both slots).
     function tx_d() {
@@ -217,11 +236,11 @@ debug r1 {
         test.by(bob)
         test.gas(99)
         var r1 = main.tx_d()
-        assert r1[0]
+        assert r1["ok"]
         var r2 = main.tx_d()
-        assert r2[0]
+        assert r2["ok"]
         var r3 = main.tx_d()
-        assert r3[0]
+        assert r3["ok"]
     }
 
     // ---- after new_tx(), full defaults (by → first account alice; gas → 17) ----
@@ -229,17 +248,17 @@ debug r1 {
         test.by(bob)
         test.gas(99)
         var a = main.tx_d()
-        assert a[0]
+        assert a["ok"]
         test.new_tx()
         var b = main.tx_d()
-        assert b[0]
+        assert b["ok"]
     }
 
     // ---- advance with no by set on the draft = sim's fixed author (not the default-by table) ----
     function advance_by_unset_sim_author() {
         test.advance(1)
         var r = main.tx_d()
-        assert r[0]
+        assert r["ok"]
     }
 
     // ---- advance then a main submit: with by set on the draft, inherits the draft by (new semantics) ----
@@ -247,7 +266,7 @@ debug r1 {
         test.by(bob)
         test.advance(2)
         var r = main.tx_d()
-        assert r[0]
+        assert r["ok"]
     }
 
     // ---- multiple message/blob entries in one tx, verbatim (append semantics) ----
@@ -259,14 +278,14 @@ debug r1 {
         test.blob(0x0102030405060708090a)
         test.blob(0x0b0c0d0e0f)
         var r = main.tx_d()
-        assert r[0]
+        assert r["ok"]
     }
 
     // ---- slot routing: a main-call named advance submits correctly via main. ----
     function hook_named_maincall_submits() {
         test.gas(99)
         var r = main.advance()
-        assert r[0]
+        assert r["ok"]
         // If the test.advance hook caught it first, chain height would +1; a main-call submit pushes no block.
         assert test.height() == 100000
     }
@@ -277,7 +296,7 @@ debug r1 {
         test.by(alice)
         test.gas(99)
         var r = test.deploy("Counter", 0x)
-        assert r[0]
+        assert r["ok"]
     }
 }
 "#;
@@ -329,13 +348,13 @@ debug bare {
 
     function root_bare_signs() {
         var r = main.touch()
-        assert r[0]
+        assert r["ok"]
     }
 
     function root_bare_by_name() {
         test.by(wacct)
         var r = main.touch()
-        assert r[0]
+        assert r["ok"]
     }
 
     function root_bare_value() {
@@ -368,7 +387,7 @@ debug baref {
 
     function root_world_default() {
         var r = main.touch2()
-        assert r[0]
+        assert r["ok"]
     }
 }
 "#;
@@ -409,9 +428,9 @@ debug fused {
     const GAS = 99
     const CT = 0x0000000000000001 ++ 0x02
 
-    deploy Counter = { src: "Counter", by: alice, gas: GAS }
-    deploy Prebuilt = { src: "Prebuilt", by: alice, gas: 60 }
-    deploy Hoisted = { src: "Counter", by: alice, gas: GAS, construct: CT }
+    deploy Counter = { src: "Counter", by: alice, gas_max: GAS }
+    deploy Prebuilt = { src: "Prebuilt", by: alice, gas_max: 60 }
+    deploy Hoisted = { src: "Counter", by: alice, gas_max: GAS, construct: CT }
 
     function doubler(n: u64) {
         var v = Counter.doubler(n)
@@ -421,7 +440,7 @@ debug fused {
     function root_fused_prepares() {
         test.gas(GAS)
         var r = main.doubler(5)
-        assert r[0]
+        assert r["ok"]
     }
 }
 "#;

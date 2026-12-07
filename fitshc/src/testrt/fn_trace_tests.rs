@@ -74,7 +74,7 @@ const STATE: &str = r#"{
 }"#;
 
 // Receipt-level end-to-end: a tx in a positive test unexpectedly reverts (Inner.boom's throw propagates back to the submitting body),
-// then the root's own `assert r[0]` fails — the root-failure report must append "the full call chain of the failed receipt
+// then the root's own `assert r["ok"]` fails — the root-failure report must append "the full call chain of the failed receipt
 // (with real names)", while the assert location stays verbatim.
 const SRC: &str = r#"pragma fitsh 1.0.0
 debug fntrace {
@@ -82,8 +82,8 @@ debug fntrace {
     lib test = 254
     account alice = "fnt-alice"
     account bob = "fnt-bob"
-    deploy Inner = { by: alice, gas: 99 }
-    deploy Hooked = { by: alice, gas: 99 }
+    deploy Inner = { by: alice, gas_max: 99 }
+    deploy Hooked = { by: alice, gas_max: 99 }
 
     function cross_throw(n: u64) {
         Inner.boom()
@@ -96,12 +96,12 @@ debug fntrace {
     function root_receipt_chain() {
         test.by(alice); test.gas(99)
         var r = main.cross_throw(0)
-        assert r[0]
+        assert r["ok"]
         // Compile-time reference keeps cross_hook_permit a MAINCALL (unreferenced
         // functions classify as roots — §3.2.7); never reached at runtime: the
         // assert above kills the root first, so exactly ONE receipt fails.
         var r4 = main.cross_hook_permit(2)
-        assert r4[0] == false
+        assert r4["ok"] == false
     }
 }
 "#;
@@ -621,7 +621,7 @@ fn receipt_failure_report_appends_the_full_chain_with_real_names() {
         .next()
         .expect("the assert positioning leads the report");
     assert!(
-        positioning.ends_with(": assert failed: assert r[0]"),
+        positioning.ends_with(": assert failed: assert r[\"ok\"]"),
         "the assert positioning keeps its form: {positioning:?}"
     );
     assert!(
@@ -693,7 +693,7 @@ fn expected_failure_receipts_buffer_without_a_root_obs() {
     let rv = host
         .dispatch_main(&calc_func_sign("cross_throw"), Value::U64(0))
         .expect("dispatch");
-    let items = super::dispatch::tuple_items(&rv).expect("tuple");
+    let items = super::dispatch::receipt_map_items(&rv).expect("receipt map");
     assert_eq!(items[0], Value::Bool(false), "the throw fails the receipt");
     // Exactly one entry in the buffer; the rendered first line is verbatim + the call chain's real names (drain is the render face).
     let notes = host.drain_reverted_notes();

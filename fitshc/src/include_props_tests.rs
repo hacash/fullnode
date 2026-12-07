@@ -1548,11 +1548,18 @@ fn prop_seeded_random_dags_prepare_file_in_flavor_full_compile() {
         let entry_path = write_file(&dir, "entry.test.fitsh", &entry_src);
         let _ = writeln!(dump, "--- entry.test.fitsh ---\n{entry_src}");
 
-        let prepared =
-            prepare_file_in_flavor(&entry_path, "{}", false, false, false, &Default::default())
-                .unwrap_or_else(|e| {
-                    panic!("seeded DAG full compile failed: {e}\n{dump}");
-                });
+        let prepared = prepare_file_in_flavor(
+            &entry_path,
+            "{}",
+            false,
+            false,
+            false,
+            vm::lang::syntax::GuardLevel::L2,
+            &Default::default(),
+        )
+        .unwrap_or_else(|e| {
+            panic!("seeded DAG full compile failed: {e}\n{dump}");
+        });
         assert_eq!(
             prepared.sections.len(),
             2,
@@ -1569,14 +1576,20 @@ fn prop_seeded_random_dags_prepare_file_in_flavor_full_compile() {
         // diagnostic.
         let bad_src = entry_src.replacen("    lib test = 254\n", "", 1);
         let bad_path = write_file(&dir, "entry_missing_lib.test.fitsh", &bad_src);
-        let err =
-            match prepare_file_in_flavor(&bad_path, "{}", false, false, false, &Default::default())
-            {
-                Ok(_) => {
-                    panic!("segment using test.height() without lib test = 254 must fail\n{dump}")
-                }
-                Err(e) => e,
-            };
+        let err = match prepare_file_in_flavor(
+            &bad_path,
+            "{}",
+            false,
+            false,
+            false,
+            vm::lang::syntax::GuardLevel::L2,
+            &Default::default(),
+        ) {
+            Ok(_) => {
+                panic!("segment using test.height() without lib test = 254 must fail\n{dump}")
+            }
+            Err(e) => e,
+        };
         assert!(
             !err.contains("bounds inverted") && !err.contains("out of range"),
             "BUG-2 regression: spliced segment reported bogus bounds error: {err}\n{dump}"

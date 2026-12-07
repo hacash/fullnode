@@ -70,6 +70,93 @@ impl<'a> Lower<'a> {
         self.asm.bgeu(self.a1, self.a0, self.fault_cast); // arena exhausted
     }
 
+    /// C3-B2 S1 + B3 (S5 residue): the body-level A-family decode guard
+    /// block (fixed layout) — the head `[wire; DUP; SIZE∅; PU8 size; EQ;
+    /// AST∅]` plus the full-strength units (see `decode_guard_block_parts`).
+    /// The wire evaluates KEEPING its descriptor (the guard's value is the
+    /// input wire — the raw chain's AST pops only the condition); the
+    /// length check faults the interpreter's assert exit (1) on a mismatch,
+    /// each eager address unit faults the CTO's own CastFail(71) face on a
+    /// non-supported version byte, and each bool unit faults the assert
+    /// exit (1) on a non-canonical field byte — the interpreter's face
+    /// order (head AST, then the CTOs, then the bool ASTs). A may-Nil wire
+    /// faults BytesHandle(91) at the SIZE position (the bytes-family Nil
+    /// law) — the tag sits under the descriptor's ptr half.
+    pub(crate) fn emit_decode_guard_block(
+        &mut self,
+        wire: &dyn IRNode,
+        size: u64,
+        addrs: &[u64],
+        bools: &[u64],
+    ) -> Ret<()> {
+        let m = self.nil_val(wire);
+        self.eval_bytes(wire)?;
+        if m {
+            self.nil_guard_tag(self.vstack.len() - 2, 91);
+        }
+        let len = loc_reg(self.vstack[self.vstack.len() - 1]);
+        let ok = self.asm.new_label();
+        self.li_k(self.asm.sc1, size);
+        // the guard faults when the length MISMATCHES: branch over the
+        // trap on the pass side (==), trap on the fall-through
+        self.asm.beq(len, self.asm.sc1, ok);
+        self.trap(1);
+        self.place(ok);
+        let ptr = loc_reg(self.vstack[self.vstack.len() - 2]);
+        for off in addrs {
+            self.emit_guard_addr_version_check(ptr, *off)?;
+        }
+        for off in bools {
+            let okb = self.asm.new_label();
+            // the field byte ≤ 1 (the canonical bool law — the raw LE
+            // against 1), the assert exit's face
+            self.asm.lbu(self.asm.sc2, ptr, *off as i32);
+            self.li_k(self.asm.sc1, 2);
+            self.asm.bltu(self.asm.sc2, self.asm.sc1, okb);
+            self.trap(1);
+            self.place(okb);
+        }
+        Ok(())
+    }
+
+    /// The eager address version check at `ptr + off` — the native face of
+    /// the guard run's `[DUP; PU8 off; PU8 21; CUT; CTO Address; POP]`
+    /// unit: the version byte must decode (`Address::decode`'s supported
+    /// set {0, 1, 5}), else the CTO's CastFail(71) — exactly
+    /// `emit_address_checks`' law positioned at a field offset (the slice
+    /// width is compile-proven 21 by the recognizer).
+    pub(crate) fn emit_guard_addr_version_check(&mut self, ptr: u8, off: u64) -> Ret<()> {
+        let sc = self.asm.sc1;
+        self.asm.lbu(sc, ptr, off as i32);
+        let ok = self.asm.new_label();
+        self.asm.beq(sc, ZERO, ok);
+        self.asm.addi(self.a0, ZERO, 1);
+        self.asm.beq(sc, self.a0, ok);
+        self.asm.addi(self.a0, ZERO, 5);
+        self.asm.beq(sc, self.a0, ok);
+        self.asm.jal_(ZERO, self.fault_cast);
+        self.place(ok);
+        Ok(())
+    }
+
+    /// C1/D3-a: the assembly's dynamic-total assert tail — `total ≤ 255`
+    /// over the folded wire on the vstack top (the compile-proven static
+    /// case never reaches the backend — the parser elides the tail; a
+    /// varlen region's runtime total keeps the check). Faults the
+    /// interpreter's assert exit (1) — the raw AST's face.
+    pub(crate) fn emit_assembly_total_assert(&mut self) -> Ret<()> {
+        let len = loc_reg(self.vstack[self.vstack.len() - 1]);
+        let ok = self.asm.new_label();
+        self.li_k(self.asm.sc1, 256);
+        // the assert passes when total < 256 (≤ 255): branch over the
+        // trap on the pass side, trap on the fall-through (the raw AST's
+        // assert exit)
+        self.asm.bltu(len, self.asm.sc1, ok);
+        self.trap(1);
+        self.place(ok);
+        Ok(())
+    }
+
     /// Top of stack: `a ++ b` → one bytes descriptor.
     ///
     /// B9 (impl/arena-mapflow): when the arena-top fact names the receive
@@ -141,6 +228,13 @@ impl<'a> Lower<'a> {
         let mut cur = node;
         while let Some(w) = cur.as_any().downcast_ref::<IRNodeWrapOne>() {
             cur = &*w.node;
+        }
+        // C3-R1: struct wrapper transparency (a sideband over a CAT chain).
+        while let Some(n) = cur.as_any().downcast_ref::<IRNodeTyped>() {
+            cur = &*n.node;
+        }
+        while let Some(f) = cur.as_any().downcast_ref::<IRNodeFieldRead>() {
+            cur = &*f.read;
         }
         if fuse.contains_key(&node_addr(cur)) {
             return None;
@@ -255,6 +349,8 @@ impl<'a> Lower<'a> {
         );
         probe.pair_root = self.pair_root.clone();
         probe.pair_skip = self.pair_skip.clone();
+        probe.packcat_root = self.packcat_root.clone();
+        probe.packcat_skip = self.packcat_skip.clone();
         probe.fuse = self.fuse.clone();
         match probe.eval_bytes(leaf) {
             Ok(()) => Some(probe.max_depth),

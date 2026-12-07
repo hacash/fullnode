@@ -201,6 +201,14 @@ pub(crate) struct Lower<'a> {
     /// sites only; the statement walk never meets these opcodes unmarked.
     pub(crate) pair_root: HashMap<usize, PairRec>,
     pub(crate) pair_skip: HashSet<usize>,
+    /// C3-B2 R3: value-form assembly fold marks from plan() — Root on the
+    /// construction array's first region sub (carrying (element count,
+    /// consumed span length)), Skip on the ITEMCAT leaf (span end).
+    /// Consumed at the two IRLIST dispatch sites (eval + statement); the
+    /// count/PACKLIST/ITEMCAT subs inside the span are never visited
+    /// individually.
+    pub(crate) packcat_root: HashMap<usize, (u64, usize, Option<u64>)>,
+    pub(crate) packcat_skip: HashSet<usize>,
     /// slot idx → carries an init flag byte
     pub(crate) tracked: Vec<bool>,
     /// per-slot init-flag frame offset (-1 = untracked)
@@ -523,6 +531,8 @@ impl<'a> Lower<'a> {
             }
             let bytes = match lk {
                 ListKind::FrameStatic { n } => (*n as usize) * step_of(lists.ew.get(i).copied()),
+                // C3-B2 S4: the struct container's rows are nb-byte wires
+                ListKind::FrameBytes { n, nb } => (*n as usize) * (*nb as usize),
                 ListKind::Growable { .. } => LIST_BLOCK_MAX as usize,
                 _ => continue,
             };
@@ -787,6 +797,8 @@ impl<'a> Lower<'a> {
             fuse: HashMap::new(),
             pair_root: HashMap::new(),
             pair_skip: HashSet::new(),
+            packcat_root: HashMap::new(),
+            packcat_skip: HashSet::new(),
             tracked,
             flag_off,
             tag_base,

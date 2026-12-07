@@ -30,6 +30,14 @@ pub struct FlavorCompile {
     /// halves, marker presence). Sources without markers carry the default.
     pub info: debug_flavor::FlavorInfo,
     pub warnings: Vec<String>,
+    /// C9 wire-A (plan task 2): relocation sources per flavor pass, so the
+    /// table always describes the artifact it ships with. Feed the pass
+    /// matching the shipped artifact to `build_burn_relocation` alongside
+    /// that pass's `ContractSto`. The two fields are the same set when the
+    /// source carries no flavor markers (pass 1 IS the release artifact
+    /// there) and on single-flavor compiles.
+    pub burn_sources_release: super::state::BurnSources,
+    pub burn_sources_debug: super::state::BurnSources,
 }
 
 pub fn compile_with_rv64im_and_warnings(
@@ -124,11 +132,17 @@ fn compile_inner(
         external_bodies,
         external_headers,
         allow_tests_only,
+        // Legacy entries: sim always followed the tests mode.
+        allow_tests_only,
         addr_overrides,
         // WP5 (C-2): the legacy tests/warnings entries keep the switch off.
         false,
+        // CHANGES C4: legacy vm entries keep the compiler default level.
+        crate::lang::syntax::GuardLevel::L2,
         false,
         &[],
+        // Not a template compile (legacy entry).
+        false,
         None,
     )?;
     Ok((fc.release, fc.tests_debug, fc.warnings))
@@ -157,6 +171,7 @@ pub fn compile_with_rv64im_flavor_at(
         allow_tests_only,
         addr_overrides,
         false,
+        crate::lang::syntax::GuardLevel::L2,
         false,
         &[],
     )
@@ -196,8 +211,67 @@ pub fn compile_with_rv64im_flavor_loaded(
     allow_tests_only: bool,
     addr_overrides: &[(String, field::Address)],
     assert_lines: bool,
+    // CHANGES C4: runtime guard level (plan §2.4 — default L2 at the
+    // `GuardLevel` default; this parameter is the single channel from the
+    // fitshc build/test configuration into the compiler).
+    guard_level: crate::lang::syntax::GuardLevel,
     require_as_assert: bool,
     const_overrides: &[(String, ConstOverride)],
+) -> Ret<FlavorCompile> {
+    compile_with_rv64im_flavor_loaded_template(
+        file,
+        code,
+        loaded,
+        external_rv64im,
+        external_bodies,
+        external_headers,
+        allow_tests_only,
+        // Legacy wrapper: sim always followed the tests mode.
+        allow_tests_only,
+        addr_overrides,
+        assert_lines,
+        guard_level,
+        require_as_assert,
+        const_overrides,
+        // Not a template compile: a value-less const with no override stays
+        // the directed error (the `fitshc build` behavior).
+        false,
+    )
+}
+
+/// C9 wire-B (plan task 8): [`compile_with_rv64im_flavor_loaded`] plus the
+/// TEMPLATE-compile switch. `placeholder_missing_consts = true` lets a
+/// value-less typed const bake its burn placeholder face instead of failing
+/// on the missing override; the burn wiring compiles the template with the
+/// flag on and an EMPTY binding chain, then burns the real bindings into the
+/// relocation slots. The test-track compile cache keys the flag, so a
+/// template entry never serves a binding-carrying compile (the CompileKey
+/// template/instance split, plan task 8).
+// P1 exception (clippy::too_many_arguments): internal fitshc→vm compile-pipeline channel (tokens/spans/cap/audit bits); a local refactor would ripple across the whole compile chain
+#[allow(clippy::too_many_arguments)]
+pub fn compile_with_rv64im_flavor_loaded_template(
+    file: Option<&str>,
+    code: &str,
+    loaded: LoadedCompile,
+    external_rv64im: &[(&str, Vec<u8>)],
+    external_bodies: &[ExternalBody],
+    external_headers: &[ExternalHeader],
+    allow_tests_only: bool,
+    // fsr/c9d review D3: the burn wiring's build-lane template pass arms
+    // this to bake the placeholder-address face (bare `library [<name>]`
+    // names) while the flavor selection, the kernel scan and the tests-only
+    // file law stay the plain build's. Legacy callers pass
+    // `allow_tests_only` here (sim always followed the tests mode).
+    sim_addrlist: bool,
+    addr_overrides: &[(String, field::Address)],
+    assert_lines: bool,
+    // CHANGES C4: runtime guard level (plan §2.4 — default L2 at the
+    // `GuardLevel` default; this parameter is the single channel from the
+    // fitshc build/test configuration into the compiler).
+    guard_level: crate::lang::syntax::GuardLevel,
+    require_as_assert: bool,
+    const_overrides: &[(String, ConstOverride)],
+    placeholder_missing_consts: bool,
 ) -> Ret<FlavorCompile> {
     compile_flavor_inner(
         file,
@@ -206,10 +280,13 @@ pub fn compile_with_rv64im_flavor_loaded(
         external_bodies,
         external_headers,
         allow_tests_only,
+        sim_addrlist,
         addr_overrides,
         assert_lines,
+        guard_level,
         require_as_assert,
         const_overrides,
+        placeholder_missing_consts,
         Some(loaded),
     )
 }
@@ -225,6 +302,9 @@ pub fn compile_with_rv64im_flavor_at_opts(
     allow_tests_only: bool,
     addr_overrides: &[(String, field::Address)],
     assert_lines: bool,
+    // CHANGES C4: runtime guard level (plan §2.4); vm-internal callers pass
+    // `GuardLevel::L2` unless they specifically test another level.
+    guard_level: crate::lang::syntax::GuardLevel,
     require_as_assert: bool,
     const_overrides: &[(String, field::Address)],
 ) -> Ret<FlavorCompile> {
@@ -239,10 +319,15 @@ pub fn compile_with_rv64im_flavor_at_opts(
         external_bodies,
         external_headers,
         allow_tests_only,
+        // Legacy entry: sim always followed the tests mode.
+        allow_tests_only,
         addr_overrides,
         assert_lines,
+        guard_level,
         require_as_assert,
         &mapped,
+        // Not a template compile (legacy entry).
+        false,
         None,
     )
 }
@@ -260,13 +345,25 @@ fn compile_stream(
     external_bodies: &[ExternalBody],
     external_headers: &[ExternalHeader],
     allow_tests_only: bool,
+    // fsr/c9d review D3: the placeholder-address face WITHOUT the rest of
+    // the T6 tests mode — the burn wiring's template pass arms this so bare
+    // `library [<name>]` / `inherit [<name>]` compile against deterministic
+    // placeholders while the flavor selection, the kernel scan and the
+    // tests-only file law stay exactly the plain build's. Legacy entries
+    // pass `allow_tests_only` here (sim always followed the tests mode).
+    sim_addrlist: bool,
     addr_overrides: &[(String, field::Address)],
     flavor: Flavor,
     // WP5 (C-2): opt-in `assert`/`abort` line receipts (default false —
     // token stream and output byte-identical).
     assert_lines: bool,
+    // CHANGES C4: runtime guard level (plan §2.4).
+    guard_level: crate::lang::syntax::GuardLevel,
     require_as_assert: bool,
     const_overrides: &[(String, ConstOverride)],
+    // C9 wire-B (plan task 8): template-compile switch (value-less consts
+    // bake their burn placeholder face).
+    placeholder_missing_consts: bool,
     files: &[String],
     file_lines: &[Vec<String>],
     // Audit A1 IA-BUILD-04: `--no-header-check` master switch (false =
@@ -279,16 +376,22 @@ fn compile_stream(
     // T7: an external body (.fi text) carried debug/release markers while it
     // was stripped during this pass (the entry token stream cannot see them).
     bool,
+    // C9 wire-A (plan task 2): claimed per-body relocation records, the
+    // consts' declared-type sidecar, the ordered library slots and the
+    // inherit slots — the raw material of the burn relocation table.
+    super::state::BurnSources,
 )> {
     let mut state = ParseState::with_spans(tokens, spans, file.map(|f| f.to_string()));
     state.files = files.to_vec();
     state.file_lines = file_lines.to_vec();
     state.header_checks_enabled = header_checks_enabled;
     state.assert_lines = assert_lines;
+    state.guard_level = guard_level;
     state.require_as_assert = require_as_assert;
     state.const_overrides = const_overrides.to_vec();
+    state.placeholder_missing_consts = placeholder_missing_consts;
     state.allow_tests_only = allow_tests_only;
-    state.sim_addrlist = allow_tests_only;
+    state.sim_addrlist = allow_tests_only || sim_addrlist;
     state.addr_overrides = addr_overrides.to_vec();
     state.flavor = flavor;
     for (name, bytes) in external_rv64im {
@@ -316,11 +419,36 @@ fn compile_stream(
     let tests = super::debug_section::extract_top_level_tests(code, &state)?;
 
     let warnings = std::mem::take(&mut state.warnings);
+    // C9 wire-A: close the pass's tally session — anything left unclaimed
+    // (the last body's slot, the accumulated unclaimed bucket) joins the
+    // conservative non-burnable tally of this pass.
+    let mut unclaimed = crate::ir::c9_drain_unclaimed();
+    if let Some(left) = crate::ir::c9_take_body_record() {
+        for (name, n) in &left.ref_counts {
+            *unclaimed.entry(name.clone()).or_insert(0) += n;
+        }
+    }
+    // C9 unit bucketing: every block flushed its address tables into the
+    // per-unit sidecars at its own completion (parse_top's block loop) —
+    // the sidecars are complete here.
+    let burn_sources = super::state::BurnSources {
+        burn_records: std::mem::take(&mut state.burn_records),
+        const_declared_tys: std::mem::take(&mut state.const_declared_tys),
+        unit_libs: std::mem::take(&mut state.unit_libs),
+        unit_inherits: std::mem::take(&mut state.unit_inherits),
+        const_def_dep_names: std::mem::take(&mut state.const_def_dep_names),
+        unit_inline_addrs: std::mem::take(&mut state.unit_inline_addrs),
+        const_compile_time_faces: std::mem::take(&mut state.const_compile_time_faces),
+        lockscript_records: std::mem::take(&mut state.lockscript_burn_records),
+        placeholder_consts: std::mem::take(&mut state.placeholder_consts),
+        unclaimed,
+    };
     Ok((
         (state.contract, state.source_maps, state.contract_name),
         tests,
         warnings,
         state.external_body_markers,
+        burn_sources,
     ))
 }
 
@@ -337,13 +465,28 @@ fn compile_flavor_inner(
     external_bodies: &[ExternalBody],
     external_headers: &[ExternalHeader],
     allow_tests_only: bool,
+    // fsr/c9d review D3: placeholder-address face without the tests mode
+    // (see `compile_stream`).
+    sim_addrlist: bool,
     addr_overrides: &[(String, field::Address)],
     // WP5 (C-2): opt-in contract `assert`/`abort` line receipts.
     assert_lines: bool,
+    // CHANGES C4: runtime guard level (plan §2.4).
+    guard_level: crate::lang::syntax::GuardLevel,
     require_as_assert: bool,
     const_overrides: &[(String, ConstOverride)],
+    // C9 wire-B (plan task 8): template-compile switch — see
+    // `compile_with_rv64im_flavor_loaded_template`.
+    placeholder_missing_consts: bool,
     loaded: Option<LoadedCompile>,
 ) -> Ret<FlavorCompile> {
+    // fsr/c9d review P5: every compile session starts from a clean burn
+    // tally — leftovers from an earlier compile on this thread (an
+    // inspection path, a previous unit in a build loop) must never
+    // contaminate this pass's relocation tallies. The per-pass tail drain in
+    // `compile_stream` stays the closer; this is the opener, and it is what
+    // makes the tallies session-local instead of thread-lifetime-accumulated.
+    crate::ir::c9_reset_session();
     // Audit A1 IA-BUILD-04: the loaded entry carries the feature master
     // switch; every non-loaded entry implies the historical `true`.
     let (tokens, spans, files, file_lines, only, header_checks_enabled) = match loaded {
@@ -373,10 +516,11 @@ fn compile_flavor_inner(
         Vec<String>,
         bool,
         debug_flavor::FlavorInfo,
+        super::state::BurnSources,
     )> {
         let (toks, spans, info) =
             debug_flavor::strip_for_flavor_files(tokens, spans, flavor, file, &files_ref)?;
-        let (out, tests, warnings, markers) = compile_stream(
+        let (out, tests, warnings, markers, _burn_sources) = compile_stream(
             file,
             toks,
             spans,
@@ -385,22 +529,25 @@ fn compile_flavor_inner(
             external_bodies,
             external_headers,
             allow_tests_only,
+            sim_addrlist,
             addr_overrides,
             flavor,
             assert_lines,
+            guard_level,
             require_as_assert,
             const_overrides,
+            placeholder_missing_consts,
             &files_ref,
             &lines_ref,
             header_checks_enabled,
         )?;
-        Ok((out, tests, warnings, markers, info))
+        Ok((out, tests, warnings, markers, info, _burn_sources))
     };
 
     // A selected flavor compiles once. Both passes stay for the test runner,
     // which needs the debug and release artifacts together.
     if let Some(flavor) = only {
-        let (out, tests, warnings, markers, mut info) = run(flavor, tokens, spans)?;
+        let (out, tests, warnings, markers, mut info, burn) = run(flavor, tokens, spans)?;
         info.markers_present = info.markers_present || markers;
         return Ok(FlavorCompile {
             release: out.clone(),
@@ -409,10 +556,12 @@ fn compile_flavor_inner(
             tests_debug: tests,
             info,
             warnings,
+            burn_sources_release: burn.clone(),
+            burn_sources_debug: burn,
         });
     }
 
-    let (debug_out, tests_debug, warnings, body_markers, info) =
+    let (debug_out, tests_debug, warnings, body_markers, info, dbg_burn) =
         run(Flavor::Debug, tokens.clone(), spans.clone())?;
     let markers_present = info.markers_present || body_markers;
 
@@ -424,10 +573,14 @@ fn compile_flavor_inner(
             tests_debug,
             info,
             warnings,
+            // Pass 1 IS the release artifact here.
+            burn_sources_release: dbg_burn.clone(),
+            burn_sources_debug: dbg_burn,
         });
     }
 
-    let (release_out, tests_release, warnings2, _, _) = run(Flavor::Release, tokens, spans)?;
+    let (release_out, tests_release, warnings2, _, _, rel_burn) =
+        run(Flavor::Release, tokens, spans)?;
 
     let mut warnings = warnings;
     warnings.extend(warnings2);
@@ -446,7 +599,678 @@ fn compile_flavor_inner(
         tests_release,
         info,
         warnings,
+        // The official artifact is the release one.
+        burn_sources_release: rel_burn,
+        burn_sources_debug: dbg_burn,
     })
+}
+
+// ---------------------------------------------------------------------------
+// C9 task 2 (wire-A): burn relocation table construction
+// ---------------------------------------------------------------------------
+//
+// The template compiles once; THIS is where the plan C9 task 2 relocation
+// table materializes: the emission-time region records (`crate::ir`'s
+// C9BodyRecords, claimed by the parse layer) are classified per function
+// (decode + whitelist + geometry), jump entries ride the coefficient law,
+// the front-end reference counts reconcile against the table, and the whole
+// table is self-checked with `burn::validate_template` before it leaves.
+
+/// Per-value-slot burnability report for the build manifest (the plan C9
+/// task 6 binary verdict plus the numbers behind it).
+#[derive(Debug, Clone)]
+pub struct SlotBurnReport {
+    pub name: String,
+    pub declared_ty: Option<crate::value::ValueTy>,
+    pub burnable: bool,
+    /// Diagnostic only — the verdict is always binary (burnable / recompile).
+    pub refusal: Option<String>,
+    pub refs_in_burnable_fns: usize,
+    pub regions: usize,
+    /// The definition-dependency gate face (fsr/c9d): the constant folds
+    /// into another const's definition, so bindings fall back to recompile.
+    pub has_definition_dependents: bool,
+    /// D5 ruling (2026-12-07): a compile-time consumer bakes the value
+    /// outside the patchable regions (`rv64im ... = CONST` kernel data).
+    pub has_compile_time_face: bool,
+}
+
+/// Per-function relocation verdict for the build manifest.
+#[derive(Debug, Clone)]
+pub struct FuncBurnReport {
+    /// `FuncCodeTarget::describe()` form (user function 0x… / abstract hook N).
+    pub target: String,
+    pub patchable: bool,
+    /// Diagnostic only.
+    pub refusal: Option<String>,
+    pub regions: usize,
+    pub jumps: usize,
+}
+
+/// The relocation table + burnability reports of one template compile
+/// (plan C9 task 2: the table and the burnable list written into build.json).
+#[derive(Debug, Clone)]
+pub struct BurnRelocation {
+    pub template: super::burn::BurnTemplate,
+    pub slots: Vec<SlotBurnReport>,
+    pub funcs: Vec<FuncBurnReport>,
+}
+
+/// Names a body record references (tally keys ∪ region names).
+fn record_ref_names(record: &crate::ir::C9BodyRecord) -> Vec<String> {
+    let mut names: std::collections::BTreeSet<String> = record.ref_counts.keys().cloned().collect();
+    for r in &record.regions {
+        names.insert(r.name.to_string());
+    }
+    names.into_iter().collect()
+}
+
+/// Outcome of building one body record's relocation entry — the ONE
+/// entry builder behind the contract table (`build_burn_relocation`) and the
+/// lockscript plan (`build_lockscript_burn_plan`), so both lanes classify a
+/// body by the same whitelist / coefficient law / geometry self-check.
+enum RecordEntry {
+    /// The record carries no region (nothing to patch, nothing to decode).
+    NoRegions,
+    /// Passes the whitelist + the geometry laws: `regions` / `jumps` form the
+    /// function's relocation entry.
+    Patchable {
+        regions: Vec<super::burn::BurnRegion>,
+        jumps: Vec<super::burn::BurnJump>,
+    },
+    /// A legitimate non-burnable face (plan C9 task 2): its body never enters
+    /// the table; the reason is diagnostic only.
+    Refused {
+        reason: String,
+        regions: usize,
+        jumps: usize,
+    },
+}
+
+/// Build one body record's regions + jump entries against its template code
+/// (`codes` / `conf` of the record's code container). Geometry bugs of the
+/// emitter (undecodable stream, short jump slot, bounds/coefficient/boundary
+/// mismatches) are hard errors (`compiler bug`), exactly as before the
+/// extraction — the two callers only differ in where the entry lands.
+fn build_record_entry(
+    codes: &[u8],
+    conf: Option<crate::rt::CodeConf>,
+    record: &crate::ir::C9BodyRecord,
+    target_desc: &str,
+) -> Ret<RecordEntry> {
+    use super::burn::{BurnJump, BurnRegion, EntryGeometryError, validate_func_entry};
+    use crate::rt::{CodeType, decode_bytecode, is_burnable_jump, jump_disp_width};
+
+    if record.regions.is_empty() {
+        return Ok(RecordEntry::NoRegions);
+    }
+    let code_type = conf.map(|c| c.code_type());
+    if code_type != Some(CodeType::Bytecode) {
+        return Ok(RecordEntry::Refused {
+            reason: "function is not bytecode-encoded (IR/kernel)".to_string(),
+            regions: record.regions.len(),
+            jumps: 0,
+        });
+    }
+    let insts = match decode_bytecode(codes) {
+        Ok(v) => v,
+        Err(e) => {
+            // The compiler produced an undecodable stream — emitter bug.
+            return errf!(
+                "C9 relocation: {} bytecode does not decode: {} (compiler bug)",
+                target_desc,
+                e.msg
+            );
+        }
+    };
+    // Whitelist (plan C9 task 2): absolute and short jump forms make the
+    // function non-burnable.
+    let forbidden = insts
+        .iter()
+        .find(|i| !is_burnable_jump(i.op) && jump_disp_width(i.op).is_some())
+        .map(|i| i.op);
+    if let Some(op) = forbidden {
+        return Ok(RecordEntry::Refused {
+            reason: format!(
+                "contains the forbidden jump form {:?} (absolute or short displacement)",
+                op
+            ),
+            regions: record.regions.len(),
+            jumps: 0,
+        });
+    }
+    // Jump entries with the coefficient law (same law
+    // `validate_func_entry` recomputes; D-C9-3).
+    let regions: Vec<BurnRegion> = record
+        .regions
+        .iter()
+        .map(|r| BurnRegion {
+            name: r.name.to_string(),
+            start: r.start as u16,
+            end: r.end as u16,
+        })
+        .collect();
+    let mut jumps: Vec<BurnJump> = Vec::new();
+    for inst in &insts {
+        if !is_burnable_jump(inst.op) {
+            continue;
+        }
+        let disp_off = inst.offset + 1; // i16 high byte slot
+        if inst.imm.len() < 2 {
+            return errf!(
+                "C9 relocation: {} jump at {} has no 2-byte displacement (compiler bug)",
+                target_desc,
+                inst.offset
+            );
+        }
+        let disp = i16::from_be_bytes([inst.imm[0], inst.imm[1]]);
+        let pc_after = disp_off as i64 + 2;
+        let jump_target = pc_after + disp as i64;
+        let coefs = regions
+            .iter()
+            .map(|r| {
+                let b = r.end as i64;
+                if b <= jump_target && b > pc_after {
+                    1i8
+                } else if b <= pc_after && b > jump_target {
+                    -1i8
+                } else {
+                    0i8
+                }
+            })
+            .collect();
+        jumps.push(BurnJump {
+            disp_off: disp_off as u16,
+            disp,
+            coefs,
+        });
+    }
+    // Geometry gate: the inside-region refusal is a legitimate
+    // non-burnable face (plan C9 task 2); bounds/coefficient/boundary
+    // mismatches are emitter bugs and fail the compile (D-C9-3).
+    let probe = super::burn::FuncBurnEntry {
+        target: super::burn::FuncCodeTarget::UserFunc([0; 4]),
+        regions,
+        jumps,
+    };
+    match validate_func_entry(codes, &insts, &probe) {
+        Ok(()) => Ok(RecordEntry::Patchable {
+            regions: probe.regions,
+            jumps: probe.jumps,
+        }),
+        Err(EntryGeometryError::JumpTargetInsideRegion { .. }) => Ok(RecordEntry::Refused {
+            reason: "a jump target falls strictly inside a region".to_string(),
+            regions: probe.regions.len(),
+            jumps: probe.jumps.len(),
+        }),
+        Err(e) => errf!(
+            "C9 relocation: {} table geometry invalid: {:?} (compiler bug)",
+            target_desc,
+            e
+        ),
+    }
+}
+
+/// Build the burn relocation tables from one compile pass (plan C9 task 2).
+///
+/// Per body record with regions: decode the function's template bytes, run
+/// the jump whitelist (`JMPSL`/`BRSL`/`BRSLN` only), fill the jump entries
+/// with the coefficient law, and let `validate_func_entry` self-check the
+/// geometry. A function that fails the whitelist or carries a jump target
+/// inside a region is NOT burnable — its references make every constant they
+/// name non-burnable. The three geometry-error kinds are emitter bugs and
+/// fail the compile outright. Records without regions (IR-encoded bodies)
+/// contribute their reference tally to the non-burnable bucket without being
+/// decoded (plan C9 task 2: functions without regions are not decoded).
+///
+/// The reference-count reconciliation (plan C9 task 2) is a compile error:
+/// per constant, the tally of its burnable-function references minus the
+/// immediate retires must equal the number of table regions carrying the
+/// name.
+///
+/// C9 unit bucketing: `unit` selects whose records enter the table. The file
+/// compiles in one pass and `BurnSources` carries every block's records, so
+/// a multi-unit file NEEDS this key — without it, another contract's
+/// functions (same bare-name sign or not present at all) either fail the
+/// container lookup or pair their regions with this unit's code.
+pub fn build_burn_relocation(
+    unit: &str,
+    sto: &crate::contract::ContractSto,
+    sources: &super::state::BurnSources,
+    unclaimed: &std::collections::BTreeMap<String, usize>,
+) -> Ret<BurnRelocation> {
+    use super::burn::{
+        AddrSlotInfo, AddrTableKind, BurnTemplate, ConstSlotInfo, FuncBurnEntry, region_count_for,
+        validate_template,
+    };
+
+    // fsr/c9d review P7 ruling: the compiler layer carries NO chain caps —
+    // chains (and sidechains) relax them at will, and judging the target
+    // cap is the contract author's job. The post-burn capacity law is the
+    // CONTAINER FORMAT ceiling (`CodeStuff.data` is a `BytesW2`: u16 length
+    // prefix); the chain's own `SpaceCap::function_size` answers at its
+    // deploy/load admission (`vm/src/contract/mod.rs::verify_code_stuff`).
+    let function_size = u16::MAX as usize;
+
+    // C9 unit bucketing: only the named unit's records enter this table.
+    let unit_records: Vec<&(String, super::burn::FuncCodeTarget, crate::ir::C9BodyRecord)> =
+        sources
+            .burn_records
+            .iter()
+            .filter(|(u, _, _)| u.as_str() == unit)
+            .collect();
+
+    // Names referenced from a face that cannot be patched (non-bytecode
+    // body, forbidden jump form, jump target inside a region, kernel/call
+    // body without a relocation target, lockscript leaf). Any such
+    // reference makes the named constant non-burnable (plan C9 task 6).
+    let mut non_burnable_refs: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    for name in unclaimed.keys() {
+        non_burnable_refs.insert(name.clone());
+    }
+
+    let mut entries: Vec<FuncBurnEntry> = Vec::new();
+    let mut func_reports: Vec<FuncBurnReport> = Vec::new();
+
+    for (record_unit, target, record) in unit_records.iter().map(|r| &**r) {
+        debug_assert_eq!(record_unit.as_str(), unit);
+        let target_desc = target_describe(target);
+        if record.regions.is_empty() {
+            // Nothing emitted to patch (IR-serialized body, or no reference
+            // at all). Not decoded (plan C9 task 2); references here are
+            // non-burnable faces.
+            if !record.ref_counts.is_empty() {
+                for name in record.ref_counts.keys() {
+                    non_burnable_refs.insert(name.clone());
+                }
+                func_reports.push(FuncBurnReport {
+                    target: target_desc,
+                    patchable: false,
+                    refusal: Some("body is not bytecode-encoded (IR payload)".to_string()),
+                    regions: 0,
+                    jumps: 0,
+                });
+            }
+            continue;
+        }
+        let Some((codes, conf)) = super::burn::resolve_func_codes(sto, target) else {
+            // The parse layer claimed a record for a function the sto does
+            // not carry — an emitter bookkeeping bug, not a user-facing
+            // refusal.
+            return errf!(
+                "C9 relocation: record for {} has no code container in the template (compiler bug)",
+                target_desc
+            );
+        };
+        match build_record_entry(codes, conf, record, &target_desc)? {
+            RecordEntry::NoRegions => unreachable!("guard above"),
+            RecordEntry::Patchable { regions, jumps } => {
+                func_reports.push(FuncBurnReport {
+                    target: target_desc,
+                    patchable: true,
+                    refusal: None,
+                    regions: regions.len(),
+                    jumps: jumps.len(),
+                });
+                entries.push(FuncBurnEntry {
+                    target: target.clone(),
+                    regions,
+                    jumps,
+                });
+            }
+            RecordEntry::Refused {
+                reason,
+                regions,
+                jumps,
+            } => {
+                for name in record_ref_names(record) {
+                    non_burnable_refs.insert(name);
+                }
+                func_reports.push(FuncBurnReport {
+                    target: target_desc,
+                    patchable: false,
+                    refusal: Some(reason),
+                    regions,
+                    jumps,
+                });
+            }
+        }
+    }
+
+    // Second pass over the non-empty-region records with the FINAL patchable
+    // set: a record whose entry was refused contributes its tally to the
+    // non-burnable bucket (its regions never enter the table).
+    for (record_unit, target, record) in unit_records.iter().map(|r| &**r) {
+        debug_assert_eq!(record_unit.as_str(), unit);
+        if record.regions.is_empty() || entries.iter().any(|e| &e.target == target) {
+            continue;
+        }
+        for name in record.ref_counts.keys() {
+            non_burnable_refs.insert(name.clone());
+        }
+        for r in &record.regions {
+            non_burnable_refs.insert(r.name.to_string());
+        }
+    }
+
+    // Value slots (plan C9 tasks 2/5/6). Tallies ride the UNIT's records
+    // (C9 unit bucketing): another block's references never make this
+    // unit's slot faces, and a const this unit never references is not a
+    // slot OF this unit at all (a chain name for another unit skips here
+    // instead of disguising as a non-burnable slot). Two keep-outs: the
+    // unclaimed bucket (a non-patchable face this unit DOES carry) and the
+    // definition-dependency set (an unreferenced fold source must still
+    // refuse bindings — dropping it would let a binding silently serve a
+    // template the recompile would refute).
+    let mut slot_infos: Vec<ConstSlotInfo> = Vec::new();
+    let mut slot_reports: Vec<SlotBurnReport> = Vec::new();
+    for (name, declared) in &sources.const_declared_tys {
+        let total_refs: usize = unit_records
+            .iter()
+            .map(|(_, _, r)| r.ref_counts.get(name).copied().unwrap_or(0))
+            .sum::<usize>()
+            + unclaimed.get(name).copied().unwrap_or(0);
+        if total_refs == 0
+            && !sources.const_def_dep_names.contains(name)
+            && !sources.const_compile_time_faces.contains(name)
+        {
+            continue;
+        }
+        let refs_in_burnable = region_count_for(&entries, name);
+        // Immediate-operand faces (plan C9 task 5's reserved slot kind) are
+        // NOT modeled in the table yet: a burn would rewrite the const's
+        // regions but never the bytes baked into an IR-call immediate, so
+        // the artifact would drift from a full recompile. Conservative and
+        // correct: such a constant is not burnable until the wiring batch
+        // registers `ImmSlot` entries (D-C9-10's premise predates C8's
+        // immediate-operand transparency; this is the safe reading).
+        let has_immediate_face = unit_records
+            .iter()
+            .any(|(_, _, r)| r.imm_retires.contains_key(name));
+        // C9 definition-dependency gate (fsr/c9d): a constant folded into
+        // another const's definition never reaches that dependent through a
+        // burn — the slot refuses bindings and the wire falls back to a
+        // full recompile, which refolds the dependent.
+        let has_definition_dependents = sources.const_def_dep_names.contains(name);
+        let has_compile_time_face = sources.const_compile_time_faces.contains(name);
+        let has_non_burnable = non_burnable_refs.contains(name) || has_immediate_face;
+        let info = ConstSlotInfo {
+            name: name.clone(),
+            declared_ty: *declared,
+            referenced: total_refs > 0,
+            refs_in_burnable_fns: refs_in_burnable,
+            has_ref_in_non_burnable_fn: has_non_burnable,
+            has_definition_dependents,
+            has_compile_time_face,
+        };
+        // Reference-count reconciliation (plan C9 task 2): the burnable-side
+        // tally minus immediate retires must equal the table's region count
+        // for this name. A mismatch means a reference never produced the
+        // region its marker owes — compile error.
+        let expected: i64 = unit_records
+            .iter()
+            .filter(|(_, t, _)| entries.iter().any(|e| &e.target == t))
+            .map(|(_, _, r)| {
+                r.ref_counts.get(name).copied().unwrap_or(0) as i64
+                    - r.imm_retires.get(name).copied().unwrap_or(0) as i64
+            })
+            .sum();
+        if expected != refs_in_burnable as i64 {
+            return errf!(
+                "C9 relocation: const '{}' reference-count reconciliation failed: {} \
+                 burnable-function references (minus immediate retires) but {} table regions \
+                 (plan C9 task 2)",
+                name,
+                expected,
+                refs_in_burnable
+            );
+        }
+        let burnable = super::burn::const_slot_burnability(&info).is_ok();
+        slot_reports.push(SlotBurnReport {
+            name: name.clone(),
+            declared_ty: *declared,
+            burnable,
+            refusal: super::burn::const_slot_burnability(&info)
+                .err()
+                .map(|r| format!("{r:?}")),
+            refs_in_burnable_fns: refs_in_burnable,
+            regions: refs_in_burnable,
+            has_definition_dependents,
+            has_compile_time_face,
+        });
+        slot_infos.push(info);
+    }
+
+    // Address slots (plan C9 tasks 2/6/11): every library / inherit item of
+    // THIS unit in declaration order (C9 unit bucketing — a multi-unit file
+    // indexes its own tables, never another block's). C9 wire-C's record
+    // face (plan task 11): an INLINE address is the source default
+    // (`default_addr: Some`); a name-only slot has none (`None`) — the
+    // `[addr]` / `--addr` / placeholder value that resolved it is a
+    // binding, never a default.
+    let mut addrs: Vec<AddrSlotInfo> = Vec::new();
+    for (i, (name, addr)) in sources.unit_libs(unit).iter().enumerate() {
+        addrs.push(AddrSlotInfo {
+            name: name.clone(),
+            table: AddrTableKind::Library,
+            index: i as u16,
+            // fsr/c9d review D6: the face reads THIS unit's spelling
+            // (per-unit flush), never another block's last-wins entry.
+            default_addr: sources.slot_is_inline(unit, name).then_some(*addr),
+        });
+    }
+    for (i, (name, addr)) in sources.unit_inherits(unit).iter().enumerate() {
+        addrs.push(AddrSlotInfo {
+            name: name.clone(),
+            table: AddrTableKind::Inherit,
+            index: i as u16,
+            default_addr: sources.slot_is_inline(unit, name).then_some(*addr),
+        });
+    }
+
+    let template = BurnTemplate {
+        sto: sto.clone(),
+        funcs: entries,
+        consts: slot_infos,
+        addrs,
+        function_size,
+    };
+    // Final self-check of the whole table (geometry + reconciliation +
+    // namespace laws) before it leaves the compiler (D-C9-3 gate).
+    if let Err(e) = validate_template(&template) {
+        return errf!(
+            "C9 relocation: template table invalid: {} (compiler bug)",
+            e.message
+        );
+    }
+    let funcs = func_reports;
+    Ok(BurnRelocation {
+        template,
+        slots: slot_reports,
+        funcs,
+    })
+}
+
+/// Burn plan of one compiled `lockscript` unit (plan C9 tasks 2/4/8 — the
+/// lockscript half of the relocation table, built from the SAME per-body
+/// entry builder as the contract table).
+///
+/// Each leaf body's record pairs with its leaf's lockbox (`leaf_index` is the
+/// source-order index the parse layer claimed under); a refused or
+/// region-less leaf makes the constants it references non-burnable, the
+/// same conservative law the contract lane applies. Value-slot metadata
+/// (`consts`) is derived from the lockscript lane ONLY — a same-named const
+/// referenced from a contract block of the file never leaks in — and the
+/// reference-count reconciliation (plan C9 task 2) runs over the patchable
+/// leaves. `lib_slots` lists every leaf's library entries by name (the
+/// address-slot face `burn_lockscript` rewrites).
+pub fn build_lockscript_burn_plan(
+    script: &super::lockscript::CompiledLockscript,
+    sources: &super::state::BurnSources,
+) -> Ret<super::burn::LockscriptBurnPlan> {
+    use super::burn::{
+        ConstSlotInfo, FuncBurnEntry, LockscriptBurnPlan, LockscriptLeafBurnEntry,
+        LockscriptLibSlot, region_count_for,
+    };
+
+    // C9 unit bucketing: only THIS script's leaf records enter the plan —
+    // a multi-script file keeps its leaves from pairing across scripts.
+    let script_records: Vec<&(String, usize, crate::ir::C9BodyRecord)> = sources
+        .lockscript_records
+        .iter()
+        .filter(|(s, _, _)| s.as_str() == script.name.as_str())
+        .collect();
+    let mut non_burnable_refs: std::collections::BTreeSet<String> =
+        sources.unclaimed.keys().cloned().collect();
+    let mut leaves: Vec<LockscriptLeafBurnEntry> = Vec::new();
+    for (record_script, leaf_index, record) in script_records.iter().map(|r| &**r) {
+        debug_assert_eq!(record_script.as_str(), script.name.as_str());
+        let Some(leaf) = script.leaves.get(*leaf_index) else {
+            return errf!(
+                "C9 relocation: lockscript leaf record {leaf_index} has no leaf in '{}'",
+                script.name
+            );
+        };
+        let desc = format!("lockscript '{}' leaf '{}'", script.name, leaf.name);
+        if record.regions.is_empty() {
+            for name in record.ref_counts.keys() {
+                non_burnable_refs.insert(name.clone());
+            }
+            continue;
+        }
+        match build_record_entry(&leaf.lockbox, Some(leaf.codeconf), record, &desc)? {
+            RecordEntry::NoRegions => {}
+            RecordEntry::Patchable { regions, jumps } => {
+                leaves.push(LockscriptLeafBurnEntry {
+                    leaf_index: *leaf_index,
+                    entry: FuncBurnEntry {
+                        // Lockbox entries carry no code-container target
+                        // (`burn_lockscript` patches `leaf.lockbox`
+                        // directly); the placeholder is never resolved.
+                        target: super::burn::FuncCodeTarget::UserFunc([0; 4]),
+                        regions,
+                        jumps,
+                    },
+                });
+            }
+            RecordEntry::Refused { .. } => {
+                for name in record_ref_names(record) {
+                    non_burnable_refs.insert(name);
+                }
+            }
+        }
+    }
+
+    // Value slots over the lockscript lane (plan C9 tasks 2/5/6).
+    let mut consts: Vec<ConstSlotInfo> = Vec::new();
+    for (name, declared) in &sources.const_declared_tys {
+        let total_refs: usize = script_records
+            .iter()
+            .map(|(_, _, r)| r.ref_counts.get(name).copied().unwrap_or(0))
+            .sum::<usize>()
+            + sources.unclaimed.get(name).copied().unwrap_or(0);
+        // C9 unit bucketing: a const this script never references (and that
+        // is not a definition-dependency source) is not a slot of this
+        // script — same law as the contract lane.
+        if total_refs == 0
+            && !sources.const_def_dep_names.contains(name)
+            && !sources.const_compile_time_faces.contains(name)
+        {
+            continue;
+        }
+        let refs_in_burnable = region_count_for(
+            &leaves
+                .iter()
+                .map(|e| e.entry.clone())
+                .collect::<Vec<FuncBurnEntry>>(),
+            name,
+        );
+        let patchable_leaf = |idx: &usize| leaves.iter().any(|e| &e.leaf_index == idx);
+        let has_immediate_face = script_records
+            .iter()
+            .any(|(_, _, r)| r.imm_retires.contains_key(name));
+        // C9 definition-dependency gate (fsr/c9d) — the lockscript lane
+        // inherits the contract lane's refusal verbatim.
+        let has_definition_dependents = sources.const_def_dep_names.contains(name);
+        let info = ConstSlotInfo {
+            name: name.clone(),
+            declared_ty: *declared,
+            referenced: total_refs > 0,
+            refs_in_burnable_fns: refs_in_burnable,
+            has_ref_in_non_burnable_fn: non_burnable_refs.contains(name) || has_immediate_face,
+            has_definition_dependents,
+            has_compile_time_face: sources.const_compile_time_faces.contains(name),
+        };
+        let expected: i64 = script_records
+            .iter()
+            .filter(|(_, idx, _)| patchable_leaf(idx))
+            .map(|(_, _, r)| {
+                r.ref_counts.get(name).copied().unwrap_or(0) as i64
+                    - r.imm_retires.get(name).copied().unwrap_or(0) as i64
+            })
+            .sum();
+        if expected != refs_in_burnable as i64 {
+            return errf!(
+                "C9 relocation: lockscript '{}' const '{}' reference-count reconciliation \
+                 failed: {} burnable-leaf references (minus immediate retires) but {} table \
+                 regions (plan C9 task 2)",
+                script.name,
+                name,
+                expected,
+                refs_in_burnable
+            );
+        }
+        consts.push(info);
+    }
+
+    // Library slots: every leaf's lib list, named through THIS script's
+    // ordered `library [..]` table (C9 unit bucketing — a multi-unit file
+    // never names one script's libs through another block's table;
+    // addresses are unique per block). C9 wire-C's record face (plan task
+    // 11): the default_addr is `Some` only for a source-inline address; a
+    // name-only slot resolves to `None`.
+    let mut lib_slots: Vec<LockscriptLibSlot> = Vec::new();
+    for leaf in &script.leaves {
+        for (lib_index, addr) in leaf.libs.iter().enumerate() {
+            let name = sources
+                .unit_libs(&script.name)
+                .iter()
+                .find(|(_, a)| a == addr)
+                .map(|(n, _)| n.clone())
+                .unwrap_or_default();
+            // fsr/c9d review D6: THIS script's spelling decides the face.
+            let default_addr = sources.slot_is_inline(&script.name, &name).then_some(*addr);
+            lib_slots.push(LockscriptLibSlot {
+                leaf_index: leaf.index,
+                lib_index: lib_index as u16,
+                name,
+                default_addr,
+            });
+        }
+    }
+
+    Ok(LockscriptBurnPlan {
+        leaves,
+        lib_slots,
+        consts,
+        // The CONTAINER FORMAT ceiling (`finish_lockscript` re-wraps each
+        // lockbox in a `BytesW2`) — NOT a chain cap. fsr/c9d review P7
+        // ruling: chains and sidechains relax their caps at will, and
+        // judging the target cap is the contract author's job; the chain's
+        // own `SpaceCap::p2sh_lockbox_size_max` answers at its deploy
+        // admission (`vm/src/action/p2sh.rs`).
+        lockbox_size_cap: u16::MAX as usize,
+    })
+}
+
+fn target_describe(target: &super::burn::FuncCodeTarget) -> String {
+    match target {
+        super::burn::FuncCodeTarget::UserFunc(sign) => {
+            format!("user function 0x{}", hex::encode(sign))
+        }
+        super::burn::FuncCodeTarget::Abst(call) => format!("abstract hook {}", call.uint()),
+    }
 }
 
 pub fn compile_with_warnings(code: &str) -> Ret<(FitshCompileOutput, Vec<String>)> {
@@ -467,8 +1291,20 @@ pub fn compile_with_names(
     code: &str,
     addrs: &[(String, field::Address)],
 ) -> Ret<FitshCompileOutput> {
-    compile_with_rv64im_flavor_at_opts(None, code, &[], &[], &[], false, addrs, false, false, &[])
-        .map(|fc| fc.release)
+    compile_with_rv64im_flavor_at_opts(
+        None,
+        code,
+        &[],
+        &[],
+        &[],
+        false,
+        addrs,
+        false,
+        crate::lang::syntax::GuardLevel::L2,
+        false,
+        &[],
+    )
+    .map(|fc| fc.release)
 }
 
 /// P2-D03 T1: compile with a source-file name so errors carry
@@ -781,36 +1617,51 @@ contract PermitProbe {
 
     /// Every "fall-off-end" shape the HVM terminal check (`CodeNotWithEnd`)
     /// rejected before must now compile via the auto-appended `end`.
+    /// C2/G7 split: a DECLARED-return function may no longer fall off the
+    /// end (the implicit `end` returns no value — compile error), so the
+    /// fall-through shapes pin against the VOID signature while the
+    /// terminating shapes keep `-> u32`. The auto-end absorption law itself
+    /// is unchanged: none of the bodies carry a trailing `end`, and the
+    /// appended one is never duplicated.
     #[test]
     fn auto_end_covers_all_statement_shapes() {
-        // (body, expect_ok) — none of the bodies carry a trailing `end`.
-        let cases: Vec<(&str, bool)> = vec![
-            ("self._check()", true),
-            ("", true),
-            ("var z = 1", true),
-            ("1 + 2", true),
-            ("require 1001, true", true),
-            ("log(1, 2)", true),
-            ("assert(x > 0)", true),
-            ("abort", true),
-            ("throw 1", true),
-            ("return x", true),
-            ("bind y = x + 1", true),
-            ("if x > 0 { return 1 }", true),
-            ("while x > 0 { x = x - 1 }", true),
-            ("{ return x }", true),
-            ("bytecode { NOP }", true),
-            ("if x > 0 { return 1 } else { return 2 }", true),
+        // (body, declared_return, expect_ok).
+        let cases: Vec<(&str, &str, bool)> = vec![
+            ("self._check()", "", true),
+            ("", "", true),
+            ("var z = 1", "", true),
+            ("1 + 2", "", true),
+            ("require 1001, true", "", true),
+            ("log(1, 2)", "", true),
+            ("assert(x > 0)", "", true),
+            // G7 negative control: the same fall-through shape under a
+            // declared return type is now a compile error.
+            ("var z = 1", "-> u32", false),
+            ("abort", "-> u32", true),
+            ("throw 1", "-> u32", true),
+            ("return x", "-> u32", true),
+            ("bind y = x + 1", "", true),
+            ("if x > 0 { return 1 }", "", true),
+            ("while x > 0 { x = x - 1 }", "", true),
+            ("{ return x }", "-> u32", true),
+            ("bytecode { NOP }", "", true),
+            ("if x > 0 { return 1 } else { return 2 }", "-> u32", true),
         ];
-        for (i, (body, expect_ok)) in cases.iter().enumerate() {
+        for (i, (body, ret, expect_ok)) in cases.iter().enumerate() {
             // `_check` is a real callee so the T3 self-call check passes —
             // this test is about the auto-appended `end`, not name lookup.
             let src = format!(
-                "pragma fitsh 1.0.0\ncontract AutoEndProbe{i} {{\n    function _check() {{}}\n    function f(x: u32) -> u32 {{\n        {body}\n    }}\n}}\n"
+                "pragma fitsh 1.0.0\ncontract AutoEndProbe{i} {{\n    function _check() {{}}\n    function f(x: u32){ret} {{\n        {body}\n    }}\n}}\n"
             );
             match crate::fitshc::compile(&src) {
                 Ok(_) => assert!(*expect_ok, "case {i} ({body}) should not have compiled"),
-                Err(e) => assert!(!*expect_ok, "case {i} ({body}) failed to compile: {e}"),
+                Err(e) => {
+                    assert!(!*expect_ok, "case {i} ({body}) failed to compile: {e}");
+                    assert!(
+                        e.to_string().contains("falls off the end"),
+                        "case {i} ({body}) must fail with the G7 fall-through error: {e}"
+                    );
+                }
             }
         }
     }
@@ -1045,7 +1896,7 @@ contract Echo {{
         // Packed argv is the other convention and still flattens: the same
         // tuple value is rebuilt from `f(a, b)` (both spellings compile to
         // one PACKTUPLE argument).
-        roundtrip_lang("return self::echo8(tuple(0x01, 0x02))");
+        roundtrip_lang("return self::echo8(tuple { 0x01, 0x02 })");
         roundtrip_lang("return call pure self.echo8(0x01)");
 
         let bare = format!(
@@ -1676,6 +2527,7 @@ mod t3_header_call_tests {
             false,
             &t3_addrs(),
             false,
+            crate::lang::syntax::GuardLevel::L2,
             false,
             &[],
         )
@@ -2160,6 +3012,7 @@ mod t6m_multi_contract_header_tests {
             false,
             &super::t3_header_call_tests::t3_addrs(),
             false,
+            crate::lang::syntax::GuardLevel::L2,
             false,
             &[],
         )

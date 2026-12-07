@@ -20,6 +20,10 @@ struct TestArgs {
     assert_as_require_line: Option<bool>,
     require_as_assert: Option<bool>,
     verbose: bool,
+    /// CHANGES C4 / C7: `--guard-level <0-3|L0-L3>` — the guard level every
+    /// deployed contract compiles at (and the lock header pins). `None` =
+    /// fitsh.toml `[test] guard_level`, else the compiler default L2.
+    guard_level: Option<vm::lang::syntax::GuardLevel>,
     /// PLAN §value level 4: `--addr Name=address` (CONTRACT addresses only) and
     /// `--const NAME=VAL` (parsed through the ONE literal grammar).
     cli: fitshc::testrt_front::RunOverrides,
@@ -41,6 +45,7 @@ fn parse_test_args(args: &[String]) -> Result<TestArgs, String> {
         assert_as_require_line: None,
         require_as_assert: None,
         verbose: false,
+        guard_level: None,
         cli: fitshc::testrt_front::RunOverrides::default(),
     };
     let mut i = 0;
@@ -94,6 +99,21 @@ fn parse_test_args(args: &[String]) -> Result<TestArgs, String> {
             "--no-assert-as-require-line" => me.assert_as_require_line = Some(false),
             "--require-as-assert" => me.require_as_assert = Some(true),
             "--no-require-as-assert" => me.require_as_assert = Some(false),
+            // CHANGES C4 / C7: the test track's guard level (build/verify
+            // take the same flag through CommonArgs). `--guard-level` wins
+            // over fitsh.toml `[test] guard_level`; neither present → the
+            // compiler default L2.
+            "--guard-level" => {
+                let v = args
+                    .get(i + 1)
+                    .cloned()
+                    .ok_or("missing value for --guard-level")?;
+                i += 1;
+                me.guard_level = Some(
+                    vm::lang::syntax::GuardLevel::parse(&v)
+                        .ok_or_else(|| format!("--guard-level expects 0-3 or L0-L3, got '{v}'"))?,
+                );
+            }
             // WP3 F3.3: `--bless --prune` = the old whole-write law.
             "--prune" => me.prune = true,
             "--sandbox-gas" => {
@@ -172,9 +192,9 @@ fn test_usage() {
          SECTION DSL (one parser shared by test / call / gas):\n\
          \x20   debug <Section> {{ ... }}   the declaration area is the closed set\n\
          \x20     account / define / include / deploy / const / function\n\
-         \x20   deploy <name> = {{ by: …, gas: …, construct: … }}   map form (GP-B1 T3);\n\
-         \x20     src: \"stem\" names the source file (the fused slot); the old tuple\n\
-         \x20     form `(by, gas, construct)` is retired\n\
+         \x20   deploy <name> = {{ src/by/gas_max/construct }}  map form (GP-B1 T3;\n\
+         \x20     C6 key gas_max). src: stem (tries X.fitsh, then X.code) or\n\
+         \x20     X.fitsh / X.code; the old tuple form `(by, gas, construct)` is retired\n\
          \x20   account / const bind names at prepare time; deploy is the one\n\
          \x20     ordered prelude step (test: before the roots; call / gas: on the\n\
          \x20     one chain). World writes live in the roots as the test.* hooks:\n\
@@ -185,9 +205,9 @@ fn test_usage() {
          \x20     UTF-8 name; test.view_raw(target, 0x1234abcd, ...) takes the raw\n\
          \x20     4-byte selector; test.expect_log([receipt,] sender?, topic?, contains?)\n\
          \x20     scopes the match to that receipt's logs when a receipt tuple leads;\n\
-         \x20     test.fee(<Amount>) (amount literal N:unit — a bare integer counts\n\
-         \x20     zhu — or zhu_to_hac / unit_to_hac bytes; the text form is\n\
-         \x20     a directed error)\n\
+         \x20     test.fee(<Amount>) (amount literal Nhac/h<N> — a bare integer\n\
+         \x20     counts zhu — or zhu_to_hac / unit_to_hac bytes; the text\n\
+         \x20     form is a directed error)\n\
          \x20   `call` / `gas` read the same sections and auto-deploy a bare-name\n\
          \x20     dependency the source did not list (--deploy Name=path extras ride\n\
          \x20     after the sections' steps)\n\
@@ -216,6 +236,10 @@ fn test_usage() {
          \x20                        case, a file-level error an <error> case)\n\
          \x20   --assert-as-require-line / --no-assert-as-require-line\n\
          \x20   --require-as-assert / --no-require-as-assert\n\
+         \x20   --guard-level <L>    runtime guard level 0-3 / L0-L3 (CHANGES C4:\n\
+         \x20                        deployed contracts compile at it; the lock\n\
+         \x20                        header pins it; fitsh.toml [test]\n\
+         \x20                        guard_level is the lower layer; default L2)\n\
          \x20   --sandbox-gas <n>    orchestration instruction budget (default 2^30)\n\
          \x20   --message-max <n>    message entry cap in bytes (default 255)\n\
          \x20   --blob-max <n>       blob entry cap in bytes (default 65535)\n\
@@ -246,6 +270,24 @@ fn resolve_require_as_assert(
     }
     let fcfg = fitshcfg::load_for_entry_flavor(entry, flavor)?;
     Ok(fcfg.build_require_as_assert)
+}
+
+/// CHANGES C4 / C7: the run's guard level — CLI `--guard-level` >
+/// fitsh.toml `[test] guard_level` > the compiler default L2 (the same
+/// priority shape as `require_as_assert`). The level applies to EVERY
+/// compile the run does and the lock header pins it.
+fn resolve_guard_level(
+    entry: &Path,
+    cli: Option<vm::lang::syntax::GuardLevel>,
+    flavor: fitshcfg::TomlFlavor,
+) -> Result<vm::lang::syntax::GuardLevel, String> {
+    if let Some(l) = cli {
+        return Ok(l);
+    }
+    let fcfg = fitshcfg::load_for_entry_flavor(entry, flavor)?;
+    Ok(fcfg
+        .test_guard_level
+        .unwrap_or(vm::lang::syntax::GuardLevel::L2))
 }
 
 /// BUILD-TEST-PLAN T1 (§10.3): `cmd_test` is the single render site for a
@@ -295,6 +337,7 @@ pub(super) fn cmd_test(args: &[String]) -> Result<(), String> {
         let toml_require = resolve_require_as_assert(entry, targs.require_as_assert, flavor)?;
         let toml_assert =
             fitshcfg::load_for_entry_flavor(entry, flavor)?.build_assert_as_require_line;
+        let guard_level = resolve_guard_level(entry, targs.guard_level, flavor)?;
         let (assert_lines, require_as_assert) = resolve_rewrites(
             targs.debug_mode,
             targs.assert_as_require_line,
@@ -315,6 +358,10 @@ pub(super) fn cmd_test(args: &[String]) -> Result<(), String> {
                 prune: targs.prune,
                 assert_lines,
                 require_as_assert,
+                // CHANGES C4 / C7: the run's guard level (CLI >
+                // `[test] guard_level` > L2) — the deployed contracts
+                // compile at it and the lock header pins it.
+                guard_level,
                 verbose: targs.verbose,
                 cli: targs.cli.clone(),
             },
@@ -503,6 +550,65 @@ mod parse_test_args_tests {
             );
         }
         assert!(parse_test_args(&args(&["--sandbox-gas"])).is_err());
+    }
+
+    /// CHANGES C4 / C7: `--guard-level` accepts both spellings (0-3 /
+    /// L0-L3), defaults to `None` (the toml layer / L2 decide below it) and
+    /// rejects junk with the same directed text `build` uses.
+    #[test]
+    fn guard_level_flag_parses_both_spellings_and_defaults_to_none() {
+        assert_eq!(parse_test_args(&args(&[])).unwrap().guard_level, None);
+        for (raw, want) in [
+            ("0", vm::lang::syntax::GuardLevel::L0),
+            ("3", vm::lang::syntax::GuardLevel::L3),
+            ("L1", vm::lang::syntax::GuardLevel::L1),
+            ("l2", vm::lang::syntax::GuardLevel::L2),
+        ] {
+            let a = parse_test_args(&args(&["--guard-level", raw])).unwrap();
+            assert_eq!(a.guard_level, Some(want), "flag {raw}");
+        }
+        for bad in ["L9", "4", "nope", ""] {
+            let err = parse_test_args(&args(&["--guard-level", bad])).unwrap_err();
+            assert!(
+                err.contains("--guard-level expects 0-3 or L0-L3"),
+                "{bad:?}: {err}"
+            );
+        }
+        assert!(parse_test_args(&args(&["--guard-level"])).is_err());
+    }
+
+    /// The resolution chain: CLI wins over the fitsh.toml `[test]
+    /// guard_level` layer, which wins over the compiler default L2.
+    #[test]
+    fn guard_level_resolution_cli_beats_toml_beats_default() {
+        let dir = std::env::temp_dir().join("fitshc-test-guard-level-resolve");
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("g.test.fitsh");
+        std::fs::write(&entry, "pragma fitsh 1.0.0\n").unwrap();
+        std::fs::write(dir.join("fitsh.toml"), "[test]\nguard_level = \"L1\"\n").unwrap();
+        let flavor = fitshcfg::TomlFlavor::Debug;
+        // The toml layer alone.
+        assert_eq!(
+            resolve_guard_level(&entry, None, flavor).unwrap(),
+            vm::lang::syntax::GuardLevel::L1
+        );
+        // CLI wins.
+        assert_eq!(
+            resolve_guard_level(&entry, Some(vm::lang::syntax::GuardLevel::L3), flavor).unwrap(),
+            vm::lang::syntax::GuardLevel::L3
+        );
+        // No toml, no CLI → L2 (a dir OUTSIDE the toml-carrying one — the
+        // discovery walks upward).
+        let bare = std::env::temp_dir().join("fitshc-test-guard-level-bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        let bare_entry = bare.join("g.test.fitsh");
+        std::fs::write(&bare_entry, "pragma fitsh 1.0.0\n").unwrap();
+        assert_eq!(
+            resolve_guard_level(&bare_entry, None, flavor).unwrap(),
+            vm::lang::syntax::GuardLevel::L2
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bare);
     }
 }
 

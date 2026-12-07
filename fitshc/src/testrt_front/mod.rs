@@ -114,6 +114,7 @@ mod resolve;
 #[cfg(test)]
 mod amount_literal_tests;
 #[cfg(test)]
+mod c8_section_const_tests;
 mod parse_tests;
 #[cfg(test)]
 mod tests;
@@ -134,6 +135,7 @@ use std::path::{Path, PathBuf};
 
 use field::{Address, Amount};
 use vm::fitshc::call_body::rewrite_asserts;
+use vm::fitshc::compile_body::StructEnv;
 use vm::fitshc::state::MacroDef;
 use vm::lang::{SpliceFn, TokenSpan};
 use vm::{IRNode, Token, Value, ValueTy};
@@ -175,6 +177,11 @@ fn test_cfg(
     debug_flavor: bool,
     assert_lines: bool,
     require_as_assert: bool,
+    // CHANGES C4 / C7: the run's guard level — EVERY compile the track does
+    // (entry file, deployed sources, runtime `test.deploy`) shares it, and
+    // the compile memoization keys it (levels are policy: the same source
+    // at different levels is a different artifact).
+    guard_level: vm::lang::syntax::GuardLevel,
     // The EFFECTIVE const override chain (PLAN §value): already merged low →
     // high (fitsh.toml < state.json < CLI) by [`merge_const_overrides`] —
     // not the toml layer alone.
@@ -184,6 +191,7 @@ fn test_cfg(
         emit_artifacts: false,
         assert_lines,
         require_as_assert,
+        guard_level,
         debug_flavor,
         src_map: toml.src.clone(),
         const_overrides,
@@ -261,7 +269,9 @@ pub(crate) fn merge_const_overrides(
 /// The level-3 const values carried by state.json (PLAN §value): every
 /// CONTRACT-version `addr` entry is a value for a same-name const, and each
 /// `const` entry carries its parsed literal (later in the list = wins).
-pub(crate) fn state_const_layer(
+/// C9 wire-C: `pub` — `fitshc burn` folds the same state layer into its
+/// binding chain (the unified table's level-3 face).
+pub fn state_const_layer(
     state: &crate::teststate::StateJson,
 ) -> Vec<(String, vm::fitshc::ConstOverride)> {
     let mut out: Vec<(String, vm::fitshc::ConstOverride)> = state
@@ -287,13 +297,24 @@ pub(crate) fn state_const_layer(
 // and the run backend's redirect mirror.
 pub use vm::fitshc::{INJECTED_SLOT_MIN, MAIN_LIB_SLOT, TEST_LIB_SLOT, USER_SLOT_MAX};
 
+// C9 wire-B: the binding-layer merge is part of the front's public-in-crate
+// surface (the run backend records the same tables the planner uses; the
+// lockscript lane sinks its burn records into the same run-wide pool).
+pub(crate) use resolve::{
+    binding_hits_fold, binding_sweep_begin, binding_sweep_report, burn_record_sink,
+    burn_records_drain, merge_bindings,
+};
+
 // ---------------------------------------------------------------------------
 // Parsed section model (production closed set + function area)
 // ---------------------------------------------------------------------------
 
-/// One `deploy <name> = { by: …, gas: …, construct: … }` production (§3.2.2);
-/// the fused source-name form slots the stem as `src:` — `deploy <name> =
-/// { src: "stem", by: …, … }` (REFACTOR-LIST §3.2, GP-B1 T3 map form). The
+/// One `deploy <name> = { src: …, by: …, gas_max: …, construct: … }`
+/// production (§3.2.2; C6 renamed the gas key to `gas_max` — the bare
+/// `gas` spelling is a directed error). The `src` value takes three
+/// spellings resolved by resolve.rs' `resolve_deploy_path_rt`: a stem
+/// (`"c"` tries `c.fitsh`, then `c.code`), an exact `.fitsh` source, or
+/// an exact `.code` artifact (REFACTOR-LIST §3.2, GP-B1 T3 map form). The
 /// map carries each key at most once, in any order. (The old positional
 /// tuple `(by, gas, construct)` / `("stem", by, …)` is retired.)
 #[derive(Debug, Clone)]
@@ -307,15 +328,25 @@ struct LockscriptAccountRt {
 #[derive(Debug)]
 struct DeployRt {
     name: String,
-    /// The fused form's source **stem** (REFACTOR-LIST §3.2/§3.4): no file
-    /// extension, may carry a relative directory; resolved through the
-    /// `{stem}.fitsh` → `{stem}.code` fallback.
+    /// The `src` slot's source name (C6: a stem — no extension, may carry
+    /// a relative directory — or an exact `.fitsh` source / `.code`
+    /// artifact; `resolve_deploy_path_rt` classifies by extension).
     lib_path: Option<String>,
     by: Option<String>,
     /// Golden T7 C6: any integer width rides here; the u8 ceiling failure
     /// happens when the deploy transaction encodes its 1-byte gas field.
+    /// (C6: the map key spelling is `gas_max`.)
     gas: Option<u64>,
     construct: Option<Vec<u8>>,
+    /// C9 wire-B (plan tasks 8/9): the map's NON-built-in keys are this
+    /// unit's brace bindings — the same `KEY: value` grammar as the
+    /// lockscript instance map (`account X = Script { .. }`), value faces
+    /// account-name / integer / bool / address. Built-in keys (`src` / `by`
+    /// / `gas_max` / `construct`) win by match order, so a binding cannot
+    /// shadow one; binding names keep their spelling (no case rules). Slot
+    /// matching happens at plan time against the template's slot tables: a
+    /// name with no slot in the unit is a hard error there (plan task 9).
+    bindings: Vec<(String, crate::lockscript::InstanceConst)>,
     line: u32,
 }
 
@@ -365,6 +396,18 @@ struct FuncRt {
     inline: bool,
     params: Vec<(String, ValueTy)>,
     ret_ty: Option<ValueTy>,
+    /// M2-core sidebands (plan §8.2/D-S20): the struct names behind the
+    /// wire types (value form → Bytes, reference form → Compo), parallel
+    /// to `params` / `ret_ty`.
+    param_structs: Vec<Option<vm::ir::StructRefShape>>,
+    ret_struct: Option<vm::ir::StructRefShape>,
+    param_containers: Vec<Option<vm::ir::ContainerTypeShape>>,
+    ret_container: Option<vm::ir::ContainerTypeShape>,
+    /// CHANGES C7: the EXPANDED body tokens — the segment expansion pass
+    /// (parse.rs) ran the section's macro table over them and applied the
+    /// uniform `rewrite_asserts` pass before this struct ever leaves the
+    /// parser. Every consumer (role scans, splice records, compiles) sees
+    /// the expanded, assert-rewritten stream.
     body_tokens: Vec<Token>,
     body_spans: Vec<TokenSpan>,
     line: u32,
@@ -390,6 +433,10 @@ impl FuncRt {
                 .map(|(n, t)| (n.clone(), Some(*t)))
                 .collect(),
             ret_ty: self.ret_ty,
+            ret_struct: self.ret_struct.clone(),
+            param_structs: self.param_structs.clone(),
+            ret_container: self.ret_container.clone(),
+            param_containers: self.param_containers.clone(),
             is_inline: self.inline,
             tokens,
             spans,
@@ -425,10 +472,46 @@ enum StepRt {
 /// `define` macros are collected after include without occupying rows.
 /// Call slot indexes are determined when a compile unit projects this table
 /// (`compose.rs` / `resolve.rs`), never at declaration time.
+/// One field type of a section `struct` declaration, as written (plan
+/// §8.6.5). The parse layer records the SHAPE; the nominal struct identity
+/// (schema table, `Point` vs `ref Point` forms) is M2-core wiring:
+/// TODO(M2-core): resolve `Named`/`RefNamed` against the segment's struct
+/// registry (`scan_unit_structs`), enforce D-S7 field legality (no
+/// container/`ref`/tuple fields) at the same point — the parse layer
+/// accepts the spellings generically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SectionFieldTy {
+    /// A scalar/wire keyword spelling (`u64`, `bytes`, `list`, ..).
+    Scalar(ValueTy),
+    /// A value-form struct name (identifier-shaped; §7.3.1 raw escapes
+    /// included) — wire base `bytes` (plan §8.2/D-S1).
+    Named(String),
+    /// The reference-form `ref <Name>` type — wire base `list`
+    /// (`ValueTy::Compo`).
+    RefNamed(String),
+}
+
+/// One parsed `struct Name { field: type, .. }` declaration of a debug
+/// section (plan §8.6.5), in declaration order. M2-core wiring consumed:
+/// [`SectionRt::struct_env_for`] resolves the whole section table (value
+/// form; a `ref <Name>` field is a directed error — the reference form is
+/// the successor phase) and feeds the unit projections' compile state
+/// (alongside `consts` in `resolve.rs::compile_maincall_template`
+/// / `compose.rs`) so section function bodies can construct and decode the
+/// struct.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SectionStructRt {
+    pub(crate) name: String,
+    pub(crate) fields: Vec<(String, SectionFieldTy)>,
+    pub(crate) line: u32,
+}
+
 pub(crate) struct SectionRt {
     name: String,
     /// File label for diagnostics (the section's own origin path).
     file_label: String,
+    /// `struct Name { .. }` declarations (plan §8.6.5) in source order.
+    structs: Vec<SectionStructRt>,
     /// `account` declarations in source order. `pass = None` marks a bare
     /// import (`account X`, REFACTOR-LIST §5.1) — the world-layer identity
     /// under that name; `Some` is the RHS declaration/override form.
@@ -442,10 +525,14 @@ pub(crate) struct SectionRt {
     consts: Vec<ConstRt>,
     functions: Vec<FuncRt>,
     /// Test-domain `define` macro declarations (REFACTOR-LIST §0.3 decision 2),
-    /// in declaration order. One namespace with everything else; the table
-    /// rides body compilation (`compile_call_body_unit_with_macros`) — the
-    /// driver's scans stay source-token based by design (known boundary:
-    /// macro-expanded call points get no static protection).
+    /// in declaration order. One namespace with everything else. CHANGES C7:
+    /// the table rode body compilation until C7 — now the parse layer
+    /// expands every function body ONCE through it (before compose.rs's
+    /// role scan, reserved-name set = the whole section), and the compile
+    /// paths carry no macro table (`compile_body_with_macros` keeps
+    /// expansion for the contract domain). The former known boundary
+    /// ("macro-expanded call points get no static protection") is retired:
+    /// the scans see the expanded tokens.
     macros: Vec<MacroDef>,
     /// Declaration lines of `macros` (parallel, for namespace diagnostics).
     macro_lines: Vec<u32>,
@@ -457,6 +544,115 @@ pub(crate) struct SectionRt {
     body_line_off: u32,
     files: Vec<String>,
     file_lines: Vec<Vec<String>>,
+}
+
+impl SectionRt {
+    /// M2-core (plan §8.2 value form): this section's struct table as the
+    /// compile [`StructEnv`] for one function — the resolved schemas plus
+    /// the function's param/return struct shapes as the L1 sideband (the
+    /// names `parse_struct_field_ty` / the signature parser recorded behind
+    /// the wire types). Framed entry guards stay off: the unit projections
+    /// are test-driver entries (the driver enumerates callers and supplies
+    /// the argv bytes); the always-on on-chain framing lives on the contract
+    /// side (`parse_function` / the abstract hook arm).
+    /// The section's struct declarations lowered to the resolver's wire
+    /// form (G-13: extracted so the advisory pass below shares it — the
+    /// exact same table [`Self::struct_env_for`] resolves).
+    fn struct_decls(&self) -> Result<Vec<(String, Vec<vm::ir::StructField>)>, String> {
+        let mut decls: Vec<(String, Vec<vm::ir::StructField>)> =
+            Vec::with_capacity(self.structs.len());
+        for s in &self.structs {
+            let mut fields = Vec::with_capacity(s.fields.len());
+            for (fname, ty) in &s.fields {
+                fields.push(vm::ir::StructField {
+                    name: fname.clone(),
+                    ty: match ty {
+                        SectionFieldTy::Scalar(vt) => vm::ir::StructFieldTy::Scalar(*vt),
+                        SectionFieldTy::Named(n) => vm::ir::StructFieldTy::Nested(n.clone()),
+                        SectionFieldTy::RefNamed(n) => {
+                            return Err(format!(
+                                "{}:{}: struct '{}': field '{}': reference-form struct \
+                                 types (ref {}) cannot be nested as struct fields \
+                                 (plan §8.3 D-S7 / §9.7)",
+                                self.file_label, s.line, s.name, fname, n
+                            ));
+                        }
+                    },
+                });
+            }
+            decls.push((s.name.clone(), fields));
+        }
+        Ok(decls)
+    }
+
+    /// G-13 (CHANGES: test-track warning parity with the build path): the
+    /// struct-schema advisories for this section's table — the varlen
+    /// fixed-head-over-envelope advisory included (`head > 255`, CHANGES
+    /// C1/D2-a note). The main compile path surfaces these through
+    /// `ParseState::warnings` (`resolve_struct_group_with_warnings` in
+    /// parse_top); the test track used to drop them because this side
+    /// table resolved through the no-warning wrapper. Advisory-only: a
+    /// resolution failure yields no warnings here (the compile error
+    /// surfaces unchanged from [`Self::struct_env_for`]).
+    pub(crate) fn struct_warnings(&self) -> Vec<String> {
+        let Ok(decls) = self.struct_decls() else {
+            return Vec::new();
+        };
+        if decls.is_empty() {
+            return Vec::new();
+        }
+        match vm::ir::struct_schema::resolve_struct_group_with_warnings(&decls, &HashMap::new()) {
+            Ok((_, warnings)) => warnings,
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub(crate) fn struct_env_for(
+        &self,
+        param_structs: &[Option<vm::ir::StructRefShape>],
+        ret_struct: &Option<vm::ir::StructRefShape>,
+        param_containers: &[Option<vm::ir::ContainerTypeShape>],
+        ret_container: &Option<vm::ir::ContainerTypeShape>,
+    ) -> Result<StructEnv, String> {
+        let decls = self.struct_decls()?;
+        // The group resolver carries D-S7/D-S8 (recursion, varlen nesting,
+        // container fields, dup names — the parse layer validated shape
+        // basics only) and forward references within the section table.
+        let schemas = vm::ir::struct_schema::resolve_struct_group(&decls, &HashMap::new())
+            .map_err(|e| format!("{}: {}", self.file_label, e))?;
+        let mut env = StructEnv::default();
+        env.schemas = schemas;
+        let nargs = param_structs.len().max(param_containers.len());
+        for i in 0..nargs {
+            let shape = param_structs.get(i).and_then(|s| s.as_ref());
+            let cshape = param_containers.get(i).and_then(|c| c.as_ref());
+            let l1 = if let Some(s) = shape {
+                match env.schemas.get(s.name()) {
+                    Some(schema) => s.to_l1(schema.clone()),
+                    None => vm::ir::L1Ty::Unknown,
+                }
+            } else if let Some(c) = cshape {
+                c.resolve_l1(|n| env.schemas.get(n).cloned())
+                    .unwrap_or(vm::ir::L1Ty::Unknown)
+            } else {
+                vm::ir::L1Ty::Unknown
+            };
+            env.param_l1.push(l1);
+        }
+        env.ret_l1 = ret_struct
+            .as_ref()
+            .and_then(|s| {
+                env.schemas
+                    .get(s.name())
+                    .map(|schema| s.to_l1(schema.clone()))
+            })
+            .or_else(|| {
+                ret_container
+                    .as_ref()
+                    .and_then(|c| c.resolve_l1(|n| env.schemas.get(n).cloned()))
+            });
+        Ok(env)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -515,6 +711,11 @@ pub struct PreparedDeploy {
     /// Compiled source-file path (`None` when loaded from `.code`); when the failure report builds the sourcemap
     /// it collects function names directly by this path (covering aliased `deploy Alias = Other.fitsh`).
     pub source_path: Option<PathBuf>,
+    /// C9 wire-B (plan task 10): the effective binding table this unit
+    /// compiled with (the folded chain with the deploy braces on top —
+    /// `merge_bindings`). A later `test.update` of this name reuses the
+    /// recorded bindings ("the bindings recorded for contract-upgrade reuse").
+    pub bindings: Vec<(String, vm::fitshc::ConstOverride)>,
     pub line: u32,
 }
 
@@ -610,6 +811,12 @@ pub struct PreparedSection {
     /// already the third level's answer.
     pub default_by: String,
     pub lints: Vec<LintReport>,
+    /// G-13 (CHANGES: test-track warning parity with the build path): this
+    /// section's struct-schema advisories ([`SectionRt::struct_warnings`]).
+    /// Presented as `Warning:` lines (the build path's line shape) next to
+    /// the per-section lints; advisory-only — never fails the run, never
+    /// enters the lock format or any bytecode.
+    pub warnings: Vec<String>,
     /// F8.11: the entry file's own contract names. A deploy statement whose
     /// name matches one of these (and carries no explicit source stem)
     /// deploys the ENTRY FILE itself — the retired track's same-file deploy
@@ -620,6 +827,11 @@ pub struct PreparedSection {
     /// the same receipt options as the run itself.
     pub assert_lines: bool,
     pub require_as_assert: bool,
+    /// CHANGES C4 / C7: the run's guard level. The runtime `test.deploy` /
+    /// `test.update` compiles share it (same law as the flags above — the
+    /// deployed bytes must match what the prepare-phase compiles and the
+    /// lock header's `guard L<N>` claim).
+    pub guard_level: vm::lang::syntax::GuardLevel,
     /// Instantiated lockscripts keyed by scriptmh address.
     pub lockscripts: std::collections::HashMap<Address, vm::fitshc::CompiledLockscript>,
     /// GP-B1 T8 ②: this section's deployed contracts' kernel image ids
@@ -700,6 +912,9 @@ pub(crate) struct PreludeCtx {
     /// WP5 (C-2): compile deployed contracts with `--assert-lines`.
     assert_lines: bool,
     require_as_assert: bool,
+    /// CHANGES C4 / C7: the run's guard level — every compile this planner
+    /// runs (deploy backfills) carries it.
+    guard_level: vm::lang::syntax::GuardLevel,
     src_map: BTreeMap<String, PathBuf>,
     /// fitsh.toml `[addr]` — used only when Names has no deploy for the name.
     addr_fallback: BTreeMap<String, Address>,

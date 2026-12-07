@@ -49,7 +49,7 @@ debug sec {
     lib main = 255
     lib test = 254
     account alice = "backend-alice"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function tx() {
         var v = Counter.doubler(5)
@@ -59,7 +59,7 @@ debug sec {
     function driver() {
         test.by(alice); test.gas(99)
         var r = main.tx()
-        assert r[0]
+        assert r["ok"]
     }
 }
 "#;
@@ -213,6 +213,7 @@ fn driver_run_matches_the_hand_built_redirect_pins() {
         prune: false,
         assert_lines: false,
         require_as_assert: false,
+        guard_level: vm::lang::syntax::GuardLevel::L2,
         verbose: false,
     };
     let report = run_test_file(&PathBuf::from(&prepared.file), opts);

@@ -38,6 +38,7 @@ fn compile_with_switch(src: &str, assert_lines: bool) -> Vec<u8> {
         Vec::new(),
         assert_lines,
         false,
+        &Default::default(),
     )
     .expect("body compiles");
     match compiled {
@@ -177,6 +178,7 @@ fn assert_lines_on_without_source_spans_is_a_loud_error() {
         Vec::new(),
         true,
         false,
+        &Default::default(),
     );
     let err = match result {
         Ok(_) => panic!("assert-lines without spans must fail"),

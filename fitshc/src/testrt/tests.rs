@@ -15,7 +15,7 @@ use crate::testrt_front;
 use crate::testrt_front::PreparedSection;
 
 use super::backend::{burn_prologue, entry_base_id, parse_selectors, run_root};
-use super::dispatch::{pack_tuple, tuple_items};
+use super::dispatch::{pack_tuple, receipt_map_items};
 use super::hooks::HookSigns;
 
 use super::*;
@@ -97,6 +97,10 @@ contract Counter {
     /// Prepare a fixture and run ONE root through the full backend path
     /// (prelude deploys on the base state, per-root fork, TestRtHost,
     /// vm::main_call). Returns the raw outcome pieces.
+    /// alice-only state for the C7 fixtures (the shared STATE carries bob).
+    const ALICE_STATE: &str = r#"{ "height": 100000, "author": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9",
+                 "balances": { "alice": { "hac": "10:248" } } }"#;
+
     fn run_one(
         dir: &Path,
         file_name: &str,
@@ -189,7 +193,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function tx_d(n: u64) {
         var v = Counter.doubler(n)
@@ -199,11 +203,11 @@ debug sec {
     function both() {
         test.by(alice); test.gas(99)
         var r = main.tx_d(5)
-        assert r[0]
+        assert r["ok"]
         var n = 5
         test.gas(99)
         var r2 = main.tx_d(n)
-        assert r2[0]
+        assert r2["ok"]
     }
 }
 "#;
@@ -247,7 +251,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function tx_d(n: u64) {
         var v = Counter.doubler(n)
@@ -257,14 +261,14 @@ debug sec {
     function const_call() {
         test.by(alice); test.gas(99)
         var r = main.tx_d(5)
-        assert r[0]
+        assert r["ok"]
     }
 
     function var_call() {
         test.by(alice); test.gas(99)
         var n = 5
         var r = main.tx_d(n)
-        assert r[0]
+        assert r["ok"]
     }
 }
 "#;
@@ -341,15 +345,19 @@ debug sec {
         let r = host
             .dispatch(&calc_func_sign("deploy"), Value::Bytes(b"Counter".to_vec()))
             .expect("deploy dispatch");
-        let items = match &r {
-            Value::Tuple(t) => t.to_vec(),
-            other => panic!("deploy receipt must be a tuple: {other:?}"),
-        };
-        assert_eq!(items.len(), 7, "six-tuple + address");
+        let items = receipt_map_items(&r).expect("deploy receipt must be the status map");
+        assert_eq!(items.len(), 6, "the six status keys");
         assert_eq!(items[0], Value::Bool(true), "deploy ok: {:?}", items[1]);
         assert!(
-            matches!(items[6], Value::Address(_)),
-            "new address reported"
+            matches!(
+                r.compo_ref()
+                    .unwrap_or_else(|e| panic!("map ref: {e:?}"))
+                    .map_ref()
+                    .unwrap_or_else(|e| panic!("map: {e:?}"))
+                    .get(b"address".as_slice()),
+                Some(Value::Address(_)),
+            ),
+            "new address reported under the address key"
         );
         assert_eq!(host.segments.len(), 1, "deploy occupies one segment");
         assert!(
@@ -420,15 +428,15 @@ debug sec {
     account alice = "backend-alice"
     account bob = "backend-bob"
 
-    deploy LibC = { src: "LibC", by: alice, gas: 60 }
-    deploy BaseA = { src: "BaseA", by: alice, gas: 60 }
-    deploy BaseB = { src: "BaseB", by: alice, gas: 60 }
-    deploy Shell = { src: "Shell", by: alice, gas: 60, construct: 0x0000000000000005 }
+    deploy LibC = { src: "LibC", by: alice, gas_max: 60 }
+    deploy BaseA = { src: "BaseA", by: alice, gas_max: 60 }
+    deploy BaseB = { src: "BaseB", by: alice, gas_max: 60 }
+    deploy Shell = { src: "Shell", by: alice, gas_max: 60, construct: 0x0000000000000005 }
 
     function rt_deploy() {
         test.by(alice); test.gas(60)
         var r = test.deploy("Shell", 0x0000000000000005)
-        assert r[0] == true
+        assert r["ok"] == true
     }
 }
 "#;
@@ -477,10 +485,7 @@ debug sec {
         let r = host
             .dispatch(&calc_func_sign("deploy"), Value::Bytes(b"Shell".to_vec()))
             .expect("deploy dispatch");
-        let items = match &r {
-            Value::Tuple(t) => t.to_vec(),
-            other => panic!("deploy receipt must be a tuple: {other:?}"),
-        };
+        let items = receipt_map_items(&r).expect("deploy receipt must be the status map");
         assert_eq!(
             items[0],
             Value::Bool(true),
@@ -493,14 +498,21 @@ debug sec {
         // prelude shell's address.
         let alice = Address::from(*sec.names.accounts["alice"].address());
         let expected = vm::ContractAddress::calculate(&alice, &field::Uint4::from(5u32)).to_addr();
+        let addr = r
+            .compo_ref()
+            .unwrap_or_else(|e| panic!("map ref: {e:?}"))
+            .map_ref()
+            .unwrap_or_else(|e| panic!("map: {e:?}"))
+            .get(b"address".as_slice())
+            .cloned();
         assert_eq!(
-            items[6],
-            Value::Address(expected),
+            addr,
+            Some(Value::Address(expected)),
             "continued nonce address"
         );
         assert_ne!(
-            items[6],
-            Value::Address(sec.names.contracts["Shell"]),
+            addr,
+            Some(Value::Address(sec.names.contracts["Shell"])),
             "distinct from the prelude shell's address"
         );
         // DEF-TESTRT-2: the deploy segment records the execution height —
@@ -531,7 +543,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function cheat_asset() {
         test.set_asset(Counter, 1029, unit_to_hac(248, 100))
@@ -647,15 +659,21 @@ contract Reverter {
         host.dispatch(&calc_func_sign("deploy"), argv)
     }
 
-    /// The deploy receipt's address item (the six-tuple's last element).
+    /// The deploy receipt's address (the map's `address` key — C7).
     fn def4_receipt_addr(r: &Result<Value, sys::Error>) -> Address {
         let v = r
             .as_ref()
             .unwrap_or_else(|e| panic!("deploy dispatch: {e}"));
-        let items = tuple_items(v).unwrap_or_else(|| panic!("receipt must be a tuple: {v:?}"));
-        match items.last() {
+        let compo = v
+            .compo_ref()
+            .unwrap_or_else(|e| panic!("receipt must be a map: {e:?}"));
+        match compo
+            .map_ref()
+            .unwrap_or_else(|e| panic!("map ref: {e:?}"))
+            .get(b"address".as_slice())
+        {
             Some(Value::Address(a)) => *a,
-            other => panic!("receipt must end with the address: {other:?}"),
+            other => panic!("receipt must carry the address key: {other:?}"),
         }
     }
 
@@ -674,20 +692,20 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function first() {
         test.by(alice); test.gas(99)
         var r = test.deploy("Counter", 0x)
-        assert r[0]
+        assert r["ok"]
         var r2 = test.deploy("Counter", 0x)
-        assert r2[0]
+        assert r2["ok"]
     }
 
     function second() {
         test.by(alice); test.gas(99)
         var r = test.deploy("Counter", 0x)
-        assert r[0]
+        assert r["ok"]
     }
 }
 "#;
@@ -775,7 +793,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function tx_d() {
         var v = Counter.doubler(5)
@@ -785,13 +803,13 @@ debug sec {
     function plain() {
         test.by(alice); test.gas(99)
         var v = main.tx_d()
-        assert v[0]
+        assert v["ok"]
     }
 
     function deploys() {
         test.by(alice); test.gas(99)
         var r = test.deploy("Counter", 0x)
-        assert r[0]
+        assert r["ok"]
     }
 }
 "#;
@@ -812,6 +830,7 @@ debug sec {
             prune: false,
             assert_lines: false,
             require_as_assert: false,
+            guard_level: vm::lang::syntax::GuardLevel::L2,
             verbose: false,
             cli: Default::default(),
         };
@@ -878,14 +897,14 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function reverts_then_continues() {
         test.by(alice); test.gas(99)
         var r = test.deploy("Reverter", 0x1234)
-        assert r[0] == false
+        assert r["ok"] == false
         var r2 = test.deploy("Counter", 0x)
-        assert r2[0]
+        assert r2["ok"]
     }
 }
 "#;
@@ -929,7 +948,7 @@ debug sec {
         let r1 = host
             .dispatch(&calc_func_sign("deploy"), argv)
             .expect("reverter dispatch");
-        let items = tuple_items(&r1).unwrap();
+        let items = receipt_map_items(&r1).unwrap();
         assert_eq!(
             items[0],
             Value::Bool(false),
@@ -964,16 +983,16 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
-    deploy Mirror = { by: bob, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
+    deploy Mirror = { by: bob, gas_max: 99 }
 
     function both_deployers() {
         test.by(alice); test.gas(99)
         var r = test.deploy("Counter", 0x)
-        assert r[0]
+        assert r["ok"]
         test.by(bob); test.gas(99)
         var r2 = test.deploy("Mirror", 0x)
-        assert r2[0]
+        assert r2["ok"]
     }
 }
 "#;
@@ -1049,14 +1068,14 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function branchy() {
         test.by(alice); test.gas(99)
         if alice == alice {
             var r = test.deploy("Counter", 0x)
-            assert r[0]
-            var v = test.view(r[6], "doubler", 5)
+            assert r["ok"]
+            var v = test.view(r["address"], "doubler", 5)
             assert v == 13
         }
     }
@@ -1067,8 +1086,8 @@ debug sec {
         while last < 2 {
             last = last + 1
             var r = test.deploy("Counter", 0x)
-            assert r[0]
-            var v = test.view(r[6], "doubler", 5)
+            assert r["ok"]
+            var v = test.view(r["address"], "doubler", 5)
             assert v == 13
         }
     }
@@ -1121,14 +1140,14 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     define NEW_COUNTER_CHECK() {
         test.by(alice); test.gas(99)
         var r = test.deploy("Counter", 0x)
-        assert r[0]
-        assert r[6] != Counter
-        var v = test.view(r[6], "doubler", 5)
+        assert r["ok"]
+        assert r["address"] != Counter
+        var v = test.view(r["address"], "doubler", 5)
         assert v == 13
     }
 
@@ -1138,9 +1157,9 @@ debug sec {
 
     function inline_site() {
         var r = helper_deploy()
-        assert r[0]
-        assert r[6] != Counter
-        var v = test.view(r[6], "doubler", 5)
+        assert r["ok"]
+        assert r["address"] != Counter
+        var v = test.view(r["address"], "doubler", 5)
         assert v == 13
     }
 
@@ -1190,7 +1209,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     define FUND() {
         test.set_hac(bob, zhu_to_hac(10000000000))
@@ -1207,7 +1226,7 @@ debug sec {
         test.by(bob)
         test.gas(99)
         var r = main.tx_d()
-        assert r[0]
+        assert r["ok"]
     }
 
     function read_root() {
@@ -1265,7 +1284,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function tx_d() {
         var v = Counter.doubler(5)
@@ -1273,16 +1292,16 @@ debug sec {
     }
 
     function write_root() {
-        test.set_hac(alice, 1000:248)
-        test.set_hac(bob, 100:248)
+        test.set_hac(alice, 1000hac)
+        test.set_hac(bob, 100hac)
         test.set_sat(bob, 200000)
-        test.set_asset(bob, 36, 5:240)
-        test.fee(1:248)
+        test.set_asset(bob, 36, 5zhu)
+        test.fee(1mei)
         test.by(alice)
         test.gas(99)
-        test.attach_transfer(bob, 7:240)
+        test.attach_transfer(bob, 7zhu)
         var r = main.tx_d()
-        assert r[0]
+        assert r["ok"]
     }
 }
 "#;
@@ -1292,7 +1311,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function tx_d() {
         var v = Counter.doubler(5)
@@ -1309,7 +1328,7 @@ debug sec {
         test.gas(99)
         test.attach_transfer(bob, zhu_to_hac(7))
         var r = main.tx_d()
-        assert r[0]
+        assert r["ok"]
     }
 }
 "#;
@@ -1351,7 +1370,7 @@ debug sec {
     /// generic (T7 C1 stance). The retired text form (`"100:248"`) keeps
     /// failing through the bytes-decode arm (a string IS bytes); a
     /// non-bytes non-integer (bool) hits the `_` arm, which now names
-    /// both accepted spellings (Amount bytes and the `N:unit` literal's
+    /// both accepted spellings (Amount bytes and the `Nhac` literal /
     /// zhu integer).
     #[test]
     fn amount_slot_error_names_bytes_and_the_literal_form() {
@@ -1403,7 +1422,7 @@ debug sec {
             "generic shape error naming both forms expected, got: {err2}"
         );
         assert!(
-            err2.contains("N:unit amount literal"),
+            err2.contains("Nhac amount literal"),
             "the literal spelling is named: {err2}"
         );
     }
@@ -1422,8 +1441,8 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
-    deploy Mirror = { src: "Counter", by: bob, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
+    deploy Mirror = { src: "Counter", by: bob, gas_max: 99 }
 
     function clock() {
         assert test.height() == 99999
@@ -1466,7 +1485,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function tx_d() {
         var v = Counter.doubler(5)
@@ -1476,12 +1495,12 @@ debug sec {
     function mods() {
         test.by(bob); test.gas(99)
         var r = main.tx_d()
-        assert r[0]
+        assert r["ok"]
         var r2 = main.tx_d()
-        assert r2[0]
+        assert r2["ok"]
         test.new_tx()
         var r3 = main.tx_d()
-        assert r3[0]
+        assert r3["ok"]
     }
 }
 "#;
@@ -1533,7 +1552,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function tx_d() {
         var v = Counter.doubler(5)
@@ -1543,14 +1562,14 @@ debug sec {
     function adv() {
         test.by(alice); test.gas(99)
         var r = main.tx_d()
-        assert r[0]
+        assert r["ok"]
         test.by(bob)
         test.advance(2)
         // §1.B: advance READ the draft by (bob coined the blocks) and the
         // draft survives — the next submit inherits bob, not the default.
         test.gas(99)
         var r2 = main.tx_d()
-        assert r2[0]
+        assert r2["ok"]
     }
 }
 "#;
@@ -1596,7 +1615,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function tx_d() {
         var v = Counter.doubler(1)
@@ -1616,7 +1635,7 @@ debug sec {
         assert test.balance_diamonds(bob) == ["WTYUIA", "MEKBSZ"]
         test.by(alice); test.gas(99)
         var r = main.tx_d()
-        assert r[0]
+        assert r["ok"]
         assert test.height() == 100000
     }
 }
@@ -1684,6 +1703,7 @@ debug sec {
                 prune: false,
                 assert_lines: false,
                 require_as_assert: false,
+                guard_level: vm::lang::syntax::GuardLevel::L2,
                 verbose: false,
                 cli: Default::default(),
             },
@@ -1713,7 +1733,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function storage_only() {
         test.set_storage(Counter, 0x0102, 0x0304)
@@ -1752,7 +1772,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function reader() {
         test.set_storage(Counter, 0x0102, 0x0304)
@@ -1803,7 +1823,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function reader() {
         test.set_storage(Counter, 0x0203, 0x0405)
@@ -1840,7 +1860,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function reader() {
         test.storage(Counter, 5)
@@ -1867,7 +1887,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function reader() {
         test.storage(alice, 0x0102)
@@ -1902,7 +1922,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function viewer() {
         assert test.height() == 99999
@@ -1937,7 +1957,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function viewer() {
         var a = test.view(Counter, "quad", 5)
@@ -1972,7 +1992,7 @@ debug sec {{
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = {{ by: alice, gas: 99 }}
+    deploy Counter = {{ by: alice, gas_max: 99 }}
 
     function viewer() {{
         var a = test.view_raw(Counter, 0x{sel}, 5)
@@ -2004,7 +2024,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function viewer() {
         var a = test.view_raw(Counter, 0x0102, 5)
@@ -2043,7 +2063,7 @@ debug sec {
 
 contract Logger {
     function external emit(n: u64) -> u64 {
-        log('emit', n)
+        log("emit", n)
         return n + 100
     }
 }
@@ -2056,7 +2076,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Logger = { by: alice, gas: 99 }
+    deploy Logger = { by: alice, gas_max: 99 }
 
     function mc_emit(n: u64) {
         Logger.emit(n)
@@ -2066,16 +2086,16 @@ debug sec {
         test.by(alice)
         test.gas(99)
         var r1 = main.mc_emit(1)
-        assert r1[0]
+        assert r1["ok"]
         test.gas(99)
         var r2 = main.mc_emit(2)
-        assert r2[0]
+        assert r2["ok"]
         // r1's logs only: the emit(2) log of r2 must NOT satisfy it.
-        test.expect_log(r1[0], r1[1], r1[2], r1[3], r1[4], r1[5], Logger, "emit", 1)
+        test.expect_log(r1["ok"], r1["error"], r1["code"], r1["gas_compute"], r1["gas_resource"], r1["gas_storage"], Logger, "emit", 1)
         // r2's logs only: emit(1) is absent in r2.
-        test.expect_log(r2[0], r2[1], r2[2], r2[3], r2[4], r2[5], Logger, "emit", 2)
+        test.expect_log(r2["ok"], r2["error"], r2["code"], r2["gas_compute"], r2["gas_resource"], r2["gas_storage"], Logger, "emit", 2)
         // Cross-scope miss: r2 never emitted 1.
-        test.expect_log(r2[0], r2[1], r2[2], r2[3], r2[4], r2[5], Logger, "emit", 1)
+        test.expect_log(r2["ok"], r2["error"], r2["code"], r2["gas_compute"], r2["gas_resource"], r2["gas_storage"], Logger, "emit", 1)
     }
 }
 "#;
@@ -2116,7 +2136,7 @@ debug sec {
 
 contract Logger {
     function external emit(n: u64) -> u64 {
-        log('emit', n)
+        log("emit", n)
         return n + 100
     }
 }
@@ -2135,7 +2155,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Logger = { by: alice, gas: 99 }
+    deploy Logger = { by: alice, gas_max: 99 }
 
     function mc_emit(n: u64) {
         Logger.emit(n)
@@ -2145,18 +2165,18 @@ debug sec {
         test.by(alice)
         test.gas(99)
         var ra = main.mc_emit(11)
-        assert ra[0]
+        assert ra["ok"]
         test.gas(99)
         var rb = main.mc_emit(11)
-        assert rb[0]
+        assert rb["ok"]
         // The by-value lookup takes the last equal receipt (rb) — its log
         // set is identical here, so the scoped assert passes.
-        test.expect_log(rb[0], rb[1], rb[2], rb[3], rb[4], rb[5], Logger, "emit", 11)
+        test.expect_log(rb["ok"], rb["error"], rb["code"], rb["gas_compute"], rb["gas_resource"], rb["gas_storage"], Logger, "emit", 11)
         // The whole-tuple form of the SAME receipt: by-value again, no
         // patterns — "this receipt produced at least one log".
         test.expect_log(rb)
         // A receipt-shaped tuple never submitted in this root.
-        var fake = tuple(false, 0x, nil, 0, 0, 0)
+        var fake = tuple { false, 0x, nil, 0, 0, 0 }
         test.expect_log(fake)
     }
 }
@@ -2191,7 +2211,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function tx_doubler(n: u64) {
         Counter.doubler(n)
@@ -2204,7 +2224,7 @@ debug sec {
         test.gas(60)
         test.fee(zhu_to_hac(100))
         var r = main.tx_doubler(5)
-        assert r[0] == false
+        assert r["ok"] == false
         // Draft-discard: the failed submit left no balance movement.
         assert test.balance_hac(alice) == zhu_to_hac(5)
     }
@@ -2241,7 +2261,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function fee_text() {
         test.fee("1:248")
@@ -2289,7 +2309,7 @@ debug sec {
     }
 
     function root_via_helper() {
-        var out = probe(1)
+        var out = probe(1u64)
     }
 }
 "#;
@@ -2326,6 +2346,114 @@ debug sec {
         );
     }
 
+    /// C7: an assert inside a MACRO body rewrites on the EXPANDED body —
+    /// the substituted tokens inherit the invocation site's span, so the
+    /// require carries the INVOCATION line and the assert-line mapping
+    /// resolves to the invocation text (`macro bump(base)`), not the
+    /// define-body line.
+    #[test]
+    fn macro_body_assert_reports_the_invocation_site() {
+        let dir = scratch_dir("c7macroassert");
+        let src = r#"pragma fitsh 1.0.0
+debug sec {
+    lib main = 255
+    lib test = 254
+    account alice = "c7-alice"
+
+    define bump($v) {
+        var out = $v + 1
+        assert out == 8
+    }
+
+    function root_macro_assert() {
+        test.gas(99)
+        var base = 6u64
+        macro bump(base)
+    }
+}
+"#;
+        let ran = run_one(
+            &dir,
+            "c7macroassert.test.fitsh",
+            src,
+            ALICE_STATE,
+            "root_macro_assert",
+            GuardConfig::default(),
+        );
+        let raw = ran
+            .result
+            .expect_err("the failing macro-body assert must fail the root");
+        // The invocation (`macro bump(base)`) sits on file line 15 (the
+        // define body's assert is line 9 — the OLD carrier-grammar rewrite
+        // reported 9; the expanded-body rewrite reports the call site 15).
+        assert!(
+            raw.contains("require failed: 15"),
+            "raw receipt must carry the INVOCATION line, got: {raw}"
+        );
+        // The invocation line is in the mapping table with the invocation
+        // text (the expanded body's assert lands on the call site).
+        let site = ran
+            .assert_lines
+            .get(&15)
+            .expect("assert lines must cover the invocation line");
+        assert!(
+            site.text.contains("macro bump(base)"),
+            "the mapped site text is the invocation line: {:?}",
+            site.text
+        );
+        let report = crate::runner::render_receipt_error(&raw, &ran.assert_lines, &ran.file);
+        assert!(
+            report.ends_with(":15: assert failed: macro bump(base)"),
+            "report must attribute the invocation site, got: {report}"
+        );
+    }
+
+    /// C7: the receipt MAP end to end — a root reads all six status keys of
+    /// a submit receipt and the deploy receipt's `address` key (seven keys
+    /// total on a deploy).
+    #[test]
+    fn receipt_map_keys_end_to_end() {
+        let dir = scratch_dir("c7mapreceipt");
+        std::fs::write(dir.join("MapCounter.fitsh"), COUNTER).unwrap();
+        let src = r#"pragma fitsh 1.0.0
+debug sec {
+    lib main = 255
+    lib test = 254
+    account alice = "c7-map-alice"
+
+    function mc_touch() {
+        var v = 1
+    }
+
+    function root_map_keys() {
+        test.gas(99)
+        var r = main.mc_touch()
+        assert r["ok"] == true
+        assert r["error"] == ""
+        assert r["code"] is nil
+        assert r["gas_compute"] is u64
+        assert r["gas_resource"] is u64
+        assert r["gas_storage"] is u64
+        var d = test.deploy("MapCounter", 0x)
+        assert d["ok"] == true
+        assert d["address"] is address
+        var d2 = test.deploy("MapCounter", 0x)
+        assert d2["address"] != d["address"]
+    }
+}
+"#;
+        let ran = run_one(
+            &dir,
+            "c7map.test.fitsh",
+            &src,
+            ALICE_STATE,
+            "root_map_keys",
+            GuardConfig::default(),
+        );
+        ran.result
+            .unwrap_or_else(|e| panic!("map receipt keys root: {e}"));
+    }
+
     /// WP2 F2.8: an assert inside a section-level include fragment reports
     /// the FRAGMENT's path and the fragment's real line — the fragment's
     /// tokens carry merge-unique shifted lines (base + line - 1), so its
@@ -2344,7 +2472,7 @@ debug sec {
 }
 
 function root_inc() {
-    var out = probe(1)
+    var out = probe(1u64)
 }
 "#,
         )
@@ -2406,7 +2534,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function tx_d() {
         var v = Counter.doubler(5)
@@ -2420,15 +2548,15 @@ debug sec {
         test.message(0x4842443100)
         test.blob(0x0102030405060708090a)
         var r = main.tx_d()
-        assert r[0]
+        assert r["ok"]
         // §1.B: the draft persists — the second submit carries the same
         // envelope (addrlist law includes the signer again).
         var r2 = main.tx_d()
-        assert r2[0]
+        assert r2["ok"]
         test.new_tx()
         // Bare envelope: by defaults to alice, no signer, no message/blob.
         var r3 = main.tx_d()
-        assert r3[0]
+        assert r3["ok"]
     }
 }
 "#;
@@ -2532,7 +2660,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function tx_bad() {
         var v = Counter.doubler(5)
@@ -2543,7 +2671,7 @@ debug sec {
         test.set_hac(alice, zhu_to_hac(5))
         test.by(alice); test.gas(99)
         var r = main.tx_bad()
-        assert r[0] == false
+        assert r["ok"] == false
         // Draft-discard: the failed transaction left no fee, no nonce, no
         // state — alice keeps exactly the set balance.
         assert test.balance_hac(alice) == zhu_to_hac(5)
@@ -2602,7 +2730,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function tx_ok(n: u64) {
         var v = Counter.doubler(n)
@@ -2617,13 +2745,13 @@ debug sec {
     function root_pos() {
         test.by(alice); test.gas(99)
         var r = main.tx_ok(5)
-        assert r[0]
+        assert r["ok"]
     }
 
     function root_neg() {
         test.by(alice); test.gas(99)
         var r = main.tx_bad(5)
-        assert r[0] == false
+        assert r["ok"] == false
     }
 }
 "#;
@@ -2643,6 +2771,7 @@ debug sec {
             prune: false,
             assert_lines: false,
             require_as_assert: false,
+            guard_level: vm::lang::syntax::GuardLevel::L2,
             verbose: false,
             cli: Default::default(),
         };
@@ -2880,12 +3009,13 @@ debug sec {
 
     /// Slot routing: a main-call named advance submits correctly through
     /// main. — never caught by the test.advance hook first (the receipt
-    /// tuple's r[0] is assertable + the in-body assert ran + height not advanced).
+    /// map's `ok` key is assertable + the in-body assert ran + height not
+    /// advanced).
     #[test]
     fn r1_hook_named_maincall_submits_through_main_slot() {
         let ran = run_fixture_root("hook_named_maincall_submits");
         ran.result
-            .expect("root must pass (hook routing would fault on r[0])");
+            .expect("root must pass (hook routing would fault on the receipt read)");
         assert_eq!(
             ran.segments.len(),
             1,
@@ -3091,7 +3221,7 @@ debug sec {
     function root_anchor_by() {
         test.by(1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9)
         var r = main.touch()
-        assert r[0]
+        assert r["ok"]
     }
 }
 "#;
@@ -3110,14 +3240,12 @@ debug sec {
         );
     }
 
-    /// Decision 2 runtime: macro expansion inside a compiled main-call body
-    /// (positive), and the documented boundary — a main point hidden in a
-    /// macro body is invisible to the static scan, the main-slot dispatch
-    /// faults naturally at runtime (WP-R1 fixint: the hidden point is the
-    /// fixed name `main.ghost()`; the selector reverse-lookup miss is
-    /// the fault — the name is unrecoverable from the 4-byte selector).
+    /// Decision 2 runtime (C7): macro expansion at the SEGMENT level — the
+    /// root body AND the spliced inline helper both carry the expanded
+    /// tokens (the old compile-time expansion never reached spliced
+    /// bodies), so the positive root runs with macro calls in both shapes.
     #[test]
-    fn test_domain_macros_runtime_positive_and_boundary() {
+    fn test_domain_macros_runtime_positive_and_expanded_helpers() {
         let dir = scratch_dir("r4macro");
         let state = r#"{ "height": 100000, "author": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9",
                         "balances": { "alice": { "hac": "10:248" } } }"#;
@@ -3132,21 +3260,54 @@ debug sec {
         );
         ran.result
             .unwrap_or_else(|e| panic!("macro positive root: {e}"));
+    }
 
-        let ran = run_one(
-            &dir,
-            "macro.test.fitsh",
-            src,
-            state,
-            "root_macro_boundary",
-            GuardConfig::default(),
-        );
-        let err = ran
-            .result
-            .expect_err("hidden main point must fault at runtime");
+    /// C7 (the retired boundary): a main-call point hidden inside a macro
+    /// body expands BEFORE the role scan, so the unknown maincall is the
+    /// compile-time directed error — the old runtime selector-reverse-
+    /// lookup miss is unreachable.
+    #[test]
+    fn macro_hidden_main_point_is_a_compile_error() {
+        let dir = scratch_dir("r4macrohidden");
+        let entry = dir.join("macrohidden.test.fitsh");
+        std::fs::write(&entry, crate::testdata::MACRO_HIDDEN_MAIN_TEST).unwrap();
+        let err = match prepare_file(&entry, "{}") {
+            Ok(_) => panic!("hidden main point must be a compile error now"),
+            Err(e) => e,
+        };
         assert!(
-            err.contains("no maincall of this section matches selector"),
-            "boundary fault (main-slot reverse-lookup miss): {err}"
+            err.contains("main.ghost references no declared function"),
+            "directed role-scan error over the expanded body: {err}"
+        );
+    }
+
+    /// C7: a stray `macro f(..)` invocation with no `define f` is the same
+    /// directed expansion error, one stage earlier (parse, not compile).
+    #[test]
+    fn unknown_macro_is_a_directed_parse_error() {
+        let dir = scratch_dir("r4macrounknown");
+        let entry = dir.join("macrounknown.test.fitsh");
+        std::fs::write(
+            &entry,
+            r#"pragma fitsh 1.0.0
+debug sec {
+    lib main = 255
+    lib test = 254
+    account alice = "r4-alice-pass"
+    function root_unknown() {
+        macro nosuch()
+    }
+}
+"#,
+        )
+        .unwrap();
+        let err = match prepare_file(&entry, "{}") {
+            Ok(_) => panic!("unknown macro must fail prepare"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("unknown macro 'nosuch'"),
+            "directed expansion error: {err}"
         );
     }
 
@@ -3210,7 +3371,7 @@ debug sec {
 
     /// Entries 3.2/3.3 acceptance: the fused stems resolve through the
     /// `{stem}.fitsh` → `{stem}.code` fallback and the tuple slots hoist
-    /// consts (gas: GAS=99; construct: CT = 0x…01 ++ 0x02).
+    /// consts (gas_max: GAS=99; construct: CT = 0x…01 ++ 0x02).
     #[test]
     fn r35_fused_stems_and_const_hoisting_manifest() {
         let dir = scratch_dir("r35fused");
@@ -3285,7 +3446,7 @@ debug sec {
     lib test = 254
     account alice = "backend-alice"
     account bob = "backend-bob"
-    deploy Counter = { by: alice, gas: 999 }
+    deploy Counter = { by: alice, gas_max: 999 }
     function t() { }
 }
 "#;
@@ -3385,7 +3546,7 @@ debug sec {
     function root_control() {
         test.by(alice); test.gas(99)
         var r = main.tx_ok(5)
-        assert r[0]
+        assert r["ok"]
     }
 }
 "#;
@@ -3578,7 +3739,7 @@ debug callersec {
 
     function root_caller_default() {
         var r = main.touch3()
-        assert r[0]
+        assert r["ok"]
     }
 }
 "#;
@@ -3646,6 +3807,13 @@ debug callersec {
         // StateReadFailed(161) face is retired with the contract
         // projection).
         let dir = scratch_dir("t6direct");
+        // Deterministic fixture (baseline latent bug, 2026-12-05): this test
+        // was the only one that did NOT write Counter.fitsh into its scratch
+        // dir and silently relied on leftovers in the shared /tmp path —
+        // after an overnight tmp cleanup the deploy-resolution error fired
+        // before the target binding error and the test failed on a clean
+        // machine. Provide the contract like every sibling test does.
+        std::fs::write(dir.join("Counter.fitsh"), COUNTER).unwrap();
         let state = r#"{ "height": 100000, "author": "1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9",
                         "balances": { "alice": { "hac": "100:248" } }, "storage": {} }"#;
         let src = r#"pragma fitsh 1.0.0
@@ -3653,7 +3821,7 @@ debug sec {
     lib main = 255
     lib test = 254
     account alice = "backend-alice"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function direct_call() {
         var v = Counter.doubler(1)
@@ -3698,7 +3866,7 @@ debug sec {
 
     function misuse() {
         var r = main.touch()
-        assert !r[0]
+        assert !r["ok"]
     }
 }
 "#;
@@ -3728,7 +3896,7 @@ debug sec {
     lib main = 255
     lib test = 254
     account alice = "backend-alice"
-    deploy Counter = { by: alice, gas: 99 }
+    deploy Counter = { by: alice, gas_max: 99 }
 
     function mixed(n: u64) {
         var v = Counter.doubler(n)
@@ -3738,7 +3906,7 @@ debug sec {
     function caller() {
         test.by(alice); test.gas(99)
         var r = main.mixed(5)
-        assert r[0]
+        assert r["ok"]
     }
 }
 "#;
@@ -3791,7 +3959,7 @@ debug sec {
             "pragma fitsh 1.0.0\ncontract VConst {\n    const X: u64\n    function external get_x() -> u64 {\n        return X\n    }\n}\n",
         )
         .unwrap();
-        let src = "pragma fitsh 1.0.0\ndebug sec {\n    lib main = 255\n    lib test = 254\n\n    account alice = \"b2-const-alice\"\n\n    function tx_deploy() {\n        test.by(alice); test.gas(99)\n        var r = test.deploy(\"VConst\", 0x)\n        assert r[0]\n        var v = test.view(r[6], \"get_x\")\n        assert v == 42\n    }\n}\n";
+        let src = "pragma fitsh 1.0.0\ndebug sec {\n    lib main = 255\n    lib test = 254\n\n    account alice = \"b2-const-alice\"\n\n    function tx_deploy() {\n        test.by(alice); test.gas(99)\n        var r = test.deploy(\"VConst\", 0x)\n        assert r[\"ok\"]\n        var v = test.view(r[\"address\"], \"get_x\")\n        assert v == 42\n    }\n}\n";
         let state = "{\n  \"height\": 100000,\n  \"author\": \"1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9\",\n  \"const\": { \"X\": \"42\" },\n  \"balances\": { \"alice\": { \"hac\": \"100:248\" } }\n}";
         let ran = run_one(
             &dir,
@@ -3876,6 +4044,7 @@ debug pick {
             prune: false,
             assert_lines: false,
             require_as_assert: false,
+            guard_level: vm::lang::syntax::GuardLevel::L2,
             verbose: false,
             cli: Default::default(),
         }
@@ -4111,6 +4280,7 @@ mod t7_tests {
             prune: false,
             assert_lines: false,
             require_as_assert: false,
+            guard_level: vm::lang::syntax::GuardLevel::L2,
             verbose: false,
             cli: Default::default(),
         }
@@ -4542,6 +4712,7 @@ mod advance_guard_tests {
             prune: false,
             assert_lines: false,
             require_as_assert: false,
+            guard_level: vm::lang::syntax::GuardLevel::L2,
             verbose: false,
             cli: Default::default(),
         }
@@ -4708,6 +4879,7 @@ contract User {
             prune: false,
             assert_lines: false,
             require_as_assert: false,
+            guard_level: vm::lang::syntax::GuardLevel::L2,
             verbose: false,
             cli,
         }
@@ -4715,9 +4887,9 @@ contract User {
 
     /// Undeclared name + CLI `--addr` pin: the pin lands in the compiled
     /// contract AND NO fresh-counter nonce is consumed for the pinned name.
-    /// `r[0] == true` proves the chain link check passed — the backfilled
+    /// `r["ok"] == true` proves the chain link check passed — the backfilled
     /// address hosts a live contract (only possible via the pin, which points
-    /// at the prelude-deployed RealLib) — and `r[6] == nonce-2 address`
+    /// at the prelude-deployed RealLib) — and `r["address"] == nonce-2 address`
     /// proves the pinned name consumed NO fresh counter (RealLib took nonce 1,
     /// User takes nonce 2; an unpinned dep would push User to nonce 3).
     #[test]
@@ -4740,13 +4912,13 @@ debug sec {{
     lib main = 255
     lib test = 254
     account alice = "imp2-pin-alice"
-    deploy RealLib = {{ by: alice, gas: 60 }}
+    deploy RealLib = {{ by: alice, gas_max: 60 }}
 
     function pin_lands() {{
         test.by(alice); test.gas(60)
         var r = test.deploy("User", 0x)
-        assert r[0] == true
-        assert r[6] == {}
+        assert r["ok"] == true
+        assert r["address"] == {}
     }}
 }}
 "#,
@@ -4794,8 +4966,8 @@ debug sec {{
     function unpinned_uses_fresh_counter() {{
         test.by(alice); test.gas(60)
         var r = test.deploy("User", 0x)
-        assert r[0] == false
-        assert r[6] == {}
+        assert r["ok"] == false
+        assert r["address"] == {}
     }}
 }}
 "#,
@@ -4838,14 +5010,14 @@ debug sec {{
     lib main = 255
     lib test = 254
     account alice = "imp2-rt-alice"
-    deploy RealLib = {{ by: alice, gas: 60 }}
+    deploy RealLib = {{ by: alice, gas_max: 60 }}
 
     function rt_deploy_wins() {{
         test.by(alice); test.gas(60)
         var r1 = test.deploy("LibA", 0x)
-        assert r1[0] == true
-        assert r1[6] == {}
-        assert r1[6] != {}
+        assert r1["ok"] == true
+        assert r1["address"] == {}
+        assert r1["address"] != {}
     }}
 }}
 "#,
@@ -4963,6 +5135,8 @@ debug sec {
             None,
             false,
             false,
+            vm::lang::syntax::GuardLevel::L2,
+            Vec::new(),
             Vec::new(),
         )
     }
@@ -5172,6 +5346,7 @@ debug sec {
             prune: false,
             assert_lines: false,
             require_as_assert: false,
+            guard_level: vm::lang::syntax::GuardLevel::L2,
             verbose: false,
             cli: crate::testrt_front::RunOverrides {
                 addrs: Default::default(),
@@ -5245,6 +5420,7 @@ debug sec {
                 prune: false,
                 assert_lines: false,
                 require_as_assert: false,
+                guard_level: vm::lang::syntax::GuardLevel::L2,
                 verbose: false,
                 cli: Default::default(),
             }

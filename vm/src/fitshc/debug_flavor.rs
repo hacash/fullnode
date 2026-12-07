@@ -31,7 +31,7 @@
 use sys::{Ret, errf};
 
 use crate::Token::*;
-use crate::rt::{KwTy, Token, TokenSpan};
+use crate::rt::{KwTy, OpTy, Token, TokenSpan};
 
 /// Which artifact a compile produces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,9 +145,35 @@ fn at_item_boundary(t: Option<&Token>) -> bool {
             // on the fitshc path).
             | KwTy::Include,
         )) => true,
-        Some(Identifier(w)) => w == "define",
+        Some(Keyword(KwTy::Define)) => true,
         _ => false,
     }
+}
+
+/// Calling context of [`Stripper::scan_expr_end`] (plan R4 / §8.6.5). It
+/// decides what a depth-0 post-operand `{` means:
+///
+/// * [`ExprCtx::IfWhileHead`] — the scan is an if/while CONDITION head, so a
+///   depth-0 post-operand `{` is always the statement's block (`if x { ..
+///   }` with a bare-identifier condition included) and ends the condition;
+/// * [`ExprCtx::Statement`] — a plain statement, where a depth-0 `{` whose
+///   preceding token is an identifier is the struct composite literal
+///   (`var p = Point { x: 1 }`, `var q = ref Point { .. }` — plan D7/C:
+///   `composite := head "{" items "}"` with `head ∈ { StructName | "ref"
+///   StructName }`); any other depth-0 post-operand `{` still ends the
+///   statement (the enclosing if/while block).
+///
+/// This is the plan's tie-break for the genuine lexical ambiguity `if x {`:
+/// the two forms share the token shape `Identifier {`, so the distinction
+/// rides the CALL SITE, not the tokens. Statement-level if/while never
+/// reaches [`ExprCtx::Statement`] (the body dispatcher routes `if`/`while`
+/// to [`Stripper::emit_if`] / [`Stripper::emit_while`] first), and an
+/// if/while expression operand (`x = if c { 1 } else { 2 }`) scans through
+/// [`Stripper::scan_if_extent`], which keeps the block reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExprCtx {
+    Statement,
+    IfWhileHead,
 }
 
 /// A type name in KEYWORD form — the operand tail after `is` / `as` in
@@ -226,7 +252,10 @@ impl Stripper {
                 Some(Keyword(KwTy::Contract | KwTy::Lockscript)) => {
                     self.push(i);
                     i += 1;
-                    if let Some(Identifier(name)) = self.tk(i).cloned() {
+                    if let Some(name) = self
+                        .tk(i)
+                        .and_then(|t| t.ident_text().map(|x| x.to_string()))
+                    {
                         self.contract = name;
                         self.push(i);
                         i += 1;
@@ -339,7 +368,7 @@ impl Stripper {
         match self.tk(i) {
             Some(Keyword(KwTy::Function)) => self.scan_function(i),
             Some(Keyword(KwTy::Abstract)) => self.scan_abstract(i),
-            Some(Identifier(w)) if w == "define" => self.scan_define(i),
+            Some(Keyword(KwTy::Define)) => self.scan_define(i),
             _ => {
                 self.push(i);
                 Ok(i + 1)
@@ -425,6 +454,13 @@ impl Stripper {
                     }
                     i = next;
                 }
+                Some(Operator(OpTy::LT)) => {
+                    let next = self.skip_angle_group(i);
+                    for k in i..next {
+                        self.push(k);
+                    }
+                    i = next;
+                }
                 Some(Partition('{')) => {
                     return self.scan_funcbody(i);
                 }
@@ -452,10 +488,10 @@ impl Stripper {
         // modifiers and the optional marker, in either order
         loop {
             match self.tk(i).cloned() {
-                Some(Identifier(w))
-                    if (w == "debug" || w == "release") && self.is_func_marker(i) =>
-                {
-                    half = Some(if w == "debug" {
+                // §7.3: the flavor markers are hard keywords now. Modifier /
+                // marker positions never accept a RawIdentifier (§7.3.1).
+                Some(Keyword(kw @ (KwTy::Debug | KwTy::Release))) if self.is_func_marker(i) => {
+                    half = Some(if kw == KwTy::Debug {
                         Flavor::Debug
                     } else {
                         Flavor::Release
@@ -467,15 +503,20 @@ impl Stripper {
                     sig_idx.push(i);
                     i += 1;
                 }
-                // WP-C: `function inline name(..)` — the identifier modifier
-                // passes through to the output (part of the declaration);
+                // WP-C: `function inline name(..)` — the modifier passes
+                // through to the output (part of the declaration);
                 // recognizing it here keeps the marked-function name
                 // extraction (pairing below) on the real function name.
                 // Only a modifier when a name follows (`function inline(..)`
-                // would be a function actually named "inline" — rejected by
-                // the parser, reserved shape).
-                Some(Identifier(w))
-                    if w == "inline" && matches!(self.tk(i + 1), Some(Identifier(_))) =>
+                // is a function named `inline`, spelled `` `inline` `` since
+                // §7.3 — a bare keyword cannot be the name).
+                Some(Keyword(KwTy::Inline))
+                    if matches!(
+                        self.tk(i + 1),
+                        Some(t)
+                            if t.ident_text().is_some()
+                                || matches!(t, Keyword(KwTy::Debug | KwTy::Release))
+                    ) =>
                 {
                     sig_idx.push(i);
                     i += 1;
@@ -491,6 +532,15 @@ impl Stripper {
                     sig_idx.extend(copied);
                     i = next;
                 }
+                Some(Operator(OpTy::LT)) => {
+                    // M3-container: keep commas inside `-> map<K, V>` inside the
+                    // return type tail instead of tripping `at_item_boundary`.
+                    let next = self.skip_angle_group(i);
+                    for k in i..next {
+                        sig_idx.push(k);
+                    }
+                    i = next;
+                }
                 Some(Partition('{')) => break,
                 Some(Keyword(KwTy::Assign)) => break,
                 t if at_item_boundary(t) => break,
@@ -503,16 +553,13 @@ impl Stripper {
         }
         let name = sig_idx
             .iter()
-            .find_map(|&k| match &self.toks[k] {
-                // WP2 F2.7: `inline` identifiers in a signature are the
-                // modifier (`function inline debug a()` — the modifier pass
-                // keeps the token for output), never the name — a function
-                // actually named `inline` is a reserved shape the parser
-                // rejects.  Skipping it keeps the marked-function pairing
-                // (and the debug-only / release-only tables) on the real
-                // name `a` instead of the modifier.
-                Identifier(id) if id != "inline" => Some(id.clone()),
-                _ => None,
+            .find_map(|&k| {
+                // WP2 F2.7 + §7.3: the `inline` modifier is a Keyword now, so
+                // every identifier-position token in the signature IS the
+                // name — plain or raw (escaped) alike. Keeps the
+                // marked-function pairing (and the debug-only /
+                // release-only tables) on the real function name.
+                self.toks[k].ident_text().map(|t| t.to_string())
             })
             .unwrap_or_default();
         if let Some(h) = half {
@@ -583,8 +630,14 @@ impl Stripper {
     /// (their bodies are not FitSH statement code).
     fn is_func_marker(&self, i: usize) -> bool {
         match self.tk(i + 1) {
-            Some(Keyword(KwTy::External | KwTy::IrCode | KwTy::ByteCode | KwTy::Inner)) => true,
-            Some(Identifier(w)) => w != "rv64im",
+            // A modifier continues the declaration (`function debug external
+            // name(..)`); the `rv64im` designator means `debug`/`release` is
+            // the function NAME position (which only a raw identifier can
+            // spell since §7.3 — a bare keyword name reaches the K8 error in
+            // the parse, never the flavor scan).
+            Some(Keyword(KwTy::External | KwTy::IrCode | KwTy::ByteCode | KwTy::Inline)) => true,
+            Some(Keyword(KwTy::Rv64im)) => false,
+            Some(Identifier(_)) | Some(RawIdentifier(_)) => true,
             _ => false,
         }
     }
@@ -621,12 +674,11 @@ impl Stripper {
     /// One statement inside a function body. `emit == false` only measures
     /// the extent (dropped code still walks the same extents).
     fn scan_body_statement(&mut self, i: usize, emit: bool) -> Ret<usize> {
-        if let Some(Identifier(w)) = self.tk(i).cloned()
-            && (w == "debug" || w == "release")
+        if let Some(Keyword(kw @ (KwTy::Debug | KwTy::Release))) = self.tk(i).cloned()
             && self.is_body_marker(i)
         {
             self.info.markers_present = true;
-            let half = if w == "debug" {
+            let half = if kw == KwTy::Debug {
                 Flavor::Debug
             } else {
                 Flavor::Release
@@ -661,7 +713,17 @@ impl Stripper {
             return self.scan_body_statement(j, false);
         }
         if !emit {
-            return self.scan_statement_end(i);
+            let end = self.scan_statement_end(i)?;
+            if end == i {
+                // Zero-extent statement (a boundary partition at statement
+                // position): every caller advances by this result, so
+                // reporting the desync beats spinning the body loop forever.
+                return errf!(
+                    "{}statement scan did not advance (extent desync at statement position)",
+                    self.pos(i)
+                );
+            }
+            return Ok(end);
         }
         // if / while statements need structural recursion (nested markers)
         match self.tk(i) {
@@ -670,6 +732,12 @@ impl Stripper {
             Some(Partition('{')) => self.emit_block_contents(i),
             _ => {
                 let end = self.scan_statement_end(i)?;
+                if end == i {
+                    return errf!(
+                        "{}statement scan did not advance (extent desync at statement position)",
+                        self.pos(i)
+                    );
+                }
                 for k in i..end {
                     self.push(k);
                 }
@@ -707,7 +775,7 @@ impl Stripper {
     fn emit_if(&mut self, mut i: usize) -> Ret<usize> {
         self.push(i); // if
         i += 1;
-        let cond_end = self.scan_expr_end(i)?;
+        let cond_end = self.scan_expr_end(i, ExprCtx::IfWhileHead)?;
         for k in i..cond_end {
             self.push(k);
         }
@@ -734,7 +802,7 @@ impl Stripper {
     fn emit_while(&mut self, mut i: usize) -> Ret<usize> {
         self.push(i); // while
         i += 1;
-        let cond_end = self.scan_expr_end(i)?;
+        let cond_end = self.scan_expr_end(i, ExprCtx::IfWhileHead)?;
         for k in i..cond_end {
             self.push(k);
         }
@@ -772,21 +840,21 @@ impl Stripper {
             Some(Keyword(KwTy::If)) | Some(Keyword(KwTy::While)) => self.scan_if_extent(i),
             Some(Keyword(KwTy::Require)) => {
                 // `require err, cond`: the comma belongs to the statement.
-                let a = self.scan_expr_end(i + 1)?;
+                let a = self.scan_expr_end(i + 1, ExprCtx::Statement)?;
                 if matches!(self.tk(a), Some(Partition(','))) {
-                    self.scan_expr_end(a + 1)
+                    self.scan_expr_end(a + 1, ExprCtx::Statement)
                 } else {
                     Ok(a)
                 }
             }
-            _ => self.scan_expr_end(i),
+            _ => self.scan_expr_end(i, ExprCtx::Statement),
         }
     }
 
     /// if / while extent: condition, then-block, else chain.
     fn scan_if_extent(&self, mut i: usize) -> Ret<usize> {
         i += 1; // if / while
-        i = self.scan_expr_end(i)?;
+        i = self.scan_expr_end(i, ExprCtx::IfWhileHead)?;
         if matches!(self.tk(i), Some(Partition('{'))) {
             let (next, _) = self.skip_balanced(i, '{');
             i = next;
@@ -807,8 +875,15 @@ impl Stripper {
     /// Expression extent from `i` (exclusive end). A brace opened while an
     /// operand is expected is a literal/group container; a brace after a
     /// complete operand at depth 0 belongs to an enclosing if/while and ends
-    /// the expression, as do `,` and `}` at depth 0.
-    fn scan_expr_end(&self, mut i: usize) -> Ret<usize> {
+    /// the expression, as do `,` and `}` at depth 0 — EXCEPT in the
+    /// [`ExprCtx::Statement`] context when the preceding token is an
+    /// identifier (plain or raw): that is the depth-0 struct composite
+    /// literal `Point { .. }` / `ref Point { .. }` (plan R4 / §8.6.5). Inside
+    /// `(..)` / `[..]` a brace after an operand is always a literal
+    /// (`f(Point { x: 1 })`), never an enclosing block — the depth-0 rule
+    /// alone would stop the extent at the literal's `{` and leave its `)`
+    /// stranded, spinning the statement scanner.
+    fn scan_expr_end(&self, mut i: usize, ctx: ExprCtx) -> Ret<usize> {
         let mut depth = 0usize;
         let mut expect_operand = true;
         while i < self.n() {
@@ -825,8 +900,28 @@ impl Stripper {
                     expect_operand = false;
                 }
                 Some(Partition('{')) => {
-                    if expect_operand {
+                    // A `{` while an operand is expected nests like `(` / `[`
+                    // (map/list/tuple literal heads). Inside brackets a
+                    // post-operand `{` is a composite literal too
+                    // (`f(Point { .. })`). At depth 0 a post-operand `{` is an
+                    // if/while block and ends the expression — unless the
+                    // statement context sees an identifier right in front of
+                    // it: `var p = Point { x: 1 }`, `var q = ref Point { .. }`
+                    // (the `ref`-prefixed head is covered because the token
+                    // before the brace is the struct NAME token). The
+                    // if/while-head context keeps the block reading for the
+                    // ambiguous bare-identifier condition (`if x {`).
+                    if expect_operand || depth > 0 {
                         depth += 1;
+                        expect_operand = true;
+                    } else if ctx == ExprCtx::Statement
+                        && matches!(
+                            self.tk(i.wrapping_sub(1)),
+                            Some(Identifier(_)) | Some(RawIdentifier(_))
+                        )
+                    {
+                        depth += 1;
+                        expect_operand = true;
                     } else {
                         break;
                     }
@@ -847,20 +942,37 @@ impl Stripper {
                 Some(Partition('?')) | Some(Token::Operator(_)) => {
                     expect_operand = true;
                 }
-                // WA defect 1: `is` / `as` take a TYPE NAME (`is [not]
-                // <type>` in the parser, `as <scalar type>` for casts). The
-                // name is the operand's tail, so consume it here and mark the
-                // operand complete: the `{` of `if a is u8 {` then starts the
-                // block instead of being read as a map literal.
+                // WA defect 1 + plan R4: `is` / `as` take a TYPE NAME
+                // (`is [not] <type>` in the parser, `as <scalar type>` for
+                // casts, both extended by M2 with the reference-form struct
+                // types). The name is the operand's tail, so consume it here
+                // and mark the operand complete: the `{` of `if a is u8 {`
+                // then starts the block instead of being read as a map
+                // literal. `ref <Name>` is a TWO-token tail (`l as ref
+                // Point`, plan D7) — consuming only `ref` used to leave the
+                // name stranded, ending the extent mid-conversion and
+                // desynchronizing the statement scan.
                 Some(Keyword(KwTy::Is)) => {
                     i += 1;
                     if matches!(self.tk(i), Some(Keyword(KwTy::Not))) {
                         i += 1;
                     }
-                    // Exactly ONE type token follows: `list` / `map` / `nil`,
-                    // a scalar type keyword, or an identifier-shaped name
-                    // (`ValueTy::from_name` — `lang/syntax/expr.rs`).
-                    if is_type_name_token(self.tk(i)) || matches!(self.tk(i), Some(Identifier(_))) {
+                    if matches!(self.tk(i), Some(Keyword(KwTy::Ref))) {
+                        i += 1;
+                    }
+                    // Exactly ONE type token follows (two for `ref Name`):
+                    // `list` / `map` / `nil`, a scalar type keyword, or an
+                    // identifier-shaped name (`ValueTy::from_name` —
+                    // `lang/syntax/expr.rs`; struct names since M2). No
+                    // `<...>` tail here: the parse's `is` arm never accepts a
+                    // parameterized container (`is list<T>` is a directed
+                    // error, plan §3.6 D9), and a `<` after the type belongs
+                    // to the expression level (comparison). The angle-group
+                    // skip that used to sit below misfired on `is u64 < n`
+                    // shapes exactly like the `as` one did.
+                    if is_type_name_token(self.tk(i))
+                        || matches!(self.tk(i), Some(Identifier(_)) | Some(RawIdentifier(_)))
+                    {
                         i += 1;
                     }
                     expect_operand = false;
@@ -868,10 +980,51 @@ impl Stripper {
                 }
                 Some(Keyword(KwTy::As)) => {
                     i += 1;
-                    // `as` takes a scalar type keyword only.
-                    if is_type_name_token(self.tk(i)) {
+                    // `as` takes one type token (two for `ref Name`, or a
+                    // `<...>` container annotation tail): a scalar type
+                    // keyword, a container type, or an identifier-shaped name
+                    // (the struct decode target, mirroring the `is` branch and
+                    // the parser's struct-type positions). Leaving the name
+                    // unconsumed would desynchronize the extent scan and
+                    // strand the following `)`. §7.3.1: a raw identifier
+                    // (escaped keyword-named struct) counts too.
+                    if matches!(self.tk(i), Some(Keyword(KwTy::Ref))) {
                         i += 1;
                     }
+                    if is_type_name_token(self.tk(i))
+                        || matches!(self.tk(i), Some(Identifier(_)) | Some(RawIdentifier(_)))
+                    {
+                        // Mirror the parse's cast arm (`lang/syntax/expr.rs`):
+                        // only `as list<..>` / `as map<..>` / `as tuple<..>`
+                        // take a `<...>` container-annotation tail. After a
+                        // scalar or struct type a `<` is an ordinary
+                        // comparison operator (`assert x as u16 < 10000`, the
+                        // defi flashloan/cpmm construct bodies): reading it as
+                        // an annotation made skip_angle_group run ahead for a
+                        // `>` that never comes and strand the next statement's
+                        // `)` as a zero-extent statement, spinning the body
+                        // loop forever.
+                        let head_container = matches!(
+                            self.tk(i),
+                            Some(Keyword(KwTy::List | KwTy::Map | KwTy::Tuple))
+                        );
+                        i += 1;
+                        if head_container && matches!(self.tk(i), Some(Operator(OpTy::LT))) {
+                            i = self.skip_angle_group(i);
+                        }
+                    }
+                    expect_operand = false;
+                    continue;
+                }
+                // M3-container: `list<T>` / `map<K, V>` / `tuple<...>` inside
+                // annotations (`debug var m: map<u64, u64> = ..`) must not let
+                // their inner `,` terminate the statement at depth 0. Scoped
+                // strictly to these three keywords followed by `<` so ordinary
+                // `<` comparisons (`if a < b`, `require 1, a < b`) never enter.
+                Some(Keyword(KwTy::List | KwTy::Map | KwTy::Tuple))
+                    if matches!(self.tk(i + 1), Some(Operator(OpTy::LT))) =>
+                {
+                    i = self.skip_angle_group(i + 1);
                     expect_operand = false;
                     continue;
                 }
@@ -916,10 +1069,18 @@ impl Stripper {
                     break;
                 }
                 // Complete value keywords (`nil`, `true`, `false`, `self`,
-                // `this`, `super` are operands in their own right — the
-                // parser accepts them where a value is expected).
+                // `this`, `upper`, `super` are operands in their own right —
+                // the parser accepts them where a value is expected; `upper`
+                // joins with the §7.3 keyword registry so an `upper` operand
+                // cannot break the extent).
                 Some(Keyword(
-                    KwTy::Nil | KwTy::True | KwTy::False | KwTy::Self_ | KwTy::This | KwTy::Super,
+                    KwTy::Nil
+                    | KwTy::True
+                    | KwTy::False
+                    | KwTy::Self_
+                    | KwTy::This
+                    | KwTy::Upper
+                    | KwTy::Super,
                 )) => {
                     if expect_operand {
                         expect_operand = false;
@@ -933,6 +1094,7 @@ impl Stripper {
                 }
                 Some(Keyword(_)) => break,
                 Some(Identifier(_))
+                | Some(RawIdentifier(_))
                 | Some(Integer(_))
                 | Some(IntegerWithSuffix(..))
                 | Some(Character(_))
@@ -952,6 +1114,37 @@ impl Stripper {
             i += 1;
         }
         Ok(i)
+    }
+
+    /// Skip a balanced `<...>` container type-argument group starting at
+    /// `self.tk(i) == Operator(OpTy::LT)`. Handles `>>` (`OpTy::BSHR`) closing
+    /// two nested levels and stops before `{` / `}` / `)` / EOF so malformed
+    /// annotations never hang or swallow a body.
+    fn skip_angle_group(&self, i: usize) -> usize {
+        if !matches!(self.tk(i), Some(Operator(OpTy::LT))) {
+            return i;
+        }
+        let mut depth = 1usize;
+        let mut j = i + 1;
+        while j < self.n() && depth > 0 {
+            match self.tk(j) {
+                Some(Operator(OpTy::LT)) => {
+                    depth += 1;
+                    j += 1;
+                }
+                Some(Operator(OpTy::GT)) => {
+                    depth -= 1;
+                    j += 1;
+                }
+                Some(Operator(OpTy::BSHR)) => {
+                    depth = depth.saturating_sub(2);
+                    j += 1;
+                }
+                Some(Partition('{' | '}' | ')')) => break,
+                _ => j += 1,
+            }
+        }
+        j
     }
 
     /// Copy a balanced bracket group starting at `i` (which must be `open`),
@@ -1136,6 +1329,23 @@ mod flavor_tests {
         );
     }
 
+    /// Regression: a brace composite used as a call argument (`f(Point { x: 1 })`)
+    /// sits at bracket depth > 0. The old depth-0-only rule ended the extent at
+    /// the literal's `{`; the statement scanner then met the stranded `)` at
+    /// depth 0 and returned without advancing — an infinite compile loop. The
+    /// flavor strip must terminate and pass the tokens through unchanged.
+    #[test]
+    fn composite_literal_call_arg_terminates_scan() {
+        let src = "pragma fitsh 1.0.0\ncontract C {\n    function g() -> u64 {\n        var p = f(Point { x: 0, y: 1 })\n        return scale(b as Point, 1) as bytes\n    }\n}\n";
+        for flavor in [Flavor::Debug, Flavor::Release] {
+            let (out, _) = strip(src, flavor).unwrap();
+            assert_tokens_eq(
+                &out,
+                "pragma fitsh 1.0.0 contract C { function g ( ) -> u64 { var p = f ( Point { x : 0 , y : 1 } ) return scale ( b as Point , 1 ) as bytes } }",
+            );
+        }
+    }
+
     /// WP2 F2.7: the marked-function name extraction skips the `inline`
     /// modifier — `function inline debug a()` records the name `a` (the old
     /// first-identifier law recorded the modifier `inline`).
@@ -1208,16 +1418,16 @@ mod flavor_tests {
 
     #[test]
     fn markers_inside_if_and_while_blocks() {
-        let src = "pragma fitsh 1.0.0\ncontract C {\n    function f(x: u64) {\n        if x > 0 {\n            debug log('pos', x)\n        } else if x < 0 {\n            release log('neg', x)\n        } else {\n            log('zero', x)\n        }\n        while x > 0 { debug x = x - 1 }\n    }\n}\n";
+        let src = "pragma fitsh 1.0.0\ncontract C {\n    function f(x: u64) {\n        if x > 0 {\n            debug log(\"pos\", x)\n        } else if x < 0 {\n            release log(\"neg\", x)\n        } else {\n            log(\"zero\", x)\n        }\n        while x > 0 { debug x = x - 1 }\n    }\n}\n";
         let (rel, _) = strip(src, Flavor::Release).unwrap();
         assert_tokens_eq(
             &rel,
-            "pragma fitsh 1.0.0 contract C { function f ( x : u64 ) { if x > 0 { } else if x < 0 { log ( 'neg' , x ) } else { log ( 'zero' , x ) } while x > 0 { } } }",
+            "pragma fitsh 1.0.0 contract C { function f ( x : u64 ) { if x > 0 { } else if x < 0 { log ( \"neg\" , x ) } else { log ( \"zero\" , x ) } while x > 0 { } } }",
         );
         let (dbg, _) = strip(src, Flavor::Debug).unwrap();
         assert_tokens_eq(
             &dbg,
-            "pragma fitsh 1.0.0 contract C { function f ( x : u64 ) { if x > 0 { log ( 'pos' , x ) } else if x < 0 { } else { log ( 'zero' , x ) } while x > 0 { x = x - 1 } } }",
+            "pragma fitsh 1.0.0 contract C { function f ( x : u64 ) { if x > 0 { log ( \"pos\" , x ) } else if x < 0 { } else { log ( \"zero\" , x ) } while x > 0 { x = x - 1 } } }",
         );
     }
 
@@ -1306,12 +1516,12 @@ mod flavor_tests {
 
     #[test]
     fn release_artifact_matches_handwritten_stripped_source() {
-        let with_markers = r#"pragma fitsh 1.0.0
+        let with_markers = r##"pragma fitsh 1.0.0
 contract C {
     function load(k: bytes) -> u64 {
         var v = storage_load(k)
         if v is nil {
-            debug log('miss', k)
+            debug log("miss", k)
             return 0
         }
         debug log('v', v)
@@ -1319,7 +1529,7 @@ contract C {
         return v
     }
 }
-"#;
+"##;
         // Note: only the `debug log(..)` statements are debug-marked; the
         // `return 0` below it stays unmarked (both flavors).
         let handwritten_release = r#"pragma fitsh 1.0.0
@@ -1334,19 +1544,19 @@ contract C {
     }
 }
 "#;
-        let handwritten_debug = r#"pragma fitsh 1.0.0
+        let handwritten_debug = r##"pragma fitsh 1.0.0
 contract C {
     function load(k: bytes) -> u64 {
         var v = storage_load(k)
         if v is nil {
-            log('miss', k)
+            log("miss", k)
             return 0
         }
         log('v', v)
         return v
     }
 }
-"#;
+"##;
         let (rel, _) = strip(with_markers, Flavor::Release).unwrap();
         assert_tokens_eq(&rel, handwritten_release);
         let (dbg, _) = strip(with_markers, Flavor::Debug).unwrap();
@@ -1359,17 +1569,17 @@ contract C {
     /// bodies' markers removed).
     #[test]
     fn release_artifact_bytes_match_hand_stripped_compile() {
-        let with_markers = r#"pragma fitsh 1.0.0
+        let with_markers = r##"pragma fitsh 1.0.0
 contract C {
     const RENT = 100
 
     function debug probe() { log('d', 1) }
 
     function external impl(n: u64) -> u64 {
-        debug log('enter', n)
+        debug log("enter", n)
         var v = n
         debug {
-            log('vv', [v, v * 2])
+            log("vv", [v, v * 2])
         }
         release v = v + 1
         release {
@@ -1385,7 +1595,7 @@ contract C {
 debug tests {
     test t { call { } }
 }
-"#;
+"##;
         let hand_stripped = r#"pragma fitsh 1.0.0
 contract C {
     const RENT = 100
@@ -1488,12 +1698,12 @@ contract C {
     log('d', 0)
 }
 "#;
-        let impl_body = r#"function external impl(n: u64) -> u64 {
-    debug log('dbg', n)
-    release log('rel', n)
+        let impl_body = r##"function external impl(n: u64) -> u64 {
+    debug log("dbg", n)
+    release log("rel", n)
     return n
 }
-"#;
+"##;
         let bodies = [
             ExternalBody {
                 name: "probe".to_string(),
@@ -1545,11 +1755,11 @@ contract C {
     function external check() -> u64
 }
 "#;
-        let body = r#"function external check() -> u64 {
-    debug log('dbg', 1)
+        let body = r##"function external check() -> u64 {
+    debug log("dbg", 1)
     return 7
 }
-"#;
+"##;
         let stripped = r#"function external check() -> u64 {
     return 7
 }
@@ -1603,15 +1813,15 @@ contract C {
     /// markers are stripped like any function body's. Hooks both before and
     /// after the marked functions are covered (the pre-fix workaround
     /// layout — every marker before any hook — must stay green too).
-    const MULTI_HOOK: &str = r#"pragma fitsh 1.0.0
+    const MULTI_HOOK: &str = r##"pragma fitsh 1.0.0
 contract C {
     abstract PermitHACD(to: address, count: u32, names: bytes) {
-        debug log('permit', count)
+        debug log("permit", count)
         release {
-            log('permit-rel', count)
+            log("permit-rel", count)
         }
         if count > 0 {
-            debug log('small', count)
+            debug log("small", count)
         }
         require 1501, count > 0
     }
@@ -1619,11 +1829,11 @@ contract C {
     function external release impl(n: u64) -> u64 { return n + 2 }
     function debug only() { log('d', 0) }
     abstract PayableAsset(from: address, serial: u64, units: u64) {
-        debug log('pay', serial)
-        release log('pay-rel', units)
+        debug log("pay", serial)
+        release log("pay-rel", units)
     }
 }
-"#;
+"##;
 
     #[test]
     fn multi_arg_hook_keeps_scope_and_strips_body_markers() {
@@ -1637,7 +1847,7 @@ contract C {
         assert!(info.release_only_funcs.is_empty());
         assert_tokens_eq(
             &rel,
-            "pragma fitsh 1.0.0 contract C { abstract PermitHACD ( to : address , count : u32 , names : bytes ) { log ( 'permit-rel' , count ) if count > 0 { } require 1501 , count > 0 } function external impl ( n : u64 ) -> u64 { return n + 2 } abstract PayableAsset ( from : address , serial : u64 , units : u64 ) { log ( 'pay-rel' , units ) } }",
+            "pragma fitsh 1.0.0 contract C { abstract PermitHACD ( to : address , count : u32 , names : bytes ) { log ( \"permit-rel\" , count ) if count > 0 { } require 1501 , count > 0 } function external impl ( n : u64 ) -> u64 { return n + 2 } abstract PayableAsset ( from : address , serial : u64 , units : u64 ) { log ( \"pay-rel\" , units ) } }",
         );
 
         let (dbg, info2) = strip(MULTI_HOOK, Flavor::Debug).unwrap();
@@ -1647,7 +1857,7 @@ contract C {
         );
         assert_tokens_eq(
             &dbg,
-            "pragma fitsh 1.0.0 contract C { abstract PermitHACD ( to : address , count : u32 , names : bytes ) { log ( 'permit' , count ) if count > 0 { log ( 'small' , count ) } require 1501 , count > 0 } function external impl ( n : u64 ) -> u64 { return n + 1 } function only ( ) { log ( 'd' , 0 ) } abstract PayableAsset ( from : address , serial : u64 , units : u64 ) { log ( 'pay' , serial ) } }",
+            "pragma fitsh 1.0.0 contract C { abstract PermitHACD ( to : address , count : u32 , names : bytes ) { log ( \"permit\" , count ) if count > 0 { log ( \"small\" , count ) } require 1501 , count > 0 } function external impl ( n : u64 ) -> u64 { return n + 1 } function only ( ) { log ( 'd' , 0 ) } abstract PayableAsset ( from : address , serial : u64 , units : u64 ) { log ( \"pay\" , serial ) } }",
         );
     }
 
@@ -1657,10 +1867,10 @@ contract C {
     /// debug artifact, and the info carries the real contract name.
     #[test]
     fn multi_arg_hook_pair_halves_compile_per_artifact() {
-        let src = r#"pragma fitsh 1.0.0
+        let src = r##"pragma fitsh 1.0.0
 contract C {
     abstract PermitHACD(to: address, count: u32, names: bytes) {
-        debug log('permit-dbg', count)
+        debug log("permit-dbg", count)
         require 1501, count > 0
     }
     function external debug impl(n: u64) -> u64 { return n + 1 }
@@ -1668,11 +1878,11 @@ contract C {
     function debug only() { log('d', 0) }
     function external stable() -> u64 { return 7 }
     abstract Construct(data: bytes) {
-        debug log('ctor', data)
-        release log('ctor-rel', data)
+        debug log("ctor", data)
+        release log("ctor-rel", data)
     }
 }
-"#;
+"##;
         let fc = super::super::compiler::compile_with_rv64im_flavor_at(
             Some("t.fitsh"),
             src,
@@ -1727,16 +1937,16 @@ contract C {
     /// is *not* required here — the top-level debug section stays in both).
     #[test]
     fn multi_arg_hook_release_bytes_match_hand_stripped_compile() {
-        let with_markers = r#"pragma fitsh 1.0.0
+        let with_markers = r##"pragma fitsh 1.0.0
 contract C {
     abstract PermitHACD(to: address, count: u32, names: bytes) {
-        debug log('permit', count)
-        release log('permit-rel', count)
+        debug log("permit", count)
+        release log("permit-rel", count)
         require 1501, count > 0
     }
     function external debug probe() { log('d', 1) }
     function external impl(n: u64) -> u64 {
-        debug log('enter', n)
+        debug log("enter", n)
         var v = n
         release v = v + 1
         log('a', v)
@@ -1744,19 +1954,19 @@ contract C {
     }
     function external release probe() { log('r', 1) }
     abstract Construct(data: bytes) {
-        debug log('ctor', data)
-        release log('ctor-rel', data)
+        debug log("ctor", data)
+        release log("ctor-rel", data)
     }
 }
 
 debug tests {
     test t { call { } }
 }
-"#;
-        let hand_stripped = r#"pragma fitsh 1.0.0
+"##;
+        let hand_stripped = r##"pragma fitsh 1.0.0
 contract C {
     abstract PermitHACD(to: address, count: u32, names: bytes) {
-        log('permit-rel', count)
+        log("permit-rel", count)
         require 1501, count > 0
     }
     function external impl(n: u64) -> u64 {
@@ -1767,14 +1977,14 @@ contract C {
     }
     function external probe() { log('r', 1) }
     abstract Construct(data: bytes) {
-        log('ctor-rel', data)
+        log("ctor-rel", data)
     }
 }
 
 debug tests {
     test t { call { } }
 }
-"#;
+"##;
         let a = super::super::compiler::compile_with_rv64im(with_markers, &[])
             .unwrap_or_else(|e| panic!("with markers: {e}"))
             .0
@@ -1818,5 +2028,208 @@ contract C {
             &dbg,
             "pragma fitsh 1.0.0 contract C { abstract PermitHACD ( to : address , count : u32 , names : bytes ) function external probe ( ) { log ( 'd' , 0 ) } function only ( ) { log ( 'd' , 1 ) } }",
         );
+    }
+
+    // ---------- R4 / §8.6.5: depth-0 composite literals (plan D7/C) ----------
+
+    /// Depth-0 struct composite literals as full statements: `var p = Point
+    /// { x: 1 }` and the reference form `var q = ref Point { .. }` (the
+    /// `ref`-prefixed head is recognized because the token before the `{` is
+    /// the struct NAME). The marked pair exercises BOTH the keep side (the
+    /// literal must scan as one statement) and the drop side — before the
+    /// fix the dropped half ended its extent at the literal's `{` and the
+    /// `{ x: 3, y: 4 }` tail leaked into the other artifact as stray
+    /// statements.
+    #[test]
+    fn depth0_composite_literals_split_by_flavor() {
+        let src = "pragma fitsh 1.0.0\ncontract C {\n    function f() -> u64 {\n        var p = Point { x: 1, y: 2 }\n        debug var q = ref Point { x: p.x, y: 2 }\n        release var q = ref Point { x: 3, y: 4 }\n        log('p', p)\n        return p.x\n    }\n}\n";
+        let (rel, info) = strip(src, Flavor::Release).unwrap();
+        assert!(info.markers_present);
+        assert_tokens_eq(
+            &rel,
+            "pragma fitsh 1.0.0 contract C { function f ( ) -> u64 { var p = Point { x : 1 , y : 2 } var q = ref Point { x : 3 , y : 4 } log ( 'p' , p ) return p . x } }",
+        );
+        let (dbg, _) = strip(src, Flavor::Debug).unwrap();
+        assert_tokens_eq(
+            &dbg,
+            "pragma fitsh 1.0.0 contract C { function f ( ) -> u64 { var p = Point { x : 1 , y : 2 } var q = ref Point { x : p . x , y : 2 } log ( 'p' , p ) return p . x } }",
+        );
+    }
+
+    /// Unmarked depth-0 literals in every statement head position keep
+    /// passing through token-identically in both flavors (the extent fix
+    /// must not rewrite anything on its own): plain `var`, re-assignment,
+    /// `return`, and a literal nested in a call (`depth > 0`, pre-existing).
+    #[test]
+    fn depth0_composite_literal_statement_forms_pass_through() {
+        let src = "pragma fitsh 1.0.0\ncontract C {\n    function f() -> u64 {\n        var p = Point { x: 1, y: 2 }\n        p = Point { x: 3, y: 4 }\n        var r = wrap(ref Point { x: 5, y: 6 })\n        return dist(Point { x: 7, y: 8 })\n    }\n}\n";
+        for flavor in [Flavor::Debug, Flavor::Release] {
+            let (out, info) = strip(src, flavor).unwrap();
+            assert!(!info.markers_present, "{flavor:?}");
+            assert_eq!(out, tokenize(src), "{flavor:?}");
+        }
+    }
+
+    /// The plan's tie-break for the genuine lexical ambiguity: `if x {` /
+    /// `while x {` with a bare-identifier condition keep the BLOCK reading
+    /// because the if/while-head context routes the post-operand `{` to the
+    /// block, while the very same token shape in a plain statement is the
+    /// literal. Before the fix the statement context did not exist and the
+    /// literal form broke instead; after it both spellings hold.
+    #[test]
+    fn if_head_bare_identifier_condition_keeps_block_reading() {
+        let src = "pragma fitsh 1.0.0\ncontract C {\n    function f(flag: bool) -> u64 {\n        if flag { return 1 }\n        while flag { return 2 }\n        if flag { debug log('d', 1) } else { release log('r', 2) }\n        var p = Point { x: 1, y: 2 }\n        return p.x\n    }\n}\n";
+        let (rel, _) = strip(src, Flavor::Release).unwrap();
+        assert_tokens_eq(
+            &rel,
+            "pragma fitsh 1.0.0 contract C { function f ( flag : bool ) -> u64 { if flag { return 1 } while flag { return 2 } if flag { } else { log ( 'r' , 2 ) } var p = Point { x : 1 , y : 2 } return p . x } }",
+        );
+        let (dbg, _) = strip(src, Flavor::Debug).unwrap();
+        assert_tokens_eq(
+            &dbg,
+            "pragma fitsh 1.0.0 contract C { function f ( flag : bool ) -> u64 { if flag { return 1 } while flag { return 2 } if flag { log ( 'd' , 1 ) } else { } var p = Point { x : 1 , y : 2 } return p . x } }",
+        );
+    }
+
+    // ---------- R4: `as` / `is` consume the double token `ref Name` ----------
+
+    /// `l as ref Point` / `l as ref Token` (plan D7) — the reference-form
+    /// conversion tail is TWO tokens. Before the fix only `ref` could end
+    /// the extent: the dropped half leaked the stray `Token` name into the
+    /// other artifact, and the if/while-head form `if l as ref Point is not
+    /// nil {` failed outright with `if statement missing '{' block` (the
+    /// condition ended at the unconsumed `ref`).
+    #[test]
+    fn as_ref_struct_conversion_scans_whole() {
+        let src = "pragma fitsh 1.0.0\ncontract C {\n    function g(l: list) -> u64 {\n        var q = l as ref Point\n        debug log('q', q)\n        if l as ref Point is not nil { return 1 }\n        while l as ref Token is nil { return 2 }\n        release log('r', q)\n        return keep(l as ref Point, 1)\n    }\n}\n";
+        let (rel, info) = strip(src, Flavor::Release).unwrap();
+        assert!(info.markers_present);
+        assert_tokens_eq(
+            &rel,
+            "pragma fitsh 1.0.0 contract C { function g ( l : list ) -> u64 { var q = l as ref Point if l as ref Point is not nil { return 1 } while l as ref Token is nil { return 2 } log ( 'r' , q ) return keep ( l as ref Point , 1 ) } }",
+        );
+        let (dbg, _) = strip(src, Flavor::Debug).unwrap();
+        assert_tokens_eq(
+            &dbg,
+            "pragma fitsh 1.0.0 contract C { function g ( l : list ) -> u64 { var q = l as ref Point log ( 'q' , q ) if l as ref Point is not nil { return 1 } while l as ref Token is nil { return 2 } return keep ( l as ref Point , 1 ) } }",
+        );
+    }
+
+    /// The dropped-flavor marker statement holding an `as ref` conversion
+    /// (plan R4's truncation case): the extent must cover `l as ref Token`
+    /// WHOLE so nothing leaks. Raw (escaped) struct names count too
+    /// (§7.3.1).
+    #[test]
+    fn dropped_as_ref_marker_statement_leaves_nothing_behind() {
+        let src = "pragma fitsh 1.0.0\ncontract C {\n    function g(l: list) {\n        release var t = l as ref Token\n        release var u = l as ref `Point`\n        return\n    }\n}\n";
+        let (dbg, _) = strip(src, Flavor::Debug).unwrap();
+        assert_tokens_eq(
+            &dbg,
+            "pragma fitsh 1.0.0 contract C { function g ( l : list ) { return } }",
+        );
+        let (rel, _) = strip(src, Flavor::Release).unwrap();
+        assert_tokens_eq(
+            &rel,
+            "pragma fitsh 1.0.0 contract C { function g ( l : list ) { var t = l as ref Token var u = l as ref `Point` return } }",
+        );
+    }
+
+    // ---------- R4: `upper` joins the complete-value keyword list ----------
+
+    /// `upper` is a complete value (the parser builds an identifier
+    /// expression from it — `lang/syntax/expr.rs`). Before it joined the
+    /// list, the flavor scan kept waiting for an operand after it and
+    /// swallowed the FOLLOWING marker statement into the `var` extent — the
+    /// debug statement survived the release artifact untouched.
+    #[test]
+    fn upper_value_keyword_keeps_marker_bounds() {
+        let src = "pragma fitsh 1.0.0\ncontract C {\n    function f() -> u64 {\n        var r = upper\n        debug log('d', r)\n        release log('r', r)\n        return r\n    }\n}\n";
+        let (rel, info) = strip(src, Flavor::Release).unwrap();
+        assert!(info.markers_present);
+        assert_tokens_eq(
+            &rel,
+            "pragma fitsh 1.0.0 contract C { function f ( ) -> u64 { var r = upper log ( 'r' , r ) return r } }",
+        );
+        let (dbg, _) = strip(src, Flavor::Debug).unwrap();
+        assert_tokens_eq(
+            &dbg,
+            "pragma fitsh 1.0.0 contract C { function f ( ) -> u64 { var r = upper log ( 'd' , r ) return r } }",
+        );
+    }
+
+    // ---------- cast/is tails: comparison `<` is not an annotation ----------
+
+    /// Regression (the defi flashloan/cpmm deploy-time compile hang): a
+    /// scalar cast followed by a comparison (`assert 1 as u64 < 2`) used to
+    /// read the `<` as a container-annotation tail. skip_angle_group then
+    /// swallowed ahead for a `>` that never comes, stranded the NEXT
+    /// statement's `)` as a zero-extent statement, and the body loop spun
+    /// forever. The parse (`lang/syntax/expr.rs` cast arm) takes a `<...>`
+    /// tail only for list/map/tuple heads; this source must strip to itself
+    /// in both flavors, and fast — a gate regression now trips the
+    /// zero-extent guard below instead of hanging.
+    #[test]
+    fn cast_scalar_comparison_keeps_statement_bounds() {
+        let src = "pragma fitsh 1.0.0\ncontract C {\n    function g() -> u64 { return 7 }\n    function f() {\n        assert 1 as u64 < 2\n        var y = g()\n        assert y > 0\n    }\n}\n";
+        for flavor in [Flavor::Debug, Flavor::Release] {
+            let (tokens, spans) = Tokenizer::new(src.as_bytes()).parse_with_spans().unwrap();
+            let (out, out_spans, info) = strip_for_flavor(tokens, spans, flavor, None).unwrap();
+            let (want, want_spans) = Tokenizer::new(src.as_bytes()).parse_with_spans().unwrap();
+            assert_eq!(out, want, "{flavor:?}");
+            assert_eq!(out_spans, want_spans, "{flavor:?}");
+            assert!(!info.markers_present);
+        }
+    }
+
+    /// Same shape at the `is` tail: `x is u64 < 3` — the parse's `is` arm
+    /// never accepts a parameterized container at all (plan §3.6 D9, directed
+    /// error), so the flavor scan must never consume a `<...>` group there
+    /// either. The comparison stays inside the statement extent and the
+    /// following marker statements keep their exact bounds.
+    #[test]
+    fn is_type_comparison_keeps_marker_bounds() {
+        let src = "pragma fitsh 1.0.0\ncontract C {\n    function f(x: u64) {\n        assert x is u64 < 3\n        debug log('d', x)\n        release log('r', x)\n        return x\n    }\n}\n";
+        let (rel, info) = strip(src, Flavor::Release).unwrap();
+        assert!(info.markers_present);
+        assert_tokens_eq(
+            &rel,
+            "pragma fitsh 1.0.0 contract C { function f ( x : u64 ) { assert x is u64 < 3 log ( 'r' , x ) return x } }",
+        );
+        let (dbg, _) = strip(src, Flavor::Debug).unwrap();
+        assert_tokens_eq(
+            &dbg,
+            "pragma fitsh 1.0.0 contract C { function f ( x : u64 ) { assert x is u64 < 3 log ( 'd' , x ) return x } }",
+        );
+    }
+
+    /// The legal container cast keeps consuming its annotation tail
+    /// (`xs as list<u64>` — the compile-side retype of plan §3.7): the extent
+    /// must stay WHOLE so the marker statements after it keep their bounds
+    /// (the painpoints g11a / guard-matrix matrix2 corpus shape).
+    #[test]
+    fn container_cast_tail_still_consumed_before_markers() {
+        let src = "pragma fitsh 1.0.0\ncontract C {\n    function f(xs: list) {\n        var v = xs as list<u64>\n        debug log('d', v)\n        release log('r', v)\n        return v\n    }\n}\n";
+        let (rel, info) = strip(src, Flavor::Release).unwrap();
+        assert!(info.markers_present);
+        assert_tokens_eq(
+            &rel,
+            "pragma fitsh 1.0.0 contract C { function f ( xs : list ) { var v = xs as list < u64 > log ( 'r' , v ) return v } }",
+        );
+        let (dbg, _) = strip(src, Flavor::Debug).unwrap();
+        assert_tokens_eq(
+            &dbg,
+            "pragma fitsh 1.0.0 contract C { function f ( xs : list ) { var v = xs as list < u64 > log ( 'd' , v ) return v } }",
+        );
+    }
+
+    /// The zero-extent belt: a boundary partition at statement position (the
+    /// stranded-`)` shape any future extent desync would produce) must fail
+    /// the strip with a directed error instead of spinning the body loop
+    /// forever.
+    #[test]
+    fn zero_extent_statement_is_a_directed_error_not_a_hang() {
+        let src = "pragma fitsh 1.0.0\ncontract C {\n    function f() {\n        )\n    }\n}\n";
+        let err = strip(src, Flavor::Release).unwrap_err();
+        assert!(err.contains("did not advance"), "unexpected error: {err}");
     }
 }

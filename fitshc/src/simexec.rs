@@ -112,7 +112,8 @@ fn clamp_u64(v: i64) -> u64 {
 /// Normalize a raw execution error for receipts: strip the `[revert] `,
 /// `UserAbort(NNN): ` and `ThrowAbort(NNN): ` carriers so the text is the
 /// canonical receipt form (`require failed: <value>` / `VM return failed: <value>`),
-/// which expect_revert matching and assert-line rewriting compare against.
+/// which the root-side receipt asserts and the assert-line rendering
+/// compare against.
 pub fn normalize_error_text(text: &str) -> String {
     let mut t = text.trim();
     if let Some(rest) = t.strip_prefix("[revert] ") {
@@ -122,7 +123,7 @@ pub fn normalize_error_text(text: &str) -> String {
     // ThrowAbort(151): VM return failed: 42u64  →  VM return failed: 42u64
     //
     // F8.3 verification conclusion: `ActCallError(95): ` is NOT stripped. The corpus'
-    // negative tests assert the receipt text exactly (`assert r[1] ==
+    // negative tests assert the receipt text exactly (`assert r["error"] ==
     // "ActCallError(95): IntentError(153): …"`) — 30+ cases across
     // core/cpmm/fragment/flashloan. Stripping the carrier is therefore a
     // corpus-wide re-bless, not a report-format tweak; it stays out of scope

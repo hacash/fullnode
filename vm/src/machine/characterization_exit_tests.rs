@@ -177,7 +177,7 @@ fn nonzero_main_return_is_revert_in_the_four_frozen_value_forms() {
     assert_eq!(err.as_str(), "main call return error bytes 0x0102");
 
     // object {json} — tuple(1, 2) renders as {"$tuple":[1,2]}
-    let err = run_main("return tuple(1, 2)").unwrap_err();
+    let err = run_main("return tuple { 1, 2 }").unwrap_err();
     assert!(err.is_revert(), "{err}");
     assert_eq!(
         err.as_str(),

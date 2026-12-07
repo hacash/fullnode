@@ -97,6 +97,14 @@ pub(crate) fn nil_plan(nodes: &[Box<dyn IRNode>], slot: &[SlotTy], has_input: bo
             if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
                 return self.expr_may_nil(&*w.node);
             }
+            // C3-R1: struct wrapper transparency (a wrapped operand's
+            // recorded bits live on the view node).
+            if let Some(n) = node.as_any().downcast_ref::<IRNodeTyped>() {
+                return self.expr_may_nil(&*n.node);
+            }
+            if let Some(f) = node.as_any().downcast_ref::<IRNodeFieldRead>() {
+                return self.expr_may_nil(&*f.read);
+            }
             match Bytecode::try_from_u8(node.bytecode()).ok() {
                 Some(Bytecode::CHOOSE) | Some(Bytecode::IRIFR) => {
                     let t = node
@@ -125,6 +133,21 @@ pub(crate) fn nil_plan(nodes: &[Box<dyn IRNode>], slot: &[SlotTy], has_input: bo
             if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
                 self.walk(&*w.node, st);
                 let v = self.occ_val(&*w.node);
+                self.plan.occ.entry(node_addr(node)).or_default().val = v;
+                return;
+            }
+            // C3-R1: struct wrapper transparency — same record-under-both
+            // convention as WRAP (the wrapper aliases the view's bits, the
+            // view keeps its own).
+            if let Some(n) = node.as_any().downcast_ref::<IRNodeTyped>() {
+                self.walk(&*n.node, st);
+                let v = self.occ_val(&*n.node);
+                self.plan.occ.entry(node_addr(node)).or_default().val = v;
+                return;
+            }
+            if let Some(f) = node.as_any().downcast_ref::<IRNodeFieldRead>() {
+                self.walk(&*f.read, st);
+                let v = self.occ_val(&*f.read);
                 self.plan.occ.entry(node_addr(node)).or_default().val = v;
                 return;
             }
@@ -385,17 +408,39 @@ pub(crate) struct PairRec {
 pub(crate) struct PairPlan {
     pub(crate) root: HashMap<usize, PairRec>,
     pub(crate) skip: HashSet<usize>,
+    /// C3-B2 R3: the value-form assembly fold. Root on the array's FIRST
+    /// region sub, carrying (element count, consumed span length, static
+    /// wire width) — the span `[0..pack_pos+2)` (see `packcat_fold_parts`)
+    /// is longer than count+3 whenever a varlen field's D-S18 frame
+    /// segment rides along; the static width is the S4 container oracle's
+    /// same-width wire length (None = a varlen/dynamic element — the
+    /// construction cannot size a struct container row); Skip on the
+    /// ITEMCAT leaf (the span end's defensive sibling check, the
+    /// pair_sibling discipline).
+    pub(crate) packcat_root: HashMap<usize, (u64, usize, Option<u64>)>,
+    pub(crate) packcat_skip: HashSet<usize>,
 }
 
 pub(crate) fn fuse_unwrap(node: &dyn IRNode) -> &dyn IRNode {
     // WRAP is transparent; CU64 is the identity cast on Int (rv64 values
     // are 64-bit) and carries no runtime guard. CU8/16/32 NARROW with a
     // runtime 71 face — deliberately NOT unwrapped (fail-safe: a cast
-    // wrapped leaf is simply not recognized).
+    // wrapped leaf is simply not recognized). C3-R1: the struct wrapper set
+    // (IRNodeTyped / IRNodeFieldRead) is equally transparent — a field read
+    // inside a fusion term (`l[q.x]`, a byte leaf over a field) views as its
+    // ITEMGET subtree.
     let mut cur = node;
     loop {
         if let Some(w) = cur.as_any().downcast_ref::<IRNodeWrapOne>() {
             cur = &*w.node;
+            continue;
+        }
+        if let Some(n) = cur.as_any().downcast_ref::<IRNodeTyped>() {
+            cur = &*n.node;
+            continue;
+        }
+        if let Some(f) = cur.as_any().downcast_ref::<IRNodeFieldRead>() {
+            cur = &*f.read;
             continue;
         }
         if matches!(Bytecode::try_from_u8(cur.bytecode()), Ok(Bytecode::CU64))
@@ -1027,6 +1072,35 @@ pub(crate) fn node_res_ty(node: &dyn IRNode, slot: &[SlotTy]) -> Ret<Ty> {
     if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
         return node_res_ty(&*w.node, slot);
     }
+    // C3-R1: struct wrapper transparency — a creation (`ref S { .. }` /
+    // `Point { .. }`) views as its IRList, a field read as its ITEMGET
+    // subtree, a freeze as its ITEMCAT block. C3-B2 S1: the A-family
+    // decode guard (`w as Point`) is a hrtv wrapper over a STATEMENT-
+    // shaped validation block (`…, AST` — the input wire re-validated in
+    // place): its value is the input wire itself, i.e. bytes. A
+    // value-shaped inner (the N=1 construction's `cast; CBYTES` wrap)
+    // recurses as before.
+    if let Some(n) = node.as_any().downcast_ref::<IRNodeTyped>() {
+        if n.hrtv
+            && let Some(arr) = n.node.as_any().downcast_ref::<IRNodeArray>()
+            && !arr.subs.is_empty()
+            && arr
+                .subs
+                .last()
+                .map(|l| {
+                    // the assert tail: an AST with no retval (the
+                    // producers emit it as a noret single over Empty)
+                    l.bytecode() == Bytecode::AST as u8 && !l.hasretval()
+                })
+                .unwrap_or(false)
+        {
+            return Ok(Ty::Bytes);
+        }
+        return node_res_ty(&*n.node, slot);
+    }
+    if let Some(f) = node.as_any().downcast_ref::<IRNodeFieldRead>() {
+        return node_res_ty(&*f.read, slot);
+    }
     let op = Bytecode::try_from_u8(node.bytecode()).map_err(|e| format!("rv64 lower: {e}"))?;
     use Bytecode::*;
     let ty = match op {
@@ -1162,6 +1236,21 @@ pub(crate) fn node_res_ty(node: &dyn IRNode, slot: &[SlotTy]) -> Ret<Ty> {
         // typed value; the block's drop accounting classifies it as Ty::List
         // (pops as nothing), matching the admitted mutation statement form.
         IRLIST if compound_assign_parts(node).is_some() => Ty::List,
+        // C3-B2: the value-form construction's fold-shaped array — the
+        // fold's output IS the wire (bytes). The post-C1 layout carries
+        // the D3-a assert tail behind the ITEMCAT (`…; DUP; SIZE; PU8
+        // 255; LE; AST`, no retval): without this arm the block-as-value
+        // query dies on the dead tail instead of typing the fold's value
+        // (the pre-C1 layout typed through the ITEMCAT and worked).
+        IRLIST
+            if node
+                .as_any()
+                .downcast_ref::<IRNodeArray>()
+                .map(|a| packcat_fold_parts(&a.subs).is_some())
+                .unwrap_or(false) =>
+        {
+            Ty::Bytes
+        }
         CHOOSE | IRIFR => {
             let n = node
                 .as_any()
@@ -1174,9 +1263,22 @@ pub(crate) fn node_res_ty(node: &dyn IRNode, slot: &[SlotTy]) -> Ret<Ty> {
                 .as_any()
                 .downcast_ref::<IRNodeArray>()
                 .ok_or("rv64 lower: block node shape unexpected")?;
-            match n.subs.last() {
-                Some(last) if last.hasretval() => node_res_ty(&**last, slot)?,
-                _ => return errf!("rv64 lower: block used as a value has no value child"),
+            // C3-B3 S5 tail fix (N18, the G-05 address-epilogue leg): the
+            // body-level `as` decode guard block is statement-shaped — its
+            // VALUE is the input wire itself (bytes), per the IRNodeTyped
+            // hrtv arm above. A unit run that ENDS at the eager address-CTO
+            // unit leaves the block's last sub a POP (no retval), so the
+            // retval-child probe below refuses the block and every
+            // downstream use dies at the lower ("no value child") while the
+            // bool-tail twin passes. Recognize the exact guard shape
+            // (classify's unit walk) and type the block as its wire value.
+            if decode_guard_block_parts(node).is_some() {
+                Ty::Bytes
+            } else {
+                match n.subs.last() {
+                    Some(last) if last.hasretval() => node_res_ty(&**last, slot)?,
+                    _ => return errf!("rv64 lower: block used as a value has no value child"),
+                }
             }
         }
         GET | GET0 | GET1 | GET2 | GET3 => {

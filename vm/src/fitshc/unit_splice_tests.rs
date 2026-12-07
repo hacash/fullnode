@@ -165,7 +165,7 @@ contract M {
     function inline pick(x: u64, y: u64) -> u64 {
         if x > y { return x } else { return y }
     }
-    function entry(a: u64) -> u64 { return pick(a, 7) }
+    function entry(a: u64) -> u64 { return pick(a, 7u64) }
 }
 "#;
     let hand = r#"
@@ -174,7 +174,7 @@ contract M {
     function entry(a: u64) -> u64 {
         return {
             var __pick_x_0 = a
-            var __pick_y_1 = 7
+            var __pick_y_1 = 7u64
             if __pick_x_0 > __pick_y_1 { __pick_x_0 } else { __pick_y_1 }
         }
     }
@@ -217,7 +217,7 @@ fn golden_hygiene_local_names_do_not_collide() {
 pragma fitsh 1.0.0
 contract M {
     function inline plus(t: u64) -> u64 { var r = t + 1 return r }
-    function entry(t: u64) -> u64 { var r = 100 return plus(5) + t + r }
+    function entry(t: u64) -> u64 { var r = 100 return plus(5u64) + t + r }
 }
 "#;
     let hand = r#"
@@ -225,7 +225,7 @@ pragma fitsh 1.0.0
 contract M {
     function entry(t: u64) -> u64 {
         var r = 100
-        return { var __plus_t_0 = 5 var __plus_r_1 = __plus_t_0 + 1 __plus_r_1 } + t + r
+        return { var __plus_t_0 = 5u64 var __plus_r_1 = __plus_t_0 + 1 __plus_r_1 } + t + r
     }
 }
 "#;
@@ -272,7 +272,7 @@ fn rejects_direct_recursion() {
 pragma fitsh 1.0.0
 contract M {
     function inline f(x: u64) -> u64 { return f(x) }
-    function entry() -> u64 { return f(1) }
+    function entry() -> u64 { return f(1u64) }
 }
 "#,
     );
@@ -288,7 +288,7 @@ pragma fitsh 1.0.0
 contract M {
     function inline a(x: u64) -> u64 { return b(x) }
     function inline b(x: u64) -> u64 { return a(x) }
-    function entry() -> u64 { return a(1) }
+    function entry() -> u64 { return a(1u64) }
 }
 "#,
     );
@@ -318,7 +318,7 @@ pragma fitsh 1.0.0
 contract M {
     function inline h(x: u64) -> u64 { return x + 1 }
     function inline g(x: u64) -> u64 { return h(x) + h(x) }
-    function entry() -> u64 { return g(1) + g(2) }
+    function entry() -> u64 { return g(1u64) + g(2u64) }
 }
 "#;
     let _ = user_code(src, "entry").expect("diamond splices");
@@ -698,7 +698,7 @@ fn rejects_unreachable_after_tail_return() {
 pragma fitsh 1.0.0
 contract M {
     function inline f(x: u64) -> u64 { return x log('d', 1) }
-    function entry() -> u64 { return f(2) }
+    function entry() -> u64 { return f(2u64) }
 }
 "#,
     );
@@ -717,7 +717,7 @@ contract M {
         if x > 1 { return 10 } else { return 20 }
         return 30
     }
-    function entry() -> u64 { return f(2) }
+    function entry() -> u64 { return f(2u64) }
 }
 "#,
     );
@@ -1044,7 +1044,7 @@ fn inline_function_has_no_function_table_identity() {
 pragma fitsh 1.0.0
 contract M {
     function inline h(x: u64) -> u64 { return x }
-    function entry() -> u64 { return h(1) }
+    function entry() -> u64 { return h(1u64) }
 }
 "#;
     let (contract, ..) = crate::fitshc::compile(src).expect("compiles");
@@ -1105,6 +1105,7 @@ function other(y: u64) -> u64 { return y }
         None,
         &Default::default(),
         unit,
+        &Default::default(),
     )
     .expect("custom unit compiles");
     let codes = match compiled {
@@ -1127,6 +1128,7 @@ function other(y: u64) -> u64 { return y }
         None,
         &Default::default(),
         unit_without_helper,
+        &Default::default(),
     ) {
         Ok(_) => panic!("helper out of unit must not resolve"),
         Err(e) => e.to_string(),

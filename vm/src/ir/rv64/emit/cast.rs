@@ -299,3 +299,33 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 }
+
+impl<'a> Lower<'a> {
+    /// C3-B2 R4: the emit_cbytes shape from an EXPLICIT register — the
+    /// compound field chain's arith result lives in a scratch register
+    /// (not the vstack top) when the BE bytes materialize. Same arena
+    /// faces and B9 establishment as emit_cbytes.
+    pub(crate) fn emit_cbytes_from_reg(&mut self, v: u8, w: u32) -> Ret<()> {
+        debug_assert!(matches!(w, 1 | 8 | 16 | 32 | 64 | 128));
+        self.cat_top_kill(); // B9: this allocation bumps S1
+        let nb = if w == 1 { 1 } else { (w / 8).max(1) };
+        // arena room for nb bytes
+        self.asm.li(self.a0, self.arena_end);
+        self.asm.addi(self.a1, S1, nb as i32);
+        self.asm.bgeu(self.a1, self.a0, self.fault_cast);
+        // BE bytes at the fresh region (S1 invariant base, imm12 offsets)
+        let sc = self.asm.sc1;
+        for j in 0..nb {
+            self.asm.srli_(sc, v, 8 * (nb - 1 - j));
+            self.asm.sb(sc, S1, j as i32);
+        }
+        let rp = self.push_vreg();
+        let rl = self.push_vreg();
+        self.asm.mv(rp, S1);
+        self.asm.addi(rl, ZERO, nb as i32);
+        self.asm.addi(S1, S1, nb as i32); // bump
+        // B9: the fresh nb bytes ARE the arena top (rp + nb == S1)
+        self.cat_top_establish(rp, rl);
+        Ok(())
+    }
+}

@@ -259,11 +259,18 @@ contract Scan {
 #[test]
 fn untyped_param_body_roundtrips_through_decompile() {
     use crate::lang::format_ircode_to_lang;
-    for body in ["return x", "var t = x\nreturn t", ""] {
+    // C2/G7: a DECLARED-return function may not fall off the end, so the
+    // empty-body roundtrip shape pins against the void signature (no
+    // `-> u8`); the returning bodies keep it.
+    for (body, ret) in [
+        ("return x", " -> u8"),
+        ("var t = x\nreturn t", " -> u8"),
+        ("", ""),
+    ] {
         // `ircode` keeps the function payload as serialized IR, which is
         // what the decompiler consumes.
         let src = &contract_of(&format!(
-            "function external ircode entry(x) -> u8 {{\n        {body}\n    }}"
+            "function external ircode entry(x){ret} {{\n        {body}\n    }}"
         ));
         let ((_, smaps, _), _) = match crate::fitshc::compile_with_warnings(src) {
             Ok((out, w)) => (out, w),

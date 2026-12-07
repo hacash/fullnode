@@ -109,6 +109,14 @@ keyword_define! {
     Map       : "map"
     Struct    : "struct"
     Tuple     : "tuple"
+    Ref       : "ref"
+    Inline    : "inline"
+    Define    : "define"
+    Macro     : "macro"
+    Debug     : "debug"
+    Release   : "release"
+    Rv64im    : "rv64im"
+    Account   : "account"
 
 }
 
@@ -200,7 +208,7 @@ operator_define! {
     BOR       : "|" ,     4
     AND       : "&&",     3
     OR        : "||",     2
-    CAT       : "++",     1
+    CAT       : "++",     10
 }
 
 /********************************/
@@ -209,7 +217,7 @@ macro_rules! irfn_define {
     ( $( $k:ident )+ ) => {
 
 #[allow(non_camel_case_types)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(u8)]
 pub enum IrFn {
     $( $k ),+
@@ -233,6 +241,21 @@ impl IrFn {
 
     pub fn from_name(s: &str) -> Option<(IrFn, Bytecode, usize, usize, usize)> {
         pick_ir_func(s)
+    }
+
+    /// The (variant, opcode) table over the same `irfn_define!` list, so the
+    /// enum and its opcode mapping can never drift apart (CHANGES C2: the
+    /// modeling-debt closure is the exhaustive `IrFn` match in
+    /// `syntax::call::ir_fn_return_l1` — adding a variant here extends this
+    /// table automatically and forces the L1 table to classify it).
+    pub const OPCODE_TABLE: &[(IrFn, Bytecode)] = &[
+        $( (IrFn::$k, bytecode_intro_sig!($k).0), )+
+    ];
+
+    /// The IrFn builtin behind an opcode, if any. Non-IrFn protocol opcodes
+    /// answer `None` (mechanical family membership, not a modeling debt).
+    pub fn from_bytecode(c: Bytecode) -> Option<IrFn> {
+        IrFn::OPCODE_TABLE.iter().find(|(_, b)| *b == c).map(|(f, _)| *f)
     }
 
 }
@@ -369,9 +392,38 @@ pub enum Token {
     Operator(OpTy),
     Partition(char),
     Identifier(String),
+    /// `` `name` `` — a raw identifier (§7.3.1 keyword escape). The payload
+    /// is the NAME TEXT without the backticks. It never consults the keyword
+    /// table and never takes the 30–34 character address recognition; at
+    /// every identifier position it is consumed side by side with
+    /// `Identifier`, at modifier/marker/dispatch positions it is never
+    /// accepted, and in selectors it names the same text an `Identifier`
+    /// would. The backticks themselves never reach the IR, the wire or any
+    /// metadata (the selector is computed from the name text).
+    RawIdentifier(String),
     Integer(u128),
     IntegerWithSuffix(u128, KwTy),
     Character(u8),
     Bytes(Vec<u8>),
     Address(Address),
+}
+
+impl Token {
+    /// The NAME TEXT of an identifier-position token: `Identifier` and
+    /// `RawIdentifier` (backticks stripped) both answer `Some`. Every other
+    /// token kind is `None`. Identifier positions consume the token through
+    /// this helper so `` `name` `` and `name` bind the same name.
+    pub fn ident_text(&self) -> Option<&str> {
+        match self {
+            Token::Identifier(s) | Token::RawIdentifier(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// True when the token is a bare `Keyword` — the modifier / marker /
+    /// dispatch position test (§7.3.1: those positions never accept a
+    /// `RawIdentifier`).
+    pub fn is_keyword(&self) -> bool {
+        matches!(self, Token::Keyword(_))
+    }
 }

@@ -59,6 +59,12 @@ pub(super) fn cmd_deploy(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let cwd = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
+    // fsr/c9d review D7(a): the unit name lands in the artifact file name —
+    // the same path-safe floor `burn`/`verify` enforce (source identifiers
+    // keep any spelling; path structure never passes).
+    if let Some(name) = &unit {
+        check_path_safe_name("unit name", name)?;
+    }
     let flavor = if debug {
         fitshcfg::TomlFlavor::Debug
     } else {

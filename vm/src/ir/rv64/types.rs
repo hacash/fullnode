@@ -359,6 +359,20 @@ pub(crate) enum ListKind {
     Arena {
         init_n: u64,
     },
+    /// C3-B2 S4: a same-width value-form struct container (`list<Point>`)
+    /// — N fixed-length bytes elements of `nb` bytes each, rows stored
+    /// sequentially in a frame block (D11-a: the value-form wire IS
+    /// bytes; the same-width family keeps every element's wire length a
+    /// compile-time constant). item_get yields a FRESH arena copy of the
+    /// row (the interpreter's value-copy semantics — no row aliasing, so
+    /// the `coll[i].x` patch can store in place); the element-count
+    /// budget is LIST_BLOCK_MAX / nb (the FrameStatic law). APPEND/CLEAR/
+    /// ITEMCAT/CLONE and any non-equal-length element store are
+    /// compile-rejected (the B2 subset boundary).
+    FrameBytes {
+        n: u64,
+        nb: u64,
+    },
 }
 
 /// B2 task 4: the per-list memory budget — one growable block reserves

@@ -338,6 +338,9 @@ fn token_kind(t: &vm::Token) -> &'static str {
     match t {
         vm::Token::Keyword(_) => "kw",
         vm::Token::Identifier(_) => "ident",
+        // §7.3.1 raw identifier: its own kind; `text` carries the backticked
+        // source spelling (token_text).
+        vm::Token::RawIdentifier(_) => "rawident",
         vm::Token::Integer(_) => "int",
         vm::Token::IntegerWithSuffix(..) => "intsuf",
         vm::Token::Character(_) => "char",

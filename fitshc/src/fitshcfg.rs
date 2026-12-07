@@ -26,6 +26,8 @@
 //! [test]
 //! state = "tests/state.json"   # default --state path for call/test/gas
 //! files = ["a.test.fitsh", "b.test.fitsh"]  # `fitshc test` / `fitshc test <dir>`
+//! guard_level = "L1"           # test-track compile level (CHANGES C4): "0"-"3"
+//!                              # or "L0"-"L3"; CLI --guard-level wins; default L2
 //!
 //! [build]
 //! require_as_assert = false    # rewrite require <code>, cond → assert cond
@@ -97,6 +99,12 @@ pub struct FitshToml {
     pub test_state: Option<PathBuf>,
     /// `[test] files` — pack test entries for `fitshc test` / `fitshc test <dir>`.
     pub test_files: Vec<PathBuf>,
+    /// `[test] guard_level` (CHANGES C4 / C7): the guard level the test track
+    /// compiles every deployed contract at (and the lock header pins). The
+    /// CLI `--guard-level` wins over it; neither present → compiler default
+    /// L2. Levels are policy — the same source at different levels compiles
+    /// to DIFFERENT artifacts, so a pack's matrix files each pin one level.
+    pub test_guard_level: Option<vm::lang::syntax::GuardLevel>,
     /// `[build] require_as_assert` — rewrite `require <code>, cond` to
     /// `assert cond` in compiled artifacts. Default off; CLI wins.
     pub build_require_as_assert: Option<bool>,
@@ -320,6 +328,9 @@ struct RawDiamondPay {
 struct RawTest {
     state: Option<String>,
     files: Option<Vec<String>>,
+    /// CHANGES C4 / C7: `"0"`-`"3"` / `"L0"`-`"L3"` — parsed through
+    /// `GuardLevel::parse` (a bad value is a directed error).
+    guard_level: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -430,6 +441,9 @@ fn merge_toml(mut base: FitshToml, over: FitshToml) -> FitshToml {
     }
     if over.test_state.is_some() {
         base.test_state = over.test_state;
+    }
+    if over.test_guard_level.is_some() {
+        base.test_guard_level = over.test_guard_level;
     }
     for p in over.test_files {
         if !base.test_files.contains(&p) {
@@ -688,8 +702,26 @@ fn parse(path: &Path) -> Result<FitshToml, String> {
         consts.insert(name, s);
     }
     let test_state = test_sec
-        .and_then(|s| s.state)
+        .as_ref()
+        .and_then(|s| s.state.clone())
         .map(|v| resolve("test", "state", &v))
+        .transpose()?;
+    // CHANGES C4 / C7: `[test] guard_level` — the test track's compile level
+    // (`--guard-level` CLI wins at the caller; absent → compiler default L2).
+    let test_guard_level = test_sec
+        .as_ref()
+        .and_then(|s| s.guard_level.clone())
+        .map(|v| {
+            vm::lang::syntax::GuardLevel::parse(&v).ok_or_else(|| {
+                err_at(
+                    path,
+                    &text,
+                    "test",
+                    "guard_level",
+                    format!("guard_level expects 0-3 or L0-L3, got \"{v}\""),
+                )
+            })
+        })
         .transpose()?;
 
     let target = raw
@@ -995,6 +1027,7 @@ fn parse(path: &Path) -> Result<FitshToml, String> {
         body,
         test_state,
         test_files,
+        test_guard_level,
         build_require_as_assert,
         build_assert_as_require_line,
         target,
@@ -1477,6 +1510,37 @@ mod tests {
             Some(dir.join("tests/state.json").as_path())
         );
         assert_eq!(cfg.target.as_deref(), Some(dir.join("out").as_path()));
+    }
+
+    /// CHANGES C4 / C7: `[test] guard_level` parses through the ONE level
+    /// grammar (`0`-`3` / `L0`-`L3`); absence stays `None` (the caller's CLI
+    /// layer wins, then the compiler default L2).
+    #[test]
+    fn test_guard_level_key_parses_both_spellings() {
+        let dir = tmp("guard_level");
+        write(&dir, FITSH_TOML, "[test]\nguard_level = \"0\"\n");
+        assert_eq!(
+            load(&dir).unwrap().test_guard_level,
+            Some(vm::lang::syntax::GuardLevel::L0)
+        );
+        write(&dir, FITSH_TOML, "[test]\nguard_level = \"L3\"\n");
+        assert_eq!(
+            load(&dir).unwrap().test_guard_level,
+            Some(vm::lang::syntax::GuardLevel::L3)
+        );
+        write(&dir, FITSH_TOML, "[test]\nstate = \"s.json\"\n");
+        assert_eq!(load(&dir).unwrap().test_guard_level, None);
+    }
+
+    /// A bad `[test] guard_level` value is a directed error (section + key +
+    /// the accepted spellings), never a silent L2 fallthrough.
+    #[test]
+    fn test_guard_level_bad_value_is_directed() {
+        let dir = tmp("guard_level_bad");
+        write(&dir, FITSH_TOML, "[test]\nguard_level = \"L9\"\n");
+        let err = load(&dir).unwrap_err();
+        assert!(err.contains("guard_level expects 0-3 or L0-L3"), "{err}");
+        assert!(err.contains("got \"L9\""), "{err}");
     }
 
     #[test]

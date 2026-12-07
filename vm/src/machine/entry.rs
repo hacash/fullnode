@@ -543,13 +543,31 @@ mod entry_semantics_tests {
         assert!(secp_error.to_string().contains("secp256k1_recover"));
     }
 
+    /// C3 re-pin: literal shifts fold under the plan-C3 law. A fitting
+    /// shift folds to the runtime-equal value at the joined width; a
+    /// right shift past the width folds to 0 (the mathematical face)
+    /// where the runtime checked shift faults; a left shift whose
+    /// mathematical result outgrows the joined width is a compile error
+    /// where the runtime truncates or faults. Width-pinned literals
+    /// (`{max}u{bits}`) keep the joined-width face on every fold.
     #[test]
     fn regression_literal_shifts_match_runtime_width_and_errors() {
         for bits in [8u32, 16, 32, 64, 128] {
             let max = u128::MAX >> (128 - bits);
-            for shift in [0, 1, bits - 1, bits, bits + 1] {
+            for shift in [0, 1, bits - 1] {
                 for op in ["<<", ">>"] {
                     let literal = format!("return {max}u{bits} {op} {shift}u{bits}");
+                    if op == "<<" && shift > 0 {
+                        // C3: the mathematical result leaves the joined
+                        // width — compile error, even though the runtime
+                        // face would silently truncate.
+                        let err = run_arithmetic_source(&literal).unwrap_err().to_string();
+                        assert!(
+                            err.contains("does not fit") || err.contains("exceeds u128"),
+                            "{literal}: {err}"
+                        );
+                        continue;
+                    }
                     let runtime = format!("var x = {max}u{bits} return x {op} {shift}u{bits}");
                     assert_eq!(
                         run_arithmetic_source(&literal).map_err(|e| e.to_string()),
@@ -557,6 +575,30 @@ mod entry_semantics_tests {
                         "{literal}",
                     );
                 }
+            }
+            let zero = match bits {
+                8 => Value::U8(0),
+                16 => Value::U16(0),
+                32 => Value::U32(0),
+                64 => Value::U64(0),
+                _ => Value::U128(0),
+            };
+            for shift in [bits, bits + 1] {
+                // `>>` past the width folds to zero (the mathematical
+                // face, typed so the joined width survives); the runtime
+                // checked shift faults Arithmetic there.
+                let literal = format!("return {max}u{bits} >> {shift}u{bits}");
+                assert_eq!(run_arithmetic_source(&literal).unwrap(), zero, "{literal}");
+                let runtime = format!("var x = {max}u{bits} return x >> {shift}u{bits}");
+                let err = run_arithmetic_source(&runtime).unwrap_err().to_string();
+                assert!(err.contains("Arithmetic"), "{runtime}: {err}");
+                // `<<` past the width (or past u128) is a compile error.
+                let literal = format!("return {max}u{bits} << {shift}u{bits}");
+                let err = run_arithmetic_source(&literal).unwrap_err().to_string();
+                assert!(
+                    err.contains("does not fit") || err.contains("exceeds u128"),
+                    "{literal}: {err}"
+                );
             }
         }
         assert_eq!(
@@ -567,10 +609,20 @@ mod entry_semantics_tests {
             run_arithmetic_source("var x = 255u8 return (256 >> 1) + x").unwrap(),
             Value::U16(383),
         );
+        // C3 re-pin (was Ok(U8(254)), the runtime truncate face): the
+        // typed literal shift that outgrows u8 is a compile error now.
+        let err = run_arithmetic_source("return 255u8 << 1u8")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not fit 'u8'"), "{err}");
     }
 
-    /// Folding must keep the runtime operand width. Narrowing `300 - 50` to
-    /// `u8` makes the following shift fail; a `u8` sum that does not fit still widens.
+    /// C3 re-pin: the untyped literal fold keeps the operand width floor
+    /// (`300 - 50` stays u16 — it never narrows below the operands) and
+    /// widens only when the result outgrows it; that face matches the
+    /// runtime var face below. The typed face has no widen: `255u8 +
+    /// 1u8` overflows the joined u8 and is a compile error now (it used
+    /// to widen to u16).
     #[test]
     fn regression_literal_arithmetic_keeps_operand_width() {
         let pairs = [
@@ -597,10 +649,10 @@ mod entry_semantics_tests {
             run_arithmetic_source("return 400 / 3").unwrap(),
             Value::U16(133)
         );
-        assert_eq!(
-            run_arithmetic_source("return 255u8 + 1u8").unwrap(),
-            Value::U16(256)
-        );
+        let err = run_arithmetic_source("return 255u8 + 1u8")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not fit 'u8'"), "{err}");
         assert!(
             run_arithmetic_source("var x = 255u8\nreturn x + 1u8")
                 .unwrap_err()
@@ -1008,8 +1060,11 @@ mod entry_semantics_tests {
         assert!(matches!(exit, CallExit::Throw));
         assert_eq!(value, Value::U8(0));
 
-        // The error expression is evaluated even when the condition is true.
-        let err = run(&mut vm, &mut ctx, who, "require (1 / 0), true").unwrap_err();
+        // The error expression is evaluated even when the condition is
+        // true. (C3 re-pin: `1 / 0` is now a compile error — constant
+        // zero divisors never reach bytes — so the runtime fault rides a
+        // variable divisor instead.)
+        let err = run(&mut vm, &mut ctx, who, "var z = 0\nrequire (1 / z), true").unwrap_err();
         assert_ne!(err.0, ItrErrCode::UserAbort, "{err}");
 
         let table = GasTable::new(1);
@@ -1204,7 +1259,7 @@ mod entry_semantics_tests {
         // value's CastBeValueFail 76 (receiver shape is checked first).
         for source in [
             "var b = 0x0102\nb[0] = 9",
-            "var b = 0x0102\nb[0] = tuple(1, 2)",
+            "var b = 0x0102\nb[0] = tuple { 1, 2 }",
         ] {
             let err = fitsh_opcode_run(1, source).unwrap_err();
             assert_eq!(err.0, ItrErrCode::CompoOpNotMatch, "{source}: {err}");
@@ -1212,9 +1267,9 @@ mod entry_semantics_tests {
         // check_scalar 76 fires before the map key extract: a tuple / sub-list
         // value is a value-shape failure even when the key itself is illegal.
         for source in [
-            "var m = map {1: 2}\nm[1] = tuple(1, 2)",
+            "var m = map {1: 2}\nm[1] = tuple { 1, 2 }",
             "var m = map {1: 2}\nm[1] = [3]",
-            "var m = map {1: 2}\nm[nil] = tuple(1, 2)",
+            "var m = map {1: 2}\nm[nil] = tuple { 1, 2 }",
         ] {
             let err = fitsh_opcode_run(1, source).unwrap_err();
             assert_eq!(err.0, ItrErrCode::CastBeValueFail, "{source}: {err}");
@@ -1232,7 +1287,7 @@ mod entry_semantics_tests {
         assert_eq!(err.0, ItrErrCode::CastBeKeyFail, "{err}");
         // check_scalar 76 (tuple / sub-list value) fires before the index's 72.
         for source in [
-            "var l = [1, 2]\nl[nil] = tuple(1, 2)",
+            "var l = [1, 2]\nl[nil] = tuple { 1, 2 }",
             "var l = [1, 2]\nl[nil] = [3]",
         ] {
             let err = fitsh_opcode_run(1, source).unwrap_err();
@@ -1264,8 +1319,11 @@ mod entry_semantics_tests {
         // Nested write l[i][j] = v: a compo cannot hold a list (check_scalar),
         // so the inner receiver rides a tuple; when the inner get yields a
         // non-list (bytes here) the receiver rule gives 83.
-        let (_, v, _) =
-            fitsh_opcode_run(1, "var t = tuple([1, 2], 0)\nt[0][1] = 9\nreturn t[0][1]").unwrap();
+        let (_, v, _) = fitsh_opcode_run(
+            1,
+            "var t = tuple { [1, 2], 0 }\nt[0][1] = 9\nreturn t[0][1]",
+        )
+        .unwrap();
         assert_eq!(v, Value::U8(9));
         let err = fitsh_opcode_run(1, "var l = [0x0102]\nl[0][1] = 9").unwrap_err();
         assert_eq!(
@@ -1713,8 +1771,11 @@ mod entry_semantics_tests {
         let (_, v, _) = fitsh_opcode_run(1, "var l = [10, 20]\nl[1] /= 2\nreturn l[1]").unwrap();
         assert_eq!(v, Value::U8(10));
         // Nested target (the inner list rides a tuple: compos cannot nest).
-        let (_, v, _) =
-            fitsh_opcode_run(1, "var t = tuple([1, 2], 0)\nt[0][1] += 7\nreturn t[0][1]").unwrap();
+        let (_, v, _) = fitsh_opcode_run(
+            1,
+            "var t = tuple { [1, 2], 0 }\nt[0][1] += 7\nreturn t[0][1]",
+        )
+        .unwrap();
         assert_eq!(v, Value::U8(9));
         // Same-width overflow is the interpreter's Arithmetic failure; the
         // parser does not pre-restrict operand types.
@@ -1795,7 +1856,7 @@ mod entry_semantics_tests {
         assert!(rv.is_nil());
 
         // SandboxMain (test roots) with an END tail terminates cleanly.
-        let codes = compile_call_body("log('sandbox', 1)");
+        let codes = compile_call_body("log(\"sandbox\", 1)");
         let rv = run_sandbox_codes(codes).expect("sandbox END tail terminates cleanly");
         assert!(rv.is_nil());
     }

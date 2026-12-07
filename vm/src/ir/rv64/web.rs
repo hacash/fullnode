@@ -166,6 +166,14 @@ impl<'a> WebWalk<'a> {
         if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
             return self.record_expr(&*w.node);
         }
+        // C3-R1: struct wrapper transparency — a field read's slot reads
+        // live inside its `read` subtree.
+        if let Some(n) = node.as_any().downcast_ref::<IRNodeTyped>() {
+            return self.record_expr(&*n.node);
+        }
+        if let Some(f) = node.as_any().downcast_ref::<IRNodeFieldRead>() {
+            return self.record_expr(&*f.read);
+        }
         let op = match Bytecode::try_from_u8(node.bytecode()) {
             Ok(o) => o,
             Err(_) => return,
@@ -266,6 +274,16 @@ impl<'a> WebWalk<'a> {
     pub(crate) fn walk_stmt(&mut self, node: &dyn IRNode) {
         if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
             return self.walk_stmt(&*w.node);
+        }
+        // C3-R1: struct wrapper transparency — same no-count convention as
+        // WRAP (`stmt_one` unwraps identically, the numbering stays
+        // aligned; the emit-side struct statement arms advance the cursor
+        // over the inner array's own sub positions).
+        if let Some(n) = node.as_any().downcast_ref::<IRNodeTyped>() {
+            return self.walk_stmt(&*n.node);
+        }
+        if let Some(f) = node.as_any().downcast_ref::<IRNodeFieldRead>() {
+            return self.walk_stmt(&*f.read);
         }
         if node.as_any().downcast_ref::<IRNodeEmpty>().is_some()
             || node.as_any().downcast_ref::<IRNodeText>().is_some()
@@ -484,6 +502,13 @@ pub(crate) fn stmt_walk_count(node: &dyn IRNode) -> usize {
     if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
         return stmt_walk_count(&*w.node);
     }
+    // C3-R1: struct wrapper transparency (same no-count convention as WRAP).
+    if let Some(n) = node.as_any().downcast_ref::<IRNodeTyped>() {
+        return stmt_walk_count(&*n.node);
+    }
+    if let Some(f) = node.as_any().downcast_ref::<IRNodeFieldRead>() {
+        return stmt_walk_count(&*f.read);
+    }
     if node.as_any().downcast_ref::<IRNodeEmpty>().is_some()
         || node.as_any().downcast_ref::<IRNodeText>().is_some()
     {
@@ -526,6 +551,14 @@ pub(crate) fn stmt_walk_count(node: &dyn IRNode) -> usize {
 pub(crate) fn mark_cond_reads(node: &dyn IRNode, cond_read: &mut Vec<bool>) {
     if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
         return mark_cond_reads(&*w.node, cond_read);
+    }
+    // C3-R1: struct wrapper transparency (a field read in a loop condition
+    // is a loop-carried read).
+    if let Some(n) = node.as_any().downcast_ref::<IRNodeTyped>() {
+        return mark_cond_reads(&*n.node, cond_read);
+    }
+    if let Some(f) = node.as_any().downcast_ref::<IRNodeFieldRead>() {
+        return mark_cond_reads(&*f.read, cond_read);
     }
     if let Some(s) = slot_get_index(node) {
         let s = s as usize;
@@ -1421,6 +1454,13 @@ pub(crate) fn count_literal_sites(nodes: &[Box<dyn IRNode>]) -> usize {
         if let Some(w) = n.as_any().downcast_ref::<IRNodeWrapOne>() {
             return walkc(&*w.node, count);
         }
+        // C3-R1: struct wrapper transparency (exact site counts).
+        if let Some(t) = n.as_any().downcast_ref::<IRNodeTyped>() {
+            return walkc(&*t.node, count);
+        }
+        if let Some(f) = n.as_any().downcast_ref::<IRNodeFieldRead>() {
+            return walkc(&*f.read, count);
+        }
         let op = match Bytecode::try_from_u8(n.bytecode()) {
             Ok(o) => o,
             Err(_) => return,
@@ -1508,6 +1548,13 @@ pub(crate) fn slot_use_counts(nodes: &[Box<dyn IRNode>]) -> (Vec<usize>, Vec<usi
     fn walkc(n: &dyn IRNode, reads: &mut Vec<usize>, writes: &mut Vec<usize>) {
         if let Some(w) = n.as_any().downcast_ref::<IRNodeWrapOne>() {
             return walkc(&*w.node, reads, writes);
+        }
+        // C3-R1: struct wrapper transparency (exact access counts).
+        if let Some(t) = n.as_any().downcast_ref::<IRNodeTyped>() {
+            return walkc(&*t.node, reads, writes);
+        }
+        if let Some(f) = n.as_any().downcast_ref::<IRNodeFieldRead>() {
+            return walkc(&*f.read, reads, writes);
         }
         let op = match Bytecode::try_from_u8(n.bytecode()) {
             Ok(o) => o,
@@ -1649,6 +1696,14 @@ pub(crate) fn effective_single(node: &dyn IRNode) -> Option<&dyn IRNode> {
     if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
         return effective_single(&*w.node);
     }
+    // C3-R1: struct wrapper transparency (a sideband around an arm's single
+    // statement is not a second statement).
+    if let Some(n) = node.as_any().downcast_ref::<IRNodeTyped>() {
+        return effective_single(&*n.node);
+    }
+    if let Some(f) = node.as_any().downcast_ref::<IRNodeFieldRead>() {
+        return effective_single(&*f.read);
+    }
     if let Some(arr) = node.as_any().downcast_ref::<IRNodeArray>() {
         let mut eff = arr.subs.iter().filter(|s| !is_zero_byte_stmt(&***s));
         let first = eff.next()?;
@@ -1740,6 +1795,15 @@ pub(crate) fn default_predecessor(
 pub(crate) fn is_pure_cond(node: &dyn IRNode, tracked: &[bool]) -> bool {
     if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
         return is_pure_cond(&*w.node, tracked);
+    }
+    // C3-R1: struct wrapper transparency — a field read faults on its
+    // bounds (an ITEMGET subtree), so it views as that subtree and keeps
+    // the conservative `_ => false` default.
+    if let Some(n) = node.as_any().downcast_ref::<IRNodeTyped>() {
+        return is_pure_cond(&*n.node, tracked);
+    }
+    if let Some(f) = node.as_any().downcast_ref::<IRNodeFieldRead>() {
+        return is_pure_cond(&*f.read, tracked);
     }
     let op = match Bytecode::try_from_u8(node.bytecode()) {
         Ok(o) => o,

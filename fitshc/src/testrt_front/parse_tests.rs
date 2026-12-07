@@ -46,8 +46,8 @@ fn parses_account_and_deploy_steps() {
         account alice = "alice-pass"
         account bob = "bob-pass"
 
-        deploy Pool = { by: alice, gas: 60, construct: 0x01 }
-        deploy Pool2 = { by: bob, gas: 60 }
+        deploy Pool = { by: alice, gas_max: 60, construct: 0x01 }
+        deploy Pool2 = { by: bob, gas_max: 60 }
     "#,
     )
     .unwrap_or_else(|e| panic!("{e}"));
@@ -90,16 +90,18 @@ fn storage_literals_become_chain_key_bytes() {
 }
 
 /// GP-B1 T3: the map deploy grammar — keys in any order, each at
-/// most once, optional commas, `{ }` = all defaults; the fused stem
-/// slots as `src:`; const names ride the gas/construct slots.
+/// most once, optional commas, `{ }` = all defaults; the `src` slot
+/// carries a stem (C6: exact `.fitsh` / `.code` names too — resolved at
+/// the deploy-source resolution); const names ride the gas_max/construct
+/// slots.
 #[test]
 fn deploy_map_form_keys_any_order_and_defaults() {
     let rt = parse(
         r#"
         const GAS_C = 60
         deploy A = { }
-        deploy B = { gas: 30 }
-        deploy C = { construct: 0xfeed, by: alice, gas: GAS_C }
+        deploy B = { gas_max: 30 }
+        deploy C = { construct: 0xfeed, by: alice, gas_max: GAS_C }
         deploy D = { src: "stem/Source", by: alice }
     "#,
     )
@@ -119,7 +121,7 @@ fn deploy_map_form_keys_any_order_and_defaults() {
     );
     assert_eq!(b.gas, Some(30));
     assert_eq!(c.by.as_deref(), Some("alice"));
-    assert_eq!(c.gas, Some(60), "const name rides the gas slot");
+    assert_eq!(c.gas, Some(60), "const name rides the gas_max slot");
     assert_eq!(c.construct.as_deref(), Some(&[0xfe, 0xed][..]));
     assert_eq!(d.lib_path.as_deref(), Some("stem/Source"));
 }
@@ -143,10 +145,14 @@ fn retired_tuple_form_is_the_plain_shape_error() {
     }
 }
 
-/// GP-B1 T3: duplicate and unknown map keys are directed errors naming
-/// the deploy and the key.
+/// GP-B1 T3: duplicate map keys (and the retired `gas` spelling) are
+/// directed errors naming the deploy and the key. C9 wire-B (plan task 9)
+/// re-homed the UNKNOWN-key face: a non-built-in key is a brace BINDING —
+/// accepted at parse, matched against the unit's slot tables at plan time
+/// (the plan-time unknown-name error is pinned in
+/// `burn_wire_tests::unknown_brace_slot_is_a_directed_error`).
 #[test]
-fn deploy_map_duplicate_and_unknown_keys_are_directed() {
+fn deploy_map_duplicate_keys_and_retired_gas_are_directed() {
     for (src, needle) in [
         (
             "deploy A = { by: alice, by: bob }",
@@ -156,11 +162,18 @@ fn deploy_map_duplicate_and_unknown_keys_are_directed() {
             "deploy A = { src: \"s\", src: \"t\" }",
             "duplicate map key 'src'",
         ),
-        ("deploy A = { gas: 1, gas: 2 }", "duplicate map key 'gas'"),
+        (
+            "deploy A = { gas_max: 1, gas_max: 2 }",
+            "duplicate map key 'gas_max'",
+        ),
         (
             "deploy A = { construct: 0x0102, construct: 0x0304 }",
             "duplicate map key 'construct'",
         ),
+        // C6: the bare `gas` key spelling is retired with a directed
+        // error naming the `gas_max` replacement.
+        ("deploy A = { gas: 1 }", "map key 'gas' is retired"),
+        ("deploy A = { gas: 1 }", "write 'gas_max'"),
     ] {
         let err = match parse(src) {
             Err(e) => e,
@@ -168,12 +181,27 @@ fn deploy_map_duplicate_and_unknown_keys_are_directed() {
         };
         assert!(err.contains(needle), "{src}: want '{needle}' in: {err}");
     }
-    let err = match parse("deploy A = { to: alice }") {
-        Err(e) => e,
-        Ok(_) => panic!("unknown key must be a directed error"),
+    // C9 wire-B: a non-built-in key parses as a binding (the value grammar
+    // is the lockscript instance map's — account name / integer / bool /
+    // address); builtins keep winning by match order.
+    let s = parse("deploy A = { to: alice, FLAG: true }").expect("non-built-in keys are bindings");
+    let crate::testrt_front::StepRt::Deploy(dep) = &s.steps[0] else {
+        panic!("the deploy step")
     };
-    assert!(err.contains("unknown map key 'to'"), "{err}");
-    assert!(err.contains("src / by / gas / construct"), "{err}");
+    assert_eq!(
+        dep.bindings,
+        vec![
+            (
+                "to".to_string(),
+                crate::lockscript::InstanceConst::Account("alice".to_string()),
+            ),
+            (
+                "FLAG".to_string(),
+                crate::lockscript::InstanceConst::Bool(true),
+            ),
+        ],
+        "unknown keys ride the brace-binding table verbatim"
+    );
 }
 
 /// Golden T7 C1: the retired `deploy X by alice` modifier form answers
@@ -213,7 +241,70 @@ fn expect_revert_is_a_directed_error() {
         err.contains("expect_revert is no longer supported"),
         "{err}"
     );
-    assert!(err.contains("r[0] == false"), "{err}");
+    assert!(err.contains("r[\"ok\"] == false"), "{err}");
+}
+
+/// C7: a positional receipt subscript on a receipt-carrying name is the
+/// directed retire error (receipts are maps; `r["ok"]` is the successor).
+#[test]
+fn receipt_subscripts_are_a_directed_retire_error() {
+    let err = match parse(
+        r#"
+    lib main = 255
+    lib test = 254
+    account alice = "alice-pass"
+
+    function touch() {
+        var v = 1
+    }
+    function root() {
+        var r = main.touch()
+        assert r[0] == false
+    }
+"#,
+    ) {
+        Err(e) => e,
+        Ok(_) => panic!("receipt subscripts must fail parse"),
+    };
+    assert!(err.contains("receipt subscripts are retired"), "{err}");
+    assert!(err.contains("r[\"ok\"]"), "{err}");
+    // A deploy receipt's address key is part of the same law.
+    let err = match parse(
+        r#"
+    lib main = 255
+    lib test = 254
+    account alice = "alice-pass"
+
+    function root() {
+        var d = test.deploy("C", 0x)
+        var v = test.view(d[6], "get_x")
+    }
+"#,
+    ) {
+        Err(e) => e,
+        Ok(_) => panic!("deploy receipt address subscripts must fail parse"),
+    };
+    assert!(err.contains("receipt subscripts are retired"), "{err}");
+    // The non-receipt spellings stay legal: a list subscript on a
+    // non-receipt name, and the map key read on a receipt.
+    parse(
+        r#"
+    lib main = 255
+    lib test = 254
+    account alice = "alice-pass"
+
+    function touch() {
+        var v = 1
+    }
+    function root() {
+        var l = [1, 2]
+        assert l[0] == 1
+        var r = main.touch()
+        assert r["ok"]
+    }
+"#,
+    )
+    .unwrap_or_else(|e| panic!("list subscripts and map reads stay legal: {e}"));
 }
 
 /// GP-B1 T2: the closed-set error names the six binding keywords and
@@ -225,7 +316,9 @@ fn expect_revert_is_a_directed_error() {
 fn closed_set_error_lists_the_six_keywords_and_the_hook_pointers() {
     for src in [
         "acount alice = \"alice-pass\"",
-        "balance bob hac = 5:248",
+        // (plain integer mantissa: a tight `N:unit` amount would die in the
+        // tokenizer's retirement error before this parser-level pin fires)
+        "balance bob hac = 5",
         "balance bob sat = 200000",
         "storage App 0x0102 = 0x0304",
         "advance 2",
@@ -236,7 +329,8 @@ fn closed_set_error_lists_the_six_keywords_and_the_hook_pointers() {
             Ok(_) => panic!("{src:?} must be rejected"),
         };
         assert!(
-            err.contains("account / define / include / deploy / const / lib / function"),
+            // §8.6.5: `struct` joined the closed declaration set.
+            err.contains("account / define / include / deploy / const / lib / struct / function"),
             "{src}: {err}"
         );
         assert!(err.contains("test.* hooks"), "{src}: {err}");
@@ -295,8 +389,8 @@ fn prepare_prelude_produces_ordered_resolved_steps() {
         r#"pragma fitsh 1.0.0
 debug sec {
 account alice = "backend-alice"
-deploy C = { by: alice, gas: 60 }
-deploy C2 = { src: "C", by: alice, gas: 60 }
+deploy C = { by: alice, gas_max: 60 }
+deploy C2 = { src: "C", by: alice, gas_max: 60 }
 
 lib main = 255
 lib test = 254
@@ -341,6 +435,7 @@ function root() {
         &[],
         false,
         false,
+        vm::lang::syntax::GuardLevel::L2,
         Default::default(),
         Vec::new(),
     )
@@ -390,6 +485,7 @@ fn prepare(dir: &Path, entry: &str) -> Result<usize, String> {
         false,
         false,
         false,
+        vm::lang::syntax::GuardLevel::L2,
         &Default::default(),
     )
     .map(|p| p.sections.len())
@@ -644,7 +740,7 @@ fn lib_slot_pair_parses_at_segment_top() {
     function root() {
         test.gas(99)
         var r = main.submit()
-        assert r[0]
+        assert r["ok"]
     }
 
     function submit() {
@@ -754,6 +850,23 @@ fn duplicate_lib_name_is_an_error() {
     assert!(err.contains("duplicate lib 'foo'"), "{err}");
 }
 
+/// plan §7.1: one slot binds at most once per segment — two different
+/// names claiming the same slot is a binding conflict (mirrors the
+/// function-body `bind_lib` law); the reserved pair itself stays exact and
+/// cannot collide (255 != 254).
+#[test]
+fn duplicate_lib_slot_is_an_error() {
+    let err = match parse("\n    lib foo = 5\n    lib bar = 5\n") {
+        Err(e) => e,
+        Ok(_) => panic!("duplicate lib slot must be rejected"),
+    };
+    assert!(err.contains("duplicate lib slot 5"), "{err}");
+    // The harness pair keeps its exact slots and different names: legal.
+    let rt = parse("\n    lib main = 255\n    lib test = 254\n")
+        .unwrap_or_else(|e| panic!("the reserved pair stays legal: {e}"));
+    assert_eq!(rt.libs.len(), 2);
+}
+
 /// plan §domain-table: a segment using `main.` / `test.` without the pair at its
 /// top is a compile error — main and test independently.
 #[test]
@@ -761,7 +874,7 @@ fn missing_slot_declarations_are_compile_errors() {
     let src = r#"
     function root() {
         var r = main.touch()
-        assert r[0]
+        assert r["ok"]
     }
 
     function touch() {
@@ -792,7 +905,7 @@ fn missing_slot_declarations_are_compile_errors() {
     function root() {
         test.height()
         var r = main.touch()
-        assert r[0]
+        assert r["ok"]
     }
 
     function touch() {
@@ -1016,7 +1129,7 @@ debug sec {
     }
     function root_touch() {
         var r = main.touch()
-        assert r[0]
+        assert r["ok"]
     }
 }
 "#;
@@ -1029,6 +1142,7 @@ debug sec {
         false,
         false,
         false,
+        vm::lang::syntax::GuardLevel::L2,
         &Default::default(),
     );
     assert!(
@@ -1044,6 +1158,7 @@ debug sec {
         false,
         false,
         false,
+        vm::lang::syntax::GuardLevel::L2,
         &Default::default(),
     ) {
         Err(e) => e,
@@ -1098,7 +1213,7 @@ debug sec {
     }
     function root_touch() {
         var r = main.touch()
-        assert r[0]
+        assert r["ok"]
     }
 }
 "#,
@@ -1136,6 +1251,7 @@ debug sec {
         &[],
         false,
         false,
+        vm::lang::syntax::GuardLevel::L2,
         Default::default(),
         Vec::new(),
     )
@@ -1279,6 +1395,61 @@ fn override_family_mismatch_is_the_directed_family_error() {
     assert_eq!(ok.consts[0].value, vm::Value::U8(5));
 }
 
+/// Plan §3.3 / D5 parity in debug sections: uint narrowing checks range
+/// (`const X: u8 = 300` and override `300` fail with overflow), `Address <-> Bytes`
+/// shares one cluster with 21B/version validation, and overriding an untyped
+/// default (`const N = 1`) with a cross-cluster value fails.
+#[test]
+fn section_const_same_cluster_range_and_addr_bytes_parity() {
+    use vm::fitshc::ConstOverride;
+
+    let err = match parse("const X: u8 = 300") {
+        Err(e) => e,
+        Ok(_) => panic!("300 overflows u8"),
+    };
+    assert!(err.contains("integer 300 overflows u8"), "{err}");
+
+    let err = match parse_with("const X: u8", &[("X".to_string(), ConstOverride::Int(300))]) {
+        Err(e) => e,
+        Ok(_) => panic!("override 300 overflows u8"),
+    };
+    assert!(err.contains("integer 300 overflows u8"), "{err}");
+
+    let err = match parse_with(
+        "const N = 1",
+        &[("N".to_string(), ConstOverride::Bool(true))],
+    ) {
+        Err(e) => e,
+        Ok(_) => panic!("bool override on untyped int default must fail"),
+    };
+    assert!(err.contains("does not fit the declared type"), "{err}");
+
+    // Same-cluster Address <-> Bytes works on both literal and override paths.
+    let mut raw = [0u8; field::Address::SIZE];
+    raw[0] = field::Address::VERSION_CONTRACT;
+    raw[field::Address::SIZE - 1] = 0x55;
+    let addr = field::Address::from(raw);
+    let addr_hex = format!("0x{}", hex::encode(addr.as_bytes()));
+
+    let rt = parse(&format!(
+        "const B: bytes = {}\nconst A: address = {addr_hex}",
+        addr.to_readable()
+    ))
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        rt.consts[0].value,
+        vm::Value::Bytes(addr.as_bytes().to_vec())
+    );
+    assert_eq!(rt.consts[1].value, vm::Value::Address(addr));
+
+    // Invalid Bytes -> Address fails validation.
+    let err = match parse("const A: address = 0x0102") {
+        Err(e) => e,
+        Ok(_) => panic!("2-byte bytes must not convert to address"),
+    };
+    assert!(!err.is_empty());
+}
+
 /// IMP-3 e2e: each real source layer feeds a value-less segment const
 /// through the actual prepare path — fitsh.toml `[const]`, state.json
 /// `const`, a state.json contract-version anchor (typed `: address`), CLI
@@ -1302,14 +1473,22 @@ debug sec {{
     }}
     function root_touch() {{
         var r = main.touch()
-        assert r[0]
+        assert r["ok"]
     }}
 }}
 "#
         )
     };
     let prep = |dir: &Path, entry: &str, state: &str, cli: &super::RunOverrides| {
-        prepare_file_in_flavor(&dir.join(entry), state, false, false, false, cli)
+        prepare_file_in_flavor(
+            &dir.join(entry),
+            state,
+            false,
+            false,
+            false,
+            vm::lang::syntax::GuardLevel::L2,
+            cli,
+        )
     };
 
     // (a) all sources empty → the directed error, through the real path.
@@ -1379,4 +1558,199 @@ debug sec {{
         prep(&dir, "s.test.fitsh", "{}", &cli)
             .unwrap_or_else(|e| panic!("CLI --const must feed the segment const: {e}"));
     }
+}
+
+// ---------------------------------------------------------------------------
+// §8.6.5 (m2-scanfix): `struct` declarations in the closed set + `ref T`
+// type tokens on segment function signatures.
+// ---------------------------------------------------------------------------
+
+use super::{SectionFieldTy, SectionStructRt};
+use vm::ValueTy;
+
+/// A struct declaration parses and registers (name + fields + line), and a
+/// segment function may carry `ref T` / struct-name types on both the
+/// parameter and the return side — the signature rides the WP-C scanner's
+/// R6 tail grammar, the wire bases are `Compo` (ref form) and `bytes`
+/// (value form, plan §8.2/D-S1).
+#[test]
+fn parses_struct_declarations_and_ref_typed_functions() {
+    let rt = parse(
+        r#"
+        struct Point { x: u64, y: u64 }
+        struct `Token` { owner: address, payload: bytes }
+        struct Pair { left: Point, right: ref Point, tag: bytes }
+        function grow(t: ref Token) -> ref Token { return t }
+        function mk(p: Point) -> Point { return p }
+        lib main = 255
+    "#,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let want_structs: Vec<SectionStructRt> = vec![
+        SectionStructRt {
+            name: "Point".to_string(),
+            fields: vec![
+                ("x".to_string(), SectionFieldTy::Scalar(ValueTy::U64)),
+                ("y".to_string(), SectionFieldTy::Scalar(ValueTy::U64)),
+            ],
+            line: rt.structs[0].line,
+        },
+        SectionStructRt {
+            name: "Token".to_string(),
+            fields: vec![
+                (
+                    "owner".to_string(),
+                    SectionFieldTy::Scalar(ValueTy::Address),
+                ),
+                (
+                    "payload".to_string(),
+                    SectionFieldTy::Scalar(ValueTy::Bytes),
+                ),
+            ],
+            line: rt.structs[1].line,
+        },
+        SectionStructRt {
+            name: "Pair".to_string(),
+            fields: vec![
+                (
+                    "left".to_string(),
+                    SectionFieldTy::Named("Point".to_string()),
+                ),
+                (
+                    "right".to_string(),
+                    SectionFieldTy::RefNamed("Point".to_string()),
+                ),
+                ("tag".to_string(), SectionFieldTy::Scalar(ValueTy::Bytes)),
+            ],
+            line: rt.structs[2].line,
+        },
+    ];
+    assert_eq!(
+        rt.structs, want_structs,
+        "structs register with their fields"
+    );
+    let grow = rt.functions.iter().find(|f| f.name == "grow").unwrap();
+    assert_eq!(grow.params, vec![("t".to_string(), ValueTy::Compo)]);
+    assert_eq!(grow.ret_ty, Some(ValueTy::Compo));
+    let mk = rt.functions.iter().find(|f| f.name == "mk").unwrap();
+    assert_eq!(mk.params, vec![("p".to_string(), ValueTy::Bytes)]);
+    assert_eq!(mk.ret_ty, Some(ValueTy::Bytes));
+}
+
+/// The closed-set laws hold for struct declarations too: one namespace
+/// (a struct re-declares, or collides with a const), no empty struct, no
+/// duplicate fields, unclosed braces diagnosed, and a raw (escaped)
+/// struct name binds its text.
+#[test]
+fn struct_declarations_follow_the_closed_set_laws() {
+    // (SectionRt carries a non-Debug IR node box, so the error side is
+    // extracted with a match, not `unwrap_err`.)
+    let err_of = |src: &str| match parse(src) {
+        Ok(_) => panic!("expected the closed-set rejection: {src}"),
+        Err(e) => e,
+    };
+    // duplicate struct name
+    let err = err_of("struct P { x: u64 }\nstruct P { y: u64 }\n");
+    assert!(err.contains("duplicate name 'P'"), "{err}");
+    // collision with a const
+    let err = err_of("struct K { x: u64 }\nconst K = 1\n");
+    assert!(err.contains("duplicate name 'K'"), "{err}");
+    // collision with a lib row
+    let err = err_of("struct main { x: u64 }\n");
+    assert!(err.contains("reserved harness slot name"), "{err}");
+    // empty struct (D-S8)
+    let err = err_of("struct Empty { }\n");
+    assert!(err.contains("has no fields"), "{err}");
+    // duplicate field
+    let err = err_of("struct P { x: u64, x: bytes }\n");
+    assert!(err.contains("duplicate field 'x'"), "{err}");
+    // unclosed declaration
+    let err = err_of("struct P { x: u64\n");
+    assert!(
+        err.contains("not closed") || err.contains("expected") || err.contains("struct field"),
+        "{err}"
+    );
+    // reserved keyword in a struct field NAME needs the escape
+    let rt = parse("struct P { `type`: bytes, ok: u64 }\n").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(rt.structs[0].fields[0].0, "type");
+}
+
+/// A bodyless `function` in front of a `struct` declaration is the
+/// missing-`{` shape error (the sibling-declaration law grew with the
+/// closed set) — the struct's `{ .. }` must not become the function body.
+#[test]
+fn struct_is_a_sibling_declaration_for_bodyless_functions() {
+    let err = match parse("function f(a: u64)\nstruct P { x: u64 }\n") {
+        Ok(_) => panic!("expected the missing-body error"),
+        Err(e) => e,
+    };
+    assert!(
+        err.contains("has no { .. } body"),
+        "the function must answer the missing-body error, got: {err}"
+    );
+}
+
+// ------------------------------------------------------------------
+// G-13 (CHANGES: test-track warning parity with the build path): a
+// varlen struct whose fixed head exceeds the 255-byte value-form
+// envelope carries the C1/D2-a advisory. On the build path it rides
+// ParseState::warnings; the test track used to drop it — the section's
+// own struct table resolved through the no-warning wrapper, and the
+// entry compile's TestsCompile warnings had no reader. Both carriers
+// now surface (PreparedSection::warnings + the printed compile
+// warnings). Unit face below: the section field carries the advisory;
+// a legal table carries none.
+// ------------------------------------------------------------------
+
+#[test]
+fn g13_varlen_head_advisory_rides_the_section_warnings() {
+    let dir = include_dir("g13-big-head");
+    let fields: Vec<String> = (0..33).map(|i| format!("f{i}: u64")).collect();
+    let src = format!(
+        "pragma fitsh 1.0.0\n debug sec {{\n    struct Big {{ {}, blob: bytes }}\n    \
+         lib main = 255\n    lib test = 254\n    function t1() {{ assert 1 == 1 }}\n}}\n",
+        fields.join(", ")
+    );
+    write_file(&dir, "big.test.fitsh", &src);
+    let prepared = prepare_file_in_flavor(
+        &dir.join("big.test.fitsh"),
+        "{}",
+        false,
+        false,
+        false,
+        vm::lang::syntax::GuardLevel::L2,
+        &Default::default(),
+    )
+    .expect("prepare");
+    let warnings = &prepared.sections[0].warnings;
+    assert_eq!(
+        warnings.len(),
+        1,
+        "exactly the oversized-head advisory: {warnings:?}"
+    );
+    assert!(
+        warnings[0].contains("struct 'Big'") && warnings[0].contains("fixed head"),
+        "advisory must name the struct and the fixed head: {}",
+        warnings[0]
+    );
+
+    // Negative face: a legal varlen table (head 8 ≤ 255) carries no warning.
+    let small = "pragma fitsh 1.0.0\n debug sec {\n    struct Small { a: u64, blob: bytes }\n    \
+         lib main = 255\n    lib test = 254\n    function t1() { assert 1 == 1 }\n}\n";
+    write_file(&dir, "small.test.fitsh", small);
+    let prepared = prepare_file_in_flavor(
+        &dir.join("small.test.fitsh"),
+        "{}",
+        false,
+        false,
+        false,
+        vm::lang::syntax::GuardLevel::L2,
+        &Default::default(),
+    )
+    .expect("prepare");
+    assert!(
+        prepared.sections[0].warnings.is_empty(),
+        "a legal table must stay warning-free: {:?}",
+        prepared.sections[0].warnings
+    );
 }

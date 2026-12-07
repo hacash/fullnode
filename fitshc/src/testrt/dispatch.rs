@@ -86,21 +86,22 @@ impl<'a> TestRtHost<'a> {
     ///
     /// BTP T5: a leading RECEIPT scopes the match to THAT transaction's
     /// logs. The receipt is looked up BY VALUE against this root's
-    /// submission history (last equal receipt wins; a 7-item deploy receipt
-    /// matches by its first six items); a receipt that was never submitted
-    /// here is a directed error. Without a leading receipt the root-wide
-    /// behavior is unchanged.
+    /// submission history (last equal receipt wins; a deploy receipt — the
+    /// status map plus the `address` key — matches by its six status keys);
+    /// a receipt that was never submitted here is a directed error. Without
+    /// a leading receipt the root-wide behavior is unchanged.
     ///
-    /// VM-boundary note: the VM rejects a Tuple nested inside the packed
-    /// argv (`TupleItem::new` → `check_tuple_item`, CastBeValueFail 76), so
-    /// `test.expect_log(r, emitter, …)` with the raw receipt tuple `r` in a
-    /// MULTI-argument call cannot cross the call boundary. Two spellings
-    /// carry the receipt to this hook (both resolved by [`Self::receipt_scope`]):
-    /// (a) the tuple ALONE — a single-argument call rides the Raw argv
-    /// (`test.expect_log(r)`); (b) the six items EXPANDED
-    /// (`test.expect_log(r[0], r[1], r[2], r[3], r[4], r[5], emitter?, …)`),
-    /// recognized by the leading `Bool` that no ordinary pattern can start
-    /// with. Both are logged in docs.loc/PENDING-DECISIONS.md (T5).
+    /// VM-boundary note (C7 shape): the receipt is a MAP (keys ok / error /
+    /// code / gas_compute / gas_resource / gas_storage; deploys add
+    /// `address`), so `test.expect_log(r, emitter, …)` carries the whole
+    /// map as ONE argv value. Two spellings reach this hook (both resolved
+    /// by [`Self::receipt_scope`]): (a) the map ALONE
+    /// (`test.expect_log(r, …)`); (b) the map's six status values EXPANDED
+    /// (`test.expect_log(r["ok"], r["error"], r["code"], r["gas_compute"],
+    /// r["gas_resource"], r["gas_storage"], emitter?, …)`), recognized by
+    /// the leading `Bool` that no ordinary pattern can start with. The
+    /// retired positional-tuple spellings (`r[0]`, …) answer the frontend's
+    /// directed subscript error before a run starts.
     fn expect_log(&self, args: &[Value]) -> Result<Value, sys::Error> {
         if args.is_empty() {
             return Err(self
@@ -179,32 +180,29 @@ impl<'a> TestRtHost<'a> {
     /// consumed)))` — the call carries a receipt that this root submitted;
     /// the LAST equal receipt is the match source and the first `consumed`
     /// arguments were the receipt. Two shapes are recognized (see the
-    /// `expect_log` VM-boundary note): a receipt TUPLE as the single
-    /// argument (Raw argv), or the receipt's six items EXPANDED in leading
-    /// position (a leading `Bool` — no ordinary pattern can start with one).
-    /// `Ok(None)` — no receipt shape present (the no-receipt behavior is
-    /// unchanged). `Err` — a receipt-shaped call that was never submitted
-    /// in this root.
+    /// `expect_log` VM-boundary note): a receipt MAP as the single argument
+    /// (carrying the six status keys — C7 shape), or the map's six status
+    /// values EXPANDED in leading position (a leading `Bool` — no ordinary
+    /// pattern can start with one). `Ok(None)` — no receipt shape present
+    /// (the no-receipt behavior is unchanged). `Err` — a receipt-shaped
+    /// call that was never submitted in this root.
     fn receipt_scope(
         &self,
         args: &[Value],
         surface: &str,
     ) -> Result<Option<(&super::ReceiptRecord, usize)>, sys::Error> {
-        // Shape (a): one receipt tuple as the whole argv (a single-argument
-        // call arrives unpacked and re-wrapped by `unpack_argv`).
+        // Shape (a): one receipt map as the whole argv (a single-argument
+        // call arrives unpacked by `unpack_argv`).
         if let Some(v) = args.first()
-            && let Some(items) = tuple_items(v)
+            && let Some(items) = receipt_map_items(v)
         {
-            if items.len() >= 6 && matches!(items.first(), Some(Value::Bool(_))) {
-                return self
-                    .lookup_receipt(&items[..6], surface)
-                    .map(|opt| opt.map(|rec| (rec, 1)));
-            }
-            return Ok(None);
+            return self
+                .lookup_receipt(&items, surface)
+                .map(|opt| opt.map(|rec| (rec, 1)));
         }
-        // Shape (b): the receipt items expanded in leading position —
-        // ≥6 arguments, the first a `Bool` (the receipt's `ok`). Ordinary
-        // patterns never start with a Bool, so this is unambiguous.
+        // Shape (b): the receipt's map values expanded in leading position —
+        // ≥6 arguments, the first a `Bool` (`r["ok"]`). Ordinary patterns
+        // never start with a Bool, so this is unambiguous.
         if matches!(args.first(), Some(Value::Bool(_))) && args.len() >= 6 {
             return self
                 .lookup_receipt(&args[..6], surface)
@@ -214,11 +212,12 @@ impl<'a> TestRtHost<'a> {
     }
 
     /// The by-value receipt lookup: the LAST history entry equal to `key`
-    /// (a 7-item deploy receipt matches by its first six items). Returns the
-    /// whole [`ReceiptRecord`] — `expect_log` reads `.logs`, the O4
-    /// `test.fail_*` hooks read `.obs`, both under the same lookup law.
-    /// `surface` names the calling hook in the directed-miss error (the
-    /// expect_log callers keep the historic text byte-identical).
+    /// (the six status items in canonical key order; a deploy receipt's
+    /// extra `address` key never takes part). Returns the whole
+    /// [`ReceiptRecord`] — `expect_log` reads `.logs`, the O4 `test.fail_*`
+    /// hooks read `.obs`, both under the same lookup law. `surface` names
+    /// the calling hook in the directed-miss error (the expect_log callers
+    /// keep the historic text byte-identical).
     fn lookup_receipt(
         &self,
         key: &[Value],
@@ -241,10 +240,10 @@ impl<'a> TestRtHost<'a> {
     /// O4 (plan §4.8, orchestration §1.5): the structured failure facts of a
     /// submitted receipt — `test.fail_kind(r)` / `test.fail_code(r)` /
     /// `test.fail_value(r)`. The receipt rides the `expect_log` lookup law
-    /// (by its first six tuple items, LAST equal wins — two receipts whose
-    /// six items are equal are indistinguishable; harmless here because
-    /// every fact these hooks return is derivable from that same text and
-    /// gas, plan §4.8).
+    /// (by its six status items, LAST equal wins — two receipts whose six
+    /// items are equal are indistinguishable; harmless here because every
+    /// fact these hooks return is derivable from that same text and gas,
+    /// plan §4.8).
     ///
     /// Returns (plan §4.8 table):
     /// - `fail_kind`: `"require" | "throw" | "abort" | "assert"` (the trap,
@@ -288,11 +287,10 @@ impl<'a> TestRtHost<'a> {
     /// The `fail_*` receipt lookup: the same two shapes as
     /// [`Self::receipt_scope`], but a receipt is REQUIRED (the hooks have no
     /// receipt-less form) and the miss message names the hook. The deploy
-    /// receipt's seventh item (r[6] = the new contract address) rides along
-    /// when the whole seven-tuple is the single argument — `unpack_argv`
-    /// flattens it, so the shape arrives as six receipt items + one
-    /// trailing Address (the same first-six law expect_log documents).
-    /// Any OTHER trailing argument is a directed error.
+    /// receipt's `address` key needs no special case since C7: the whole
+    /// map is ONE argv value, so `test.fail_kind(r)` carries the deploy
+    /// receipt exactly like a submit receipt (the lookup matches by the six
+    /// status keys). Any OTHER trailing argument is a directed error.
     fn fail_receipt(
         &self,
         args: &[Value],
@@ -302,19 +300,15 @@ impl<'a> TestRtHost<'a> {
         let scoped = self.receipt_scope(args, &surface)?;
         let Some((rec, consumed)) = scoped else {
             return Err(self.fault(&format!(
-                "test.{hook} takes one receipt (the `main.*()` six-tuple `r`, or its \
-                 six items expanded — the same shapes as test.expect_log)"
+                "test.{hook} takes one receipt (the `main.*()` receipt map `r`, or its \
+                 six status values expanded — the same shapes as test.expect_log)"
             )));
         };
         if consumed != args.len() {
-            let deploy_address_tail =
-                args.len() == consumed + 1 && matches!(args.last(), Some(Value::Address(_)));
-            if !deploy_address_tail {
-                return Err(self.fault(&format!(
-                    "test.{hook} takes ONLY the receipt (got {} trailing arguments)",
-                    args.len() - consumed
-                )));
-            }
+            return Err(self.fault(&format!(
+                "test.{hook} takes ONLY the receipt (got {} trailing arguments)",
+                args.len() - consumed
+            )));
         }
         Ok(rec)
     }
@@ -479,20 +473,21 @@ impl<'a> TestRtHost<'a> {
                 }
                 Ok(amt)
             }
-            // T11 (GP-C1): a plain unsigned integer counts zhu — the
-            // landing type of the tight amount literal (`100:248` desugars
-            // to `10000000000u64` through the field::Amount authority).
-            // `coin_u128(v, UNIT_ZHU)` is the exact constructor the
-            // `zhu_to_hac` / `unit_to_hac` natives wrap, so the literal
-            // spelling and the native call are value-identical in every
-            // amount slot (same canonical bytes, same setting-line text).
+            // C4: the amount literal (`100hac` / `100h248`) emits the
+            // canonical Amount bytes directly, so the bytes arm carries it.
+            // A plain unsigned integer counts zhu — the plain-integer
+            // spelling: `coin_u128(v, UNIT_ZHU)` is the exact constructor
+            // the `zhu_to_hac` / `unit_to_hac` natives wrap, so a bare
+            // integer and the unit-suffix literal land value-identically
+            // in every amount slot (same canonical bytes, same
+            // setting-line text).
             Some(Value::U8(n)) => Ok(Amount::coin_u128(*n as u128, field::UNIT_ZHU)),
             Some(Value::U16(n)) => Ok(Amount::coin_u128(*n as u128, field::UNIT_ZHU)),
             Some(Value::U32(n)) => Ok(Amount::coin_u128(*n as u128, field::UNIT_ZHU)),
             Some(Value::U64(n)) => Ok(Amount::coin_u128(*n as u128, field::UNIT_ZHU)),
             Some(Value::U128(n)) => Ok(Amount::coin_u128(*n, field::UNIT_ZHU)),
             _ => Err(sys::Error::fault(format!(
-                "{what} argument {idx} must be Amount bytes or a zhu integer (the N:unit amount literal / zhu_to_hac form)"
+                "{what} argument {idx} must be Amount bytes or a zhu integer (the Nhac amount literal / zhu_to_hac form)"
             ))),
         }
     }
@@ -722,13 +717,13 @@ impl<'a> TestRtHost<'a> {
             "fee" => {
                 // Golden T7 C3 (was BTP T5 / WP9b F9.1 amount TEXT): `test.fee`
                 // takes an Amount VALUE — the same input law as `test.set_hac`
-                // (`zhu_to_hac` / `unit_to_hac` / … bytes, and since T11 the
-                // tight literal form directly: `test.fee(1:248)` lands as the
-                // desugared zhu integer). The retired text form (`"1:248"`)
-                // gets no directed hint: it fails `arg_amount`'s decode with
-                // the generic shape error, like any other non-Amount bytes.
-                // `test.new_tx()` still resets the draft to the file
-                // default (1:240).
+                // (`zhu_to_hac` / `unit_to_hac` / … bytes, and since C4 the
+                // amount literal directly: `test.fee(1hac)` hands the
+                // literal's canonical Amount bytes to `arg_amount`). The
+                // retired text form (`"1:248"`) gets no directed hint: it
+                // fails `arg_amount`'s decode with the generic shape error,
+                // like any other non-Amount bytes. `test.new_tx()` still
+                // resets the draft to the file default (1:240).
                 let amt = Self::arg_amount(&args, 0, "test.fee")?;
                 if amt.is_negative() {
                     return Err(self.fault("test.fee: amount is negative"));
@@ -1400,13 +1395,6 @@ fn log_pattern_candidates(v: &Value) -> Option<Vec<String>> {
     Some(out)
 }
 
-pub(super) fn tuple_items(v: &Value) -> Option<Vec<Value>> {
-    match v {
-        Value::Tuple(t) => Some(t.to_vec()),
-        _ => None,
-    }
-}
-
 pub(super) fn pack_tuple(items: Vec<Value>) -> Value {
     match items.len() {
         0 => Value::Nil,
@@ -1418,13 +1406,14 @@ pub(super) fn pack_tuple(items: Vec<Value>) -> Value {
     }
 }
 
-/// TEXT-ONLY fallback anchor (pre-O4 behavior, kept unparsed by the r[2]
-/// feed since O4 — plan §6 O4 "r[2] now fed by structure"): the integer carried by
-/// `require failed: <N>[uXX]`, parsed from the normalized text; nil for
-/// every other receipt. O4's [`require_code_of`] replaced it as the r[2]
-/// source (structure first, "the rest are nil" — no text fallback there); this
-/// function survives as the documented old face and the differential
-/// anchor for the top-level equivalence tests (spec §2.6).
+/// TEXT-ONLY fallback anchor (pre-O4 behavior, kept unparsed by the
+/// receipt's `code` key since O4 — plan §6 O4 "code now fed by structure"):
+/// the integer carried by `require failed: <N>[uXX]`, parsed from the
+/// normalized text; nil for every other receipt. O4's [`require_code_of`]
+/// replaced it as the source (structure first, "the rest are nil" — no
+/// text fallback there); this function survives as the documented old face
+/// and the differential anchor for the top-level equivalence tests
+/// (spec §2.6).
 #[allow(dead_code)]
 fn require_code_value(error: Option<&str>) -> Value {
     let Some(rest) = error.and_then(|t| t.strip_prefix("require failed: ")) else {
@@ -1447,8 +1436,10 @@ fn require_code_value(error: Option<&str>) -> Value {
     }
 }
 
-/// O4 (plan §6 O4, spec §2.6): the STRUCTURAL `r[2]` — the trap's require
-/// value fed straight from the receipt's exit observation. Only a require
+/// O4 (plan §6 O4, spec §2.6): the STRUCTURAL `code` value (the receipt
+/// map's `code` key since C7; the positional `r[2]` before it) — the
+/// trap's require value fed straight from the receipt's exit observation.
+/// Only a require
 /// trap at the TOP LEVEL (depth 0) with an integer value yields the value
 /// (at its native width — the DSL `==` compares uints by value across
 /// widths, so `r[2] == 404` semantics are unchanged; the old text parse
@@ -1472,22 +1463,81 @@ fn require_code_of(r: &Receipt) -> Value {
     Value::Nil
 }
 
-/// The receipt as `(ok, error, require_code, gas_c, gas_r, gas_s)`.
-/// `require_code` (`r[2]`) is the STRUCTURAL require value since O4 (see
-/// [`require_code_of`]) — before O4 it was the text parse
-/// (`require_code_value`). `r[1]` stays the receipt text.
-pub fn receipt_value(r: &Receipt) -> Value {
-    let items = vec![
+/// The receipt's status keys, in canonical order (CHANGES C7). This is the
+/// receipt-history lookup order, the expanded-argv recognition order and
+/// the map's insertion order (the map itself re-sorts by key bytes).
+pub const RECEIPT_KEYS: [&str; 6] = [
+    "ok",
+    "error",
+    "code",
+    "gas_compute",
+    "gas_resource",
+    "gas_storage",
+];
+
+/// The canonical receipt items straight from a [`Receipt`] — the same six
+/// values the receipt map carries under [`RECEIPT_KEYS`]. The receipt
+/// history's lookup key (identical to the pre-C7 positional tuple's item
+/// order: ok, error, require code, gas c/r/s).
+pub fn receipt_items(r: &Receipt) -> Vec<Value> {
+    vec![
         Value::Bool(r.ok),
         Value::Bytes(r.error.clone().map(|e| e.into_bytes()).unwrap_or_default()),
         require_code_of(r),
         Value::U64(r.gas_compute),
         Value::U64(r.gas_resource),
         Value::U64(r.gas_storage),
-    ];
-    match TupleItem::new(items) {
-        Ok(t) => Value::Tuple(t),
-        Err(e) => panic!("receipt tuple pack failed: {e:?}"),
+    ]
+}
+
+/// The six status items of a receipt VALUE (the C7 map shape), in
+/// [`RECEIPT_KEYS`] order. `None` when the value is not a map carrying all
+/// six keys (an ordinary map answers `None` — not a receipt).
+pub fn receipt_map_items(v: &Value) -> Option<Vec<Value>> {
+    let compo = v.compo_ref().ok()?;
+    if !compo.is_map() {
+        return None;
+    }
+    let map = compo.map_ref().ok()?;
+    RECEIPT_KEYS
+        .iter()
+        .map(|k| map.get(k.as_bytes()).cloned())
+        .collect()
+}
+
+/// The receipt as a MAP (CHANGES C7 — the positional six-tuple is retired,
+/// and with it the `r[0]` subscript spellings): keys [`RECEIPT_KEYS`].
+/// `code` is the STRUCTURAL require value since O4 (see [`require_code_of`])
+/// — before O4 it was the text parse (`require_code_value`); `error` stays
+/// the receipt text.
+pub fn receipt_value(r: &Receipt) -> Value {
+    receipt_map_value(receipt_items(r))
+}
+
+/// The deploy receipt (CHANGES C7): the status map plus the new contract's
+/// address under the `address` key (the retired positional seventh item,
+/// `r[6]`).
+pub fn deploy_receipt_value(r: &Receipt, addr: Address) -> Value {
+    let mut map = std::collections::BTreeMap::new();
+    for (k, v) in RECEIPT_KEYS.iter().zip(receipt_items(r)) {
+        map.insert(k.as_bytes().to_vec(), v);
+    }
+    map.insert(b"address".to_vec(), Value::Address(addr));
+    match CompoItem::map(map) {
+        Ok(c) => Value::Compo(c),
+        Err(e) => panic!("receipt map pack failed: {e:?}"),
+    }
+}
+
+/// Pack the canonical items into the receipt map value.
+fn receipt_map_value(items: Vec<Value>) -> Value {
+    let mut map = std::collections::BTreeMap::new();
+    for (k, v) in RECEIPT_KEYS.iter().zip(items) {
+        map.insert(k.as_bytes().to_vec(), v);
+    }
+    match CompoItem::map(map) {
+        Ok(c) => Value::Compo(c),
+        Err(e) => panic!("receipt map pack failed: {e:?}"),
     }
 }
 

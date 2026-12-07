@@ -14,6 +14,8 @@ pub enum CompiledCode {
     Bytecode(Vec<u8>),
 }
 
+pub use crate::lang::syntax::{GuardLevel, StructEnv};
+
 /// One projected lib binding of a compile unit: `(name, slot, address)`
 /// (plan §domain-table: call indexes are fixed when the unit projects its domain
 /// table, so the slot rides the binding, not the list position). Ascending
@@ -257,6 +259,8 @@ pub fn compile_body(
         // WP5 (C-2): assert-lines off on every pre-WP5 wrapper.
         false,
         false,
+        // Struct-free path (no schema table in scope).
+        &StructEnv::default(),
     )
 }
 
@@ -280,6 +284,7 @@ pub fn compile_unit_body(
     file: Option<&str>,
     call_table: &crate::rt::HeaderCallTable,
     unit_fns: Vec<crate::lang::SpliceFn>,
+    structs: &StructEnv,
 ) -> Ret<(IRNodeArray, CompiledCode, SourceMap)> {
     let mut warnings = Vec::new();
     compile_body_with_macros(
@@ -299,6 +304,7 @@ pub fn compile_unit_body(
         // assert-rewrite law; the switch only arms contract compilation.
         false,
         false,
+        structs,
     )
 }
 
@@ -328,6 +334,8 @@ pub fn compile_body_optlibs(
         // WP5 (C-2): assert-lines off on every pre-WP5 wrapper.
         false,
         false,
+        // Struct-free path (no schema table in scope).
+        &StructEnv::default(),
     )
 }
 
@@ -363,6 +371,8 @@ pub fn compile_body_with_spans(
         // WP5 (C-2): assert-lines off on every pre-WP5 wrapper.
         false,
         false,
+        // Struct-free path (no schema table in scope).
+        &StructEnv::default(),
     )
 }
 
@@ -395,6 +405,9 @@ pub(super) fn compile_body_with_macros(
     assert_lines: bool,
     // Size switch: `require <code>, cond` → `assert cond` in the artifact.
     require_as_assert: bool,
+    // Struct environment (M2-core): empty on every struct-free path —
+    // byte-identical to the pre-struct compiler there.
+    structs: &StructEnv,
 ) -> Ret<(IRNodeArray, CompiledCode, SourceMap)> {
     // Function/abstract bodies may omit the trailing terminator HVM requires
     // (rt::ensure_terminal_instruction): append a virtual `end` statement. The
@@ -471,7 +484,22 @@ pub(super) fn compile_body_with_macros(
     // T3: cross-contract call checks (own functions incl. rv64im, direct
     // parents, direct libraries with headers). Empty/disabled on every
     // non-contract path — the kernel-body and library-payload callers below.
-    if call_table.enabled {
+    // CHANGES C8 (D8-a): also arm when any lookup table is populated. The
+    // old own-signature-only arms made framed checks (same-cluster /
+    // nominal / fingerprint / container-exact) silently skip whenever a
+    // caller without its own struct/container signatures called typed
+    // parent / library functions — coverage depended on the caller using
+    // type syntax. Injecting the tables is zero-byte (the checks emit no
+    // code).
+    // C2/G3: the own-function signature table arms the injection too, so
+    // the framed call-argument checks no longer depend on the
+    // `--header-check` master switch — check when a signature table exists,
+    // skip when it does not. Header
+    // LOADING stays switch-gated (`--header-check` / `--header-path`
+    // decide whether parent/library tables exist at all); the `enabled`
+    // short-circuits inside the engine keep the NAME checks on their
+    // master switch.
+    if call_table.enabled || call_table.has_lookup_tables() || !call_table.own_funcs.is_empty() {
         syntax = syntax.with_header_checks(call_table.clone());
     }
 
@@ -481,31 +509,76 @@ pub(super) fn compile_body_with_macros(
         syntax = syntax.with_unit_fns(unit_fns);
     }
 
+    // M2-core: the struct environment (schemas + param/ret shapes). Empty
+    // keeps the exact pre-struct behavior.
+    if !structs.schemas.is_empty() || !structs.param_l1.is_empty() || structs.ret_l1.is_some() {
+        syntax = syntax.with_structs(structs.clone());
+    }
+
     let (irnodes, source_map, body_warnings) = syntax.parse_with_warnings()?;
     warnings.extend(body_warnings);
 
-    let compiled = if is_ircode {
-        let ircodes = drop_irblock_wrap(irnodes.serialize()?)?;
-        // WP-R6: the degraded early-return shape (result slot + placeholder
-        // jumps backfilled at codegen) has no serializable IR form — an
-        // ircode body cannot use statement-position early returns in spliced
-        // (bare-name unit-function call) code.
-        if crate::ir::take_active_splice_serialized() {
-            return Err(
-                "statement-position early return in a spliced body is not supported for \
-                 ircode bodies: the degraded form (result slot + exit jumps) is not \
-                 serializable; use the bytecode backend"
-                    .into(),
-            );
+    // C9 wire-A (plan task 2): the emission window brackets the bytecode
+    // emission — it freezes this body's parse-time const-reference tally and
+    // collects the regions the IRNodeConstRef markers recorded, publishing
+    // the C9BodyRecord in the claim slot (parse_func / parse_top claim it
+    // right after this returns). The ircode path emits no bytecode (IR
+    // serialization), so its record carries the tally with an empty region
+    // set — exactly the "references in a non-burnable function" face.
+    let compiled = crate::ir::c9_body_window(|| {
+        if is_ircode {
+            let ircodes = drop_irblock_wrap(irnodes.serialize()?)?;
+            // WP-R6: the degraded early-return shape (result slot + placeholder
+            // jumps backfilled at codegen) has no serializable IR form — an
+            // ircode body cannot use statement-position early returns in spliced
+            // (bare-name unit-function call) code.
+            if crate::ir::take_active_splice_serialized() {
+                return Err(
+                    "statement-position early return in a spliced body is not supported for \
+                     ircode bodies: the degraded form (result slot + exit jumps) is not \
+                     serializable; use the bytecode backend"
+                        .into(),
+                );
+            }
+            let codes = convert_ir_to_runtime_bytecode(&ircodes).map_err(|e| e.to_string())?;
+            verify_bytecodes(&codes).map_err(|e| e.to_string())?;
+            Ok(CompiledCode::IrCode(ircodes))
+        } else {
+            let bts = irnodes.codegen().map_err(|e| e.to_string())?;
+            verify_bytecodes(&bts).map_err(|e| e.to_string())?;
+            Ok(CompiledCode::Bytecode(bts))
         }
-        let codes = convert_ir_to_runtime_bytecode(&ircodes).map_err(|e| e.to_string())?;
-        verify_bytecodes(&codes).map_err(|e| e.to_string())?;
-        CompiledCode::IrCode(ircodes)
-    } else {
-        let bts = irnodes.codegen().map_err(|e| e.to_string())?;
-        verify_bytecodes(&bts).map_err(|e| e.to_string())?;
-        CompiledCode::Bytecode(bts)
-    };
+    })?;
 
     Ok((irnodes, compiled, source_map))
+}
+
+/// D16-a test support (CHANGES C3-R1): the full macro/struct compile for the
+/// rv64 backend's wrapper-transparency contract test. `compile_body_with_macros`
+/// itself is `pub(super)`; the rv64 test tree sits outside this module, so
+/// this forwarding wrapper hands it a caller-supplied struct table (the same
+/// entry the kernel path uses since C3-R2).
+#[cfg(test)]
+pub(crate) fn compile_body_with_structs_for_tests(
+    body_tokens: Vec<Token>,
+    structs: &StructEnv,
+) -> Ret<(IRNodeArray, CompiledCode, SourceMap)> {
+    let mut warnings = Vec::new();
+    compile_body_with_macros(
+        body_tokens,
+        Vec::new(),
+        &[],
+        &[],
+        false,
+        &[],
+        &[],
+        None,
+        &Default::default(),
+        &mut warnings,
+        false,
+        Vec::new(),
+        false,
+        false,
+        structs,
+    )
 }

@@ -326,6 +326,7 @@ pub(crate) fn plan(
                 let mut vals: Vec<u128> = Vec::with_capacity(n as usize);
                 let mut all_lit = true;
                 let mut nested = false;
+                let mut nb_acc: Option<u64> = None;
                 for (i, e) in arr.subs[..n as usize].iter().enumerate() {
                     walk(
                         &**e,
@@ -355,6 +356,37 @@ pub(crate) fn plan(
                         all_lit = false;
                         continue;
                     }
+                    if ty == Ty::Bytes {
+                        // C3-B2 S4: a same-width value-form struct
+                        // container — every element a fixed-length bytes
+                        // wire with ONE compile-time length (the
+                        // D11-a bytes slot at container scale)
+                        let Some(nb) = static_bytes_len(&**e, slot, pairs, lst) else {
+                            return errf!(
+                                "rv64 lower: opcode PACKLIST is outside the \
+                                 translatable kernel subset (element {i} is a bytes \
+                                 value without a static byte length — the struct \
+                                 container keeps every element at one compile-time \
+                                 wire width; bind computed-length values through a \
+                                 scalar container)"
+                            );
+                        };
+                        nb_acc = Some(match nb_acc {
+                            None => nb,
+                            Some(prev) if prev == nb => nb,
+                            Some(prev) => {
+                                return errf!(
+                                    "rv64 lower: opcode PACKLIST is outside the \
+                                     translatable kernel subset (element {i} is {nb}B \
+                                     wide but the container's first element fixed \
+                                     {prev}B — the same-width family keeps every \
+                                     element at one wire width)"
+                                );
+                            }
+                        });
+                        all_lit = false;
+                        continue;
+                    }
                     if ty != Ty::Int {
                         return errf!(
                             "rv64 lower: opcode PACKLIST is outside the translatable \
@@ -372,18 +404,36 @@ pub(crate) fn plan(
                         None => all_lit = false,
                     }
                 }
-                if !nested {
+                // C3-B2 S4: the FrameBytes path never joins the element-
+                // width replay (the rows are byte-addressed wires — the
+                // ew table does not apply)
+                if !nested && nb_acc.is_none() {
                     lst.width_ops.push(WidthOp::Pack(idx, n as usize, src));
                 }
                 lst.grow_to(idx);
                 slot[idx] = SlotTy::List;
                 seen[idx] = true;
                 needs_zero[idx] = false;
-                lst.kind[idx] = if all_lit {
-                    ListKind::Rodata { n }
+                if let Some(nb) = nb_acc {
+                    // C3-B2 S4: the struct container — N fixed-length
+                    // wire rows in one frame block (the FrameStatic law:
+                    // static length N, the fill budget LIST_BLOCK_MAX / nb
+                    // checked here — the elements' lengths are
+                    // literal-exact, no deferred replay dependency)
+                    if n * nb > LIST_BLOCK_MAX {
+                        return errf!(
+                            "rv64 lower: opcode PACKLIST is outside the \
+                             translatable kernel subset ({n} × {nb}B struct elements \
+                             exceed the {LIST_BLOCK_MAX}B list block budget)"
+                        );
+                    }
+                    lst.kind[idx] = ListKind::FrameBytes { n, nb };
+                    slot[idx] = SlotTy::ListBytes;
+                } else if all_lit {
+                    lst.kind[idx] = ListKind::Rodata { n }
                 } else {
-                    ListKind::FrameStatic { n }
-                };
+                    lst.kind[idx] = ListKind::FrameStatic { n }
+                }
                 lst.lits[idx] = vals;
                 Ok(())
             }
@@ -393,6 +443,34 @@ pub(crate) fn plan(
             ),
         }
     }
+    /// C3-B2 S4: the static wire length of a container element — a
+    /// fold-root same-width construction (the packcat mark's oracle), a
+    /// bytes literal, or an address value (its kernel bytes ARE the 21
+    /// content bytes). `None` = dynamic length → the container refuses
+    /// the element.
+    fn static_bytes_len<'b>(
+        elem: &dyn IRNode,
+        slot: &[SlotTy],
+        pairs: &PairPlan,
+        _lst: &ListSt<'b>,
+    ) -> Option<u64> {
+        let view = shape_view(elem);
+        if let Some(arr) = view.as_any().downcast_ref::<IRNodeArray>()
+            && arr.inst == Bytecode::IRLIST
+            && let Some(first) = arr.subs.first()
+            && let Some(&(_, _, snb)) = pairs.packcat_root.get(&node_addr(fuse_unwrap(&**first)))
+        {
+            return snb;
+        }
+        if let Some(b) = bytes_literal(view) {
+            return Some(b.len() as u64);
+        }
+        if node_res_ty(elem, slot) == Ok(Ty::Address) {
+            return Some(21);
+        }
+        None
+    }
+
     /// T16: provisional uint width of an int expression during the walk —
     /// literals/casts answer exactly; a GET of an Int slot uses the legacy
     /// u64 assumption (the final validation below rejects any body whose
@@ -629,6 +707,37 @@ pub(crate) fn plan(
                 local_frame,
             );
         }
+        // C3-R1: struct wrapper transparency — a creation/retyping sideband
+        // views as its inner node (the PUT arm then routes the list-shape
+        // through list_create_src), a field read as its ITEMGET subtree
+        // (the ITEMGET arm types the receiver slot exactly like a plain
+        // container read).
+        if let Some(n) = node.as_any().downcast_ref::<IRNodeTyped>() {
+            return walk(
+                &*n.node,
+                slot,
+                seen,
+                needs_zero,
+                lst,
+                pairs,
+                conditional,
+                has_input,
+                local_frame,
+            );
+        }
+        if let Some(f) = node.as_any().downcast_ref::<IRNodeFieldRead>() {
+            return walk(
+                &*f.read,
+                slot,
+                seen,
+                needs_zero,
+                lst,
+                pairs,
+                conditional,
+                has_input,
+                local_frame,
+            );
+        }
         let op = Bytecode::try_from_u8(node.bytecode()).map_err(|e| format!("rv64 lower: {e}"))?;
         // Writes under IRIF/CHOOSE/IRWHILE do not dominate later reads.
         let inner_cond = conditional
@@ -729,6 +838,427 @@ pub(crate) fn plan(
                 let _ = aop;
                 return Ok(());
             }
+            // C3-R6/S2: the struct field compound `q.x op= v` — the §8.10
+            // 9-leaf lowering (see field_compound_stmt_parts). Consumed with
+            // exactly the compound item assignment semantics above (RHS-first
+            // value/index walk, the receiver validated against the slot table
+            // without walking its GET as a value, the same WidthOp::Compound
+            // element-width law). The ref struct's base is a plain list slot,
+            // so a same-width uint field is the admitted store shape.
+            if let Some((value, receiver, index, aop)) = field_compound_stmt_parts(node) {
+                let rs = list_receiver_slot(receiver, slot, Bytecode::ITEMSET)?;
+                let kty = node_res_ty(index, slot)?;
+                if kty != Ty::Int {
+                    return errf!(
+                        "rv64 lower: opcode ITEMSET is outside the translatable kernel \
+                         subset (the list index must be a u64 value)"
+                    );
+                }
+                let vty = node_res_ty(value, slot)?;
+                if vty != Ty::Int {
+                    return errf!(
+                        "rv64 lower: opcode ITEMSET is outside the translatable kernel \
+                         subset (the compound-assignment value must be a u64 value)"
+                    );
+                }
+                walk(
+                    value,
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    inner_cond,
+                    has_input,
+                    local_frame,
+                )?;
+                walk(
+                    index,
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    inner_cond,
+                    has_input,
+                    local_frame,
+                )?;
+                lst.grow_to(rs);
+                lst.width_ops.push(WidthOp::Compound(rs, value));
+                lst.itemset[rs] = true;
+                let _ = aop;
+                return Ok(());
+            }
+            // C3-R6/S2: the struct field write `q.x = v` — the §8.10 statement
+            // array (`recv; idx; *v*; ITEMSET; POP`, see field_write_stmt_parts).
+            // Same admission as the IRNodeTriple ITEMSET arm below (map
+            // receivers have no array form from the parser — a map-shaped
+            // array falls through to that arm's canonical reject). The
+            // subtrees walk in evaluation order (receiver read, index, value).
+            if let Some((receiver, index, value)) = field_write_stmt_parts(node)
+                && !slot_get_index(receiver)
+                    .map(|i| is_map_slot(slot.get(i as usize).copied().unwrap_or(SlotTy::None)))
+                    .unwrap_or(false)
+            {
+                let rs = list_receiver_slot(receiver, slot, Bytecode::ITEMSET)?;
+                let kty = node_res_ty(index, slot)?;
+                if kty != Ty::Int {
+                    return errf!(
+                        "rv64 lower: opcode ITEMSET is outside the translatable kernel \
+                         subset (the list index must be a u64 value)"
+                    );
+                }
+                let vty = node_res_ty(value, slot)?;
+                if vty == Ty::List {
+                    // T17: item_set's check_scalar runs FIRST — a list
+                    // value is the 76 face before any index check.
+                    if list_slot_get(value, slot).is_none() {
+                        return errf!(
+                            "rv64 lower: opcode ITEMSET is outside the translatable kernel \
+                             subset (the stored value is a list expression with effects; \
+                             bind it to a variable first)"
+                        );
+                    }
+                    lst.grow_to(rs);
+                    lst.itemset[rs] = true;
+                    return Ok(());
+                }
+                if vty != Ty::Int {
+                    return errf!(
+                        "rv64 lower: opcode ITEMSET is outside the translatable kernel \
+                         subset (the stored value must be a u64 value; the interpreter \
+                         would store it and only a later read of the element faults)"
+                    );
+                }
+                walk(
+                    receiver,
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    inner_cond,
+                    has_input,
+                    local_frame,
+                )?;
+                walk(
+                    index,
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    inner_cond,
+                    has_input,
+                    local_frame,
+                )?;
+                walk(
+                    value,
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    inner_cond,
+                    has_input,
+                    local_frame,
+                )?;
+                lst.grow_to(rs);
+                lst.width_ops.push(WidthOp::Store(rs, value));
+                lst.itemset[rs] = true;
+                return Ok(());
+            }
+            // C3-B2 R4: the value-form field compound `p.x op= v` — the
+            // D-S16 chain on the struct's BYTES slot (`v; GET p; PU8 off;
+            // DUPN 2; read…; ROLL 3; op; BUFSET; PUT p`, see
+            // value_field_compound_stmt_parts). Same admission as the
+            // IRNodeTriple BUFSET arm (bytes receiver, u16-checked offset,
+            // uint source); the arithmetic runs at the field width in the
+            // lowering, so only the operand species is checked here. The
+            // subtrees walk in evaluation order (RHS value first, then the
+            // receiver read and the offset).
+            if let Some((value, receiver, ost, put_slot, _aop)) =
+                value_field_compound_stmt_parts(node)
+            {
+                let ps = bytes_receiver_slot(receiver, slot, Bytecode::BUFSET)?;
+                if ps != put_slot as usize {
+                    return errf!(
+                        "rv64 lower: opcode BUFSET is outside the translatable kernel \
+                         subset (the field write's GET/PUT tails name different slots)"
+                    );
+                }
+                let oty = node_res_ty(ost, slot)?;
+                if oty != Ty::Int {
+                    return errf!(
+                        "rv64 lower: opcode BUFSET is outside the translatable kernel \
+                         subset (the write start must be a u64 value)"
+                    );
+                }
+                let vty = node_res_ty(value, slot)?;
+                if vty != Ty::Int {
+                    return errf!(
+                        "rv64 lower: opcode BUFSET is outside the translatable kernel \
+                         subset (the compound field value must be a uint scalar — the \
+                         D3 exact-width law keeps the arithmetic in the field's own \
+                         width)"
+                    );
+                }
+                walk(
+                    value,
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    inner_cond,
+                    has_input,
+                    local_frame,
+                )?;
+                walk(
+                    receiver,
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    inner_cond,
+                    has_input,
+                    local_frame,
+                )?;
+                walk(
+                    ost,
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    inner_cond,
+                    has_input,
+                    local_frame,
+                )?;
+                seen[ps] = true;
+                return Ok(());
+            }
+            // C3-B2 R4: the value-form field write `p.x = v` — the §8.10
+            // statement array on the struct's BYTES slot (`GET p; PU8 off;
+            // v; BUFSET; PUT p`, see value_field_write_stmt_parts). Same
+            // admission as the IRNodeTriple BUFSET arm.
+            if let Some((receiver, ost, src, put_slot)) = value_field_write_stmt_parts(node) {
+                let ps = bytes_receiver_slot(receiver, slot, Bytecode::BUFSET)?;
+                if ps != put_slot as usize {
+                    return errf!(
+                        "rv64 lower: opcode BUFSET is outside the translatable kernel \
+                         subset (the field write's GET/PUT tails name different slots)"
+                    );
+                }
+                let oty = node_res_ty(ost, slot)?;
+                if oty != Ty::Int {
+                    return errf!(
+                        "rv64 lower: opcode BUFSET is outside the translatable kernel \
+                         subset (the write start must be a u64 value)"
+                    );
+                }
+                let sty = node_res_ty(src, slot)?;
+                if sty != Ty::Bytes && sty != Ty::Int {
+                    return errf!(
+                        "rv64 lower: opcode BUFSET is outside the translatable kernel \
+                         subset (the written value must be bytes or a uint scalar — \
+                         the interpreter extracts its canonical bytes; address values \
+                         are not in the kernel subset)"
+                    );
+                }
+                walk(
+                    receiver,
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    inner_cond,
+                    has_input,
+                    local_frame,
+                )?;
+                walk(
+                    ost,
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    inner_cond,
+                    has_input,
+                    local_frame,
+                )?;
+                walk(
+                    src,
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    inner_cond,
+                    has_input,
+                    local_frame,
+                )?;
+                seen[ps] = true;
+                return Ok(());
+            }
+            // C3-B2 S4: the value-container field compound `coll[i].x op=
+            // v` — the D-S16 chain on a struct container row (see
+            // item_field_compound_stmt_parts). The container's rows are
+            // fixed-length wires (FrameBytes); the patch reads the old
+            // field bytes in place and stores the op result at the row
+            // offset (item_get yields fresh copies — no row alias). The
+            // subtrees walk in evaluation order (RHS value, index).
+            if let Some((value, coll, idx, off, _aop)) = item_field_compound_stmt_parts(node)
+                && slot_get_index(coll)
+                    .filter(|&i| {
+                        matches!(
+                            slot.get(i as usize),
+                            Some(SlotTy::List) | Some(SlotTy::ListBytes)
+                        ) && matches!(lst.kind.get(i as usize), Some(ListKind::FrameBytes { .. }))
+                    })
+                    .is_some()
+            {
+                let rs = slot_get_index(coll).unwrap() as usize;
+                let kty = node_res_ty(idx, slot)?;
+                if kty != Ty::Int {
+                    return errf!(
+                        "rv64 lower: opcode ITEMSET is outside the translatable kernel \
+                         subset (the list index must be a u64 value)"
+                    );
+                }
+                let vty = node_res_ty(value, slot)?;
+                if vty != Ty::Int {
+                    return errf!(
+                        "rv64 lower: opcode BUFSET is outside the translatable kernel \
+                         subset (the compound field value must be a uint scalar — the \
+                         D3 exact-width law keeps the arithmetic in the field's own \
+                         width)"
+                    );
+                }
+                let ListKind::FrameBytes { nb, .. } = lst.kind[rs] else {
+                    unreachable!("arm checked the FrameBytes kind")
+                };
+                if off >= nb {
+                    return errf!(
+                        "rv64 lower: opcode BUFSET is outside the translatable kernel \
+                         subset (the field offset {off} is outside the {nb}B element wire)"
+                    );
+                }
+                walk(
+                    value,
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    inner_cond,
+                    has_input,
+                    local_frame,
+                )?;
+                walk(
+                    idx,
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    inner_cond,
+                    has_input,
+                    local_frame,
+                )?;
+                return Ok(());
+            }
+            // C3-B2 S4: the value-container field patch `coll[i].x = v` —
+            // the D-S10 chain on a struct container row (see
+            // item_field_patch_stmt_parts). Same in-place store discipline;
+            // the value is a uint scalar whose canonical byte run stays
+            // inside the row (a bytes value's runtime length would resize
+            // the row — the same-width family keeps every row at the
+            // container's compile-time wire width).
+            if let Some((coll, idx, value, off)) = item_field_patch_stmt_parts(node)
+                && slot_get_index(coll)
+                    .filter(|&i| {
+                        matches!(
+                            slot.get(i as usize),
+                            Some(SlotTy::List) | Some(SlotTy::ListBytes)
+                        ) && matches!(lst.kind.get(i as usize), Some(ListKind::FrameBytes { .. }))
+                    })
+                    .is_some()
+            {
+                let rs = slot_get_index(coll).unwrap() as usize;
+                let kty = node_res_ty(idx, slot)?;
+                if kty != Ty::Int {
+                    return errf!(
+                        "rv64 lower: opcode ITEMSET is outside the translatable kernel \
+                         subset (the list index must be a u64 value)"
+                    );
+                }
+                let sty = node_res_ty(value, slot)?;
+                let ListKind::FrameBytes { nb, .. } = lst.kind[rs] else {
+                    unreachable!("arm checked the FrameBytes kind")
+                };
+                if off >= nb {
+                    return errf!(
+                        "rv64 lower: opcode BUFSET is outside the translatable kernel \
+                         subset (the field offset {off} is outside the {nb}B element wire)"
+                    );
+                }
+                if sty != Ty::Int {
+                    return errf!(
+                        "rv64 lower: opcode BUFSET is outside the translatable kernel \
+                         subset (the written value must be a uint scalar — a bytes \
+                         value's runtime length would resize the row, and the \
+                         same-width family keeps every row at the container's \
+                         compile-time {nb}B wire width)"
+                    );
+                }
+                // the value's canonical byte run must stay inside the row —
+                // a wider scalar spills into the following field's bytes
+                // (the interpreter writes exactly the value's canonical
+                // bytes; modeled only within the fixed row)
+                let wv = provisional_int_width(value, slot).map(|w| (w / 8).max(1) as u64);
+                let Some(wv) = wv else {
+                    return errf!(
+                        "rv64 lower: opcode BUFSET is outside the translatable kernel \
+                         subset (the written value has no static width — pin it \
+                         with an explicit cast; the row keeps its compile-time \
+                         {nb}B wire width)"
+                    );
+                };
+                if off + wv > nb {
+                    return errf!(
+                        "rv64 lower: opcode BUFSET is outside the translatable kernel \
+                         subset (a {wv}B value at offset {off} would spill past the \
+                         {nb}B element wire — the same-width family keeps every \
+                         row inside its wire)"
+                    );
+                }
+                walk(
+                    idx,
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    inner_cond,
+                    has_input,
+                    local_frame,
+                )?;
+                walk(
+                    value,
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    inner_cond,
+                    has_input,
+                    local_frame,
+                )?;
+                return Ok(());
+            }
             // T8: the high-slot local compound assignment `x op= v`
             // (slot ≥ 64) — intercepted BEFORE the generic child walk so
             // the slot's read+write is typed exactly like the XOP arm
@@ -781,6 +1311,24 @@ pub(crate) fn plan(
         ) && list_create_src(node).is_none();
         if seq_arr {
             if let Some(arr) = node.as_any().downcast_ref::<IRNodeArray>() {
+                // C3-B2 S1: the body-level decode guard block — the whole
+                // array is one native unit (the guard's value is the input
+                // wire). Its value sub walks (events/widths join the walk
+                // like any expression); the check leaves carry none.
+                if let Some((wire, _size, ..)) = decode_guard_block_parts(node) {
+                    walk(
+                        wire,
+                        slot,
+                        seen,
+                        needs_zero,
+                        lst,
+                        pairs,
+                        inner_cond,
+                        has_input,
+                        local_frame,
+                    )?;
+                    return Ok(());
+                }
                 // a block keeps its tail value iff it is IRLIST/IRBLOCKR
                 // (the eval-position block arm mirrors this exactly: only
                 // those two ops keep; a pair at such a tail would have no
@@ -1432,7 +1980,24 @@ pub(crate) fn plan(
                         .push((ms, &*n.subz, Bytecode::ITEMSET, kind));
                     return Ok(());
                 }
-                let rs = list_receiver_slot(&*n.subx, slot, op)?;
+                // C3-B2 S4: a struct container (ListBytes + FrameBytes
+                // kind) admits the mutation paths its fixed-row model
+                // lowers; a map-snapshot ListBytes keeps the reject.
+                let rs = match slot_get_index(&*n.subx).map(|i| i as usize) {
+                    Some(i) if matches!(slot.get(i), Some(SlotTy::List)) => i,
+                    Some(i)
+                        if matches!(slot.get(i), Some(SlotTy::ListBytes))
+                            && matches!(lst.kind.get(i), Some(ListKind::FrameBytes { .. })) =>
+                    {
+                        i
+                    }
+                    _ => {
+                        return errf!(
+                            "rv64 lower: opcode ITEMSET is outside the translatable \
+                             kernel subset (the receiver must be a list variable)"
+                        );
+                    }
+                };
                 let kty = node_res_ty(&*n.suby, slot)?;
                 if kty != Ty::Int {
                     return errf!(
@@ -1453,6 +2018,56 @@ pub(crate) fn plan(
                     }
                     lst.grow_to(rs);
                     lst.itemset[rs] = true;
+                    return Ok(());
+                }
+                // C3-B2 S4: a whole-element store `coll[i] = wire` on a
+                // struct container — the wire's static length must equal
+                // the row width (the model keeps every element at nb
+                // bytes); the copy lands in the row in place (fresh
+                // row copies never alias — the value-copy semantics)
+                if vty == Ty::Bytes && matches!(lst.kind.get(rs), Some(ListKind::FrameBytes { .. }))
+                {
+                    let ListKind::FrameBytes { nb, .. } = lst.kind[rs] else {
+                        unreachable!("checked above")
+                    };
+                    let Some(wire) = static_bytes_len(&*n.subz, slot, pairs, lst) else {
+                        return errf!(
+                            "rv64 lower: opcode ITEMSET is outside the translatable kernel \
+                             subset (the stored wire has no static byte length — the \
+                             struct container keeps every element at one compile-time \
+                             width)"
+                        );
+                    };
+                    if wire != nb {
+                        return errf!(
+                            "rv64 lower: opcode ITEMSET is outside the translatable kernel \
+                             subset (a {wire}B wire cannot store into a {nb}B struct \
+                             container row — the same-width family keeps every element \
+                             at one wire width)"
+                        );
+                    }
+                    walk(
+                        &*n.suby,
+                        slot,
+                        seen,
+                        needs_zero,
+                        lst,
+                        pairs,
+                        inner_cond,
+                        has_input,
+                        local_frame,
+                    )?;
+                    walk(
+                        &*n.subz,
+                        slot,
+                        seen,
+                        needs_zero,
+                        lst,
+                        pairs,
+                        inner_cond,
+                        has_input,
+                        local_frame,
+                    )?;
                     return Ok(());
                 }
                 if vty != Ty::Int {
@@ -1572,6 +2187,16 @@ pub(crate) fn plan(
                         return errf!(
                             "rv64 lower: opcode CLEAR is outside the translatable kernel \
                              subset (a map snapshot list cannot be cleared)"
+                        );
+                    }
+                    // C3-B2 S4: the struct container's length is its
+                    // compile-time creation shape — clear() would rewrite
+                    // it, the frame block cannot represent the emptiness
+                    if matches!(lst.kind.get(rs), Some(ListKind::FrameBytes { .. })) {
+                        return errf!(
+                            "rv64 lower: opcode CLEAR is outside the translatable kernel \
+                             subset (a struct container's length is fixed by its \
+                             creation — clear() has no in-frame form)"
                         );
                     }
                     lst.grow_to(rs);
@@ -1977,7 +2602,14 @@ pub(crate) fn plan(
                                 // has no value at all)
                                 let cu = fuse_unwrap(c);
                                 let marked = pairs.skip.contains(&node_addr(cu))
-                                    || pairs.root.contains_key(&node_addr(cu));
+                                    || pairs.root.contains_key(&node_addr(cu))
+                                    // C3-B2 R3: a fold-consumed marker sub
+                                    // (count literal / PACKLIST / ITEMCAT)
+                                    // is the admitted assembly form — the
+                                    // PACKLIST leaf's only consumer is the
+                                    // fold, the value is no container
+                                    // escape
+                                    || pairs.packcat_skip.contains(&node_addr(cu));
                                 compound || cop || wrapped || marked || choose_drop
                             };
                             if dropped_mutation {
@@ -2036,6 +2668,48 @@ pub(crate) fn plan(
     ) -> Ret<()> {
         let mut i = 0usize;
         while i < subs.len() {
+            // C3-B3 R5: the injected ENTRY decode guard run (the kernel
+            // parameter's guard, armed L3-only — ruling IV-1). The whole
+            // run is one native unit; only the slot GET carries slot
+            // events (the check leaves are pure stack ops)
+            if let Some((_, addr_offs, bool_offs, consumed)) = entry_guard_run_parts(subs, i) {
+                let _ = (addr_offs, bool_offs);
+                walk(
+                    &*subs[i],
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    conditional,
+                    has_input,
+                    local_frame,
+                )?;
+                i += consumed;
+                continue;
+            }
+            if let Some(consumed) = walk_try_packcat(
+                subs,
+                i,
+                keep_tail,
+                slot,
+                seen,
+                needs_zero,
+                lst,
+                pairs,
+                conditional,
+                has_input,
+                local_frame,
+            )? {
+                i += consumed;
+                // C1/D3-a: the dynamic-total assert tail rides the fold —
+                // consumed as one native unit (pure stack ops, no slot
+                // events; the emission lowers it as one runtime compare)
+                if assembly_assert_tail(subs, i) {
+                    i += 5;
+                }
+                continue;
+            }
             if let Some(consumed) = walk_try_pair(
                 subs,
                 i,
@@ -2066,6 +2740,121 @@ pub(crate) fn plan(
             i += 1;
         }
         Ok(())
+    }
+
+    /// C3-B2 R3: try to recognize the value-form assembly fold at
+    /// subs[i]. The consumed span is `[0..pack_pos+2)` (the element run
+    /// always starts at the array head — see `packcat_fold_parts`' shape
+    /// law), so a fold only fires at i == 0; the fold REPLACES the
+    /// `[elems…, count, PACKLIST, ITEMCAT]` run with one native bytes
+    /// build whose value stands in for the ITEMCAT result — a kept tail
+    /// keeps it as the array's value, a mid-array position (the
+    /// C1/D3-a total assert tail) leaves it on the vstack for the next
+    /// sub's operand consumption, exactly the raw PACKLIST→ITEMCAT stack
+    /// contract. Returns Some(span) with the element subtrees walked
+    /// (value semantics — their events/widths join the walk like any
+    /// expression), the count/PACKLIST/ITEMCAT subs consumed statically.
+    /// Returns None to fall through to the per-statement walk (which
+    /// rejects the bare PACKLIST leaf with the opcode-named message).
+    #[allow(clippy::too_many_arguments)]
+    fn walk_try_packcat<'b>(
+        subs: &'b [Box<dyn IRNode>],
+        i: usize,
+        keep_tail: bool,
+        slot: &mut Vec<SlotTy>,
+        seen: &mut Vec<bool>,
+        needs_zero: &mut Vec<bool>,
+        lst: &mut ListSt<'b>,
+        pairs: &mut PairPlan,
+        conditional: bool,
+        has_input: bool,
+        local_frame: usize,
+    ) -> Ret<Option<usize>> {
+        if i != 0 {
+            return Ok(None);
+        }
+        let Some((pack_pos, n)) = packcat_fold_parts(subs) else {
+            return Ok(None);
+        };
+        // the region's operation list: value expressions and D-S18 frame
+        // segments — anything else refuses the fold (the array keeps the
+        // canonical per-opcode reject)
+        let Some(region_ops) = assembly_region_ops(subs, pack_pos - 1) else {
+            return Ok(None);
+        };
+        // value subtrees walk as fold inputs (their events/widths join the
+        // walk); segments and the count/PACKLIST/ITEMCAT markers carry no
+        // events
+        for op in &region_ops {
+            if let RegionOp::Value(i) = op {
+                walk(
+                    &*subs[*i],
+                    slot,
+                    seen,
+                    needs_zero,
+                    lst,
+                    pairs,
+                    conditional,
+                    has_input,
+                    local_frame,
+                )?;
+            }
+        }
+        // element species gate: the fold lowers uint (static width) and
+        // bytes/address values; a list-valued element is the interpreter's
+        // CastBeValueFail(76) face at pack time — compile-rejected here
+        // (the construction field casts can never produce one; defensive
+        // against future producers)
+        for op in &region_ops {
+            if let RegionOp::Value(i) = op {
+                let ty = node_res_ty(&*subs[*i], slot)?;
+                match ty {
+                    Ty::Int | Ty::Bytes | Ty::Address => {}
+                    other => {
+                        return errf!(
+                            "rv64 lower: opcode PACKLIST is outside the translatable kernel \
+                             subset (assembly element {} is a {} value — the folded \
+                             construction build lowers scalar and bytes fields only)",
+                            ty_name(other),
+                            ty_name(other)
+                        );
+                    }
+                }
+            }
+        }
+        // S4 oracle: the same-width wire length for a struct container
+        // element — every region value a static-width uint, else None
+        // (a bytes/address field makes the wire dynamic → no container)
+        let mut wire_acc: Option<u64> = Some(0);
+        for op in &region_ops {
+            if let RegionOp::Value(i) = op {
+                match node_res_ty(&*subs[*i], slot)? {
+                    Ty::Int => match provisional_int_width(&*subs[*i], slot) {
+                        Some(w) if w >= 1 => {
+                            wire_acc = wire_acc.map(|a| a + (w / 8).max(1) as u64);
+                        }
+                        _ => wire_acc = None,
+                    },
+                    _ => wire_acc = None,
+                }
+            }
+        }
+        let static_wire_len = wire_acc.filter(|w| *w > 0);
+        let _ = keep_tail; // a kept tail is fine — the fold IS the value
+        // the marks key on the post-WRAP view (the same view the emit
+        // dispatch consults — the pair_root discipline). The count /
+        // PACKLIST / ITEMCAT marker subs are all Skip-marked: the block
+        // escape check sees the raw PACKLIST leaf as a list-valued child
+        // (its only admitted consumer IS the fold), and the emit span-end
+        // check re-validates the ITEMCAT.
+        pairs.packcat_root.insert(
+            node_addr(fuse_unwrap(&*subs[0])),
+            (n, pack_pos + 2, static_wire_len),
+        );
+        for m in [pack_pos - 1, pack_pos, pack_pos + 1] {
+            pairs.packcat_skip.insert(node_addr(fuse_unwrap(&*subs[m])));
+        }
+        Ok(Some(pack_pos + 2))
     }
 
     /// Try to recognize the adjacent remove+insert pair at (subs[i],
@@ -2411,7 +3200,10 @@ pub(crate) fn plan(
                 "rv64 lower: list element store is outside the translatable kernel \
                  subset (the slot's element width is fixed at {other} bits; a \
                  {w}-bit store would mix element widths — the interpreter keeps \
-                 per-element widths, the kernel block does not)"
+                 per-element widths, the kernel block does not); hint: the \
+                 heterogeneous-width struct is the N1 boundary — declare it as a \
+                 value-form struct and cross into the kernel through its \
+                 `as bytes` freeze"
             ),
         }
     }

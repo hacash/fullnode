@@ -40,6 +40,7 @@ fn compile_with_switch(src: &str, assert_lines: bool) -> Vec<u8> {
         Vec::new(),
         assert_lines,
         false,
+        &Default::default(),
     )
     .expect("body compiles");
     match compiled {

@@ -1,5 +1,5 @@
 //! O4 tests (plan §6 O4, spec §2.6/§2.8/§2.9): the `test.fail_kind /
-//! fail_code / fail_value` hooks, the structural `r[2]` feed, and the
+//! fail_code / fail_value` hooks, the structural `code` feed, and the
 //! failure report's appended call path. Every hook fact goes through the
 //! REAL DSL path: a root submits a failing transaction, then asserts the
 //! hooks against the receipt tuple — a wrong projection fails the root with
@@ -21,7 +21,7 @@ use crate::testrt_front;
 use crate::testrt_front::PreparedSection;
 
 use super::backend::run_root;
-use super::dispatch::{pack_tuple, tuple_items};
+use super::dispatch::pack_tuple;
 use super::fault::GuardConfig;
 
 use super::*;
@@ -71,8 +71,8 @@ debug hooks {
     lib test = 254
     account alice = "hooks-alice"
     account bob = "hooks-bob"
-    deploy Inner = { by: alice, gas: 99 }
-    deploy Hooked = { by: alice, gas: 99 }
+    deploy Inner = { by: alice, gas_max: 99 }
+    deploy Hooked = { by: alice, gas_max: 99 }
 
     function direct_require(n: u64) {
         require 404, n > 100
@@ -97,37 +97,38 @@ debug hooks {
     }
 
     // Top-level require: the hooks read the STRUCTURED facts (no text
-    // parsing), r[2] keeps its numeric face (the O4 differential: the
+    // parsing), `code` keeps its numeric face (the O4 differential: the
     // structural feed compares equal to the old text parse under the
     // DSL's value-based `==`).
     function hooks_top_require() {
         test.by(alice); test.gas(99)
         var r = main.direct_require(0)
-        assert r[0] == false
-        assert r[2] == 404
+        assert r["ok"] == false
+        assert r["code"] == 404
         assert test.fail_kind(r) == "require"
         assert test.fail_code(r) == 150
         assert test.fail_value(r) == 404
     }
 
-    // The six-items-expanded shape rides the same lookup law.
+    // The status-values-expanded shape rides the same lookup law (the map's
+    // six values in RECEIPT_KEYS order — a leading Bool is unambiguous).
     function hooks_expanded_shape() {
         test.by(alice); test.gas(99)
         var r = main.direct_require(0)
-        assert r[0] == false
-        assert test.fail_kind(r[0], r[1], r[2], r[3], r[4], r[5]) == "require"
-        assert test.fail_value(r[0], r[1], r[2], r[3], r[4], r[5]) == 404
+        assert r["ok"] == false
+        assert test.fail_kind(r["ok"], r["error"], r["code"], r["gas_compute"], r["gas_resource"], r["gas_storage"]) == "require"
+        assert test.fail_value(r["ok"], r["error"], r["code"], r["gas_compute"], r["gas_resource"], r["gas_storage"]) == 404
     }
 
     // Nested require (transfer-hook Abst entry): the hooks PENETRATE —
     // kind/code/value are the inner truth (150 / 404), not the ActCallError
-    // carrier (95) the text shows. r[2] stays nil: the structural feed
+    // carrier (95) the text shows. `code` stays nil: the structural feed
     // applies only at trap depth 0 (spec §2.6).
     function hooks_nested_require() {
         test.by(alice); test.gas(99)
         var r = main.cross_hook_permit(2)
-        assert r[0] == false
-        assert r[2] is nil
+        assert r["ok"] == false
+        assert r["code"] is nil
         assert test.fail_kind(r) == "require"
         assert test.fail_code(r) == 150
         assert test.fail_value(r) == 404
@@ -137,7 +138,7 @@ debug hooks {
     function hooks_throw() {
         test.by(alice); test.gas(99)
         var r = main.cross_throw(0)
-        assert r[0] == false
+        assert r["ok"] == false
         assert test.fail_kind(r) == "throw"
         assert test.fail_code(r) == 151
         assert test.fail_value(r) == "no way"
@@ -149,7 +150,7 @@ debug hooks {
     function hooks_success_is_nil() {
         test.by(alice); test.gas(99)
         var r = main.cross_ok(0)
-        assert r[0]
+        assert r["ok"]
         assert test.fail_kind(r) is nil
         assert test.fail_code(r) is nil
         assert test.fail_value(r) is nil
@@ -161,7 +162,7 @@ debug hooks {
         test.set_hac(bob, zhu_to_hac(1))
         test.by(bob); test.gas(99)
         var r = main.tx_precheck(0)
-        assert r[0] == false
+        assert r["ok"] == false
         assert test.fail_kind(r) is nil
         assert test.fail_code(r) is nil
         assert test.fail_value(r) is nil
@@ -169,13 +170,13 @@ debug hooks {
 
     // A receipt that was never submitted in this root: the directed
     // expect_log-style error (same lookup law, hook-named message). The
-    // forged receipt = the real one with one tuple item changed (the gas
-    // slot), so no history entry can match.
+    // forged receipt = the real one with one status value changed (the
+    // gas_compute slot), so no history entry can match.
     function hooks_unknown_receipt_directed() {
         test.by(alice); test.gas(99)
         var r = main.cross_ok(0)
-        assert r[0]
-        var forged = test.fail_kind(r[0], r[1], r[2], r[3], 123456789, r[5])
+        assert r["ok"]
+        var forged = test.fail_kind(r["ok"], r["error"], r["code"], 123456789, r["gas_resource"], r["gas_storage"])
         assert forged is nil
     }
 
@@ -184,7 +185,7 @@ debug hooks {
     function root_assert_fail() {
         test.by(alice); test.gas(99)
         var r = main.cross_ok(0)
-        assert r[0]
+        assert r["ok"]
         assert 1 == 2
     }
 }
@@ -402,16 +403,14 @@ fn nonzero_return_projects_kind_return_and_the_value() {
             chain: Vec::new(),
         }),
     };
-    let rv = super::dispatch::receipt_value(&receipt);
     host.receipt_history.push(super::ReceiptRecord {
-        items: tuple_items(&rv).expect("receipt tuple"),
+        items: super::dispatch::receipt_items(&receipt),
         logs: vec![],
         error: receipt.error.clone(),
         obs: receipt.exit_obs.clone(),
     });
 
-    let items = tuple_items(&rv).expect("tuple");
-    let param = pack_tuple(items);
+    let param = pack_tuple(super::dispatch::receipt_items(&receipt));
     let kind = host
         .dispatch(&calc_func_sign("fail_kind"), param.clone())
         .expect("fail_kind dispatches");

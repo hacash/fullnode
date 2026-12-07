@@ -144,11 +144,23 @@ pub fn compile_rv64im_body_kernel_with_spans(
         meta,
         cap,
         None,
+        // C3-R2: the public span-table API keeps the mainline behavior —
+        // an empty struct table (external callers).
+        &Default::default(),
     )
 }
 
 /// P2-D03 T1: variant with the source-file name for `{file}:{line}:{col}`
 /// error prefixes (CLI entry).
+///
+/// C3-R2 (CHANGES C3): `structs` is the unit's struct table under the real
+/// D-S20 scope law — the file-level table plus the containing block's table,
+/// built by `parse_top::kernel_struct_env_for_kernel` (CLI pre-lowering) or
+/// `ParseState::struct_env_for_kernel` (library path). Before C3 the
+/// hard-coded empty table here made the struct grammar invisible inside
+/// kernel bodies (the C3 root cause ①). The public span-table APIs
+/// ([`compile_rv64im_body_kernel`] / [`compile_rv64im_body_kernel_with_spans`])
+/// keep the mainline behavior — an empty table — for external callers.
 #[allow(clippy::too_many_arguments)]
 pub fn compile_rv64im_body_kernel_at(
     name: &str,
@@ -161,6 +173,7 @@ pub fn compile_rv64im_body_kernel_at(
     meta: &Rv64imBodyMeta,
     cap: &SpaceCap,
     file: Option<&str>,
+    structs: &super::compile_body::StructEnv,
 ) -> Ret<Vec<u8>> {
     // Golden T7 C8: the container-format ceiling is NOT re-checked here —
     // the declared sizes ride into packing and the pack/verify stage rejects
@@ -200,6 +213,11 @@ pub fn compile_rv64im_body_kernel_at(
         // WP5 (C-2): kernel bodies never take the assert-lines rewrite.
         false,
         false,
+        // C3-R2: the unit's struct table flows in from the caller (mainline
+        // hard-coded `&Default::default()` — the empty table was the C3
+        // root cause: every struct construct died at the grammar-visibility
+        // error before the rv64 backend was ever reached).
+        structs,
     )
     .map_err(|e| sys::Error::fault(format!("rv64im kernel '{name}': {e}")))?;
     // Arena budget: the memory window is [CODE_BASE, CODE_BASE + mem_kib·1K)
@@ -393,7 +411,7 @@ const OP_CONSTRUCT: &[(&str, &str, &str)] = &[
     ),
     (
         "PACKTUPLE",
-        "tuple construction (tuple(..))",
+        "tuple construction (tuple { .. })",
         "the kernel subset has no tuples — return values one at a time or pack \
          them into bytes",
     ),
@@ -516,6 +534,7 @@ mod annotate_tests {
             &meta,
             &format_space_cap(),
             None,
+            &Default::default(), // C3-R2: empty struct table (no struct grammar here)
         ) {
             Err(e) => e.to_string(),
             Ok(_) => panic!("mem_kib above the engine ceiling must fail"),
@@ -553,6 +572,7 @@ mod annotate_tests {
             &meta,
             &format_space_cap(),
             None,
+            &Default::default(), // C3-R2: empty struct table (no struct grammar here)
         ) {
             Err(e) => e.to_string(),
             Ok(_) => panic!("output_max = 0 must fail"),

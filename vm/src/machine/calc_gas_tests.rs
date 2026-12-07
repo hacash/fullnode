@@ -713,7 +713,7 @@ contract WideCompiled {
         return self::probe(list { a, b, c, d })
     }
     function external call4t(a: bytes, b: bytes, c: bytes, d: bytes) -> bytes {
-        return self::probe(tuple(a, b, c, d))
+        return self::probe(tuple { a, b, c, d })
     }
     function external call1(a: bytes) -> bytes {
         return self::probe(a)

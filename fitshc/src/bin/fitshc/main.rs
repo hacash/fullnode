@@ -28,6 +28,7 @@
 // match and the shared argument plumbing stay in this file; child modules
 // reach the shared helpers through `use super::*`).
 mod build;
+mod burn;
 mod call;
 mod deploy;
 mod image;
@@ -53,6 +54,7 @@ fn usage() {
          USAGE:\n\
          \x20   fitshc build [file.fitsh] [--unit Name] [flags]           compile one unit (default: last principal, release)\n\
          \x20   fitshc build --all                                        compile [project] entries of the pack\n\
+         \x20   fitshc burn <file.fitsh> --unit Unit@instance [flags]     burn bindings into the template (writes <target>/<flavor>/<unit>@<instance>.code|.lockscript)\n\
          \x20   fitshc deploy [--unit Name] [--by addr] [--debug]         unsigned contract deploy transaction\n\
          \x20   fitshc unlock [--unit Name | --address addr] --leaf <name|index> [--by addr]\n\
          \x20       [--sign addr] [--witness <fitsh values>] [--hac to=addr,amount=1:248]\n\
@@ -94,10 +96,11 @@ fn usage() {
          \n\
          FLAGS:\n\
          \x20   --release / --debug  flavor (build/verify default release; test default debug)\n\
-         \x20   --unit Name          emit this contract/lockscript (default: last principal in the file)\n\
-         \x20   --addr Name=addr    inherit/library address (repeatable; build/verify/test/call/gas)
+         \x20   --unit Name          emit this contract/lockscript (default: last principal in the file);\n\
+         \x20                       burn takes Unit@instance (the instance artifact name)\n\
+         \x20   --addr Name=addr    inherit/library address (repeatable; build/verify/burn/test/call/gas)
          \x20   --const NAME=VAL    const override: true|false, decimal integer, readable
-         \x20                       address, or 0x-hex bytes (repeatable; build/test/call/gas)\n\
+         \x20                       address, or 0x-hex bytes (repeatable; build/burn/verify/test/call/gas)\n\
          \x20   --header-path <dir>  extra directory for <Name>.fitsh (repeatable; after [header] paths)\n\
          \x20   --target <dir>       artifact root for build/deploy/unlock/verify/image/pack\n\
          \x20                        (default: <fitsh.toml dir>/target, or [build] target)\n\
@@ -119,7 +122,10 @@ fn usage() {
          \x20   --verbose          print resolved kernel details / live test receipts\n\
          \x20   --code <file>      verify: bytes to compare (default: <target>/<flavor>/<unit>.code,\n\
          \x20                      .lockscript for lockscript units)\n\
-         \x20   --state <file>     test/call/gas: chain state JSON (default: fitsh.toml [test] state)\n\
+         \x20   --state <file>     test/call/gas/burn/verify: chain state JSON (default: fitsh.toml [test] state)
+         \x20   --require-burn     build/burn: refuse the recompile fallback — every binding must
+         \x20                      burn into the template or the command fails (--no-fallback
+         \x20                      is an alias); burn also refuses zero-hit / unmatched bindings\n\
          \n\
          CONFIG:\n\
          \x20   a fitsh.toml next to (or above) the entry file carries [project] main/entries,\n\
@@ -157,6 +163,11 @@ struct CommonArgs {
     hex: bool,
     /// verify: the `<stem>.code` or `<unit>.lockscript` file to compare against.
     code: Option<String>,
+    /// `--guard-level <0-3|L0-L3>` (build/verify): the runtime guard level
+    /// (CHANGES C4, plan §2.4). None = compiler default L2. Recorded in
+    /// build.json `flags.guard_level`; verify must match the level the
+    /// artifact was built with.
+    guard_level: Option<vm::lang::syntax::GuardLevel>,
     /// `--require-as-assert` / `--no-require-as-assert`.
     require_as_assert: Option<bool>,
     /// `--assert-as-require-line` / `--no-assert-as-require-line`.
@@ -174,6 +185,16 @@ struct CommonArgs {
     consts: BTreeMap<String, vm::fitshc::ConstOverride>,
     /// `--header-path` directories, appended after `[header] paths`.
     header_paths: Vec<PathBuf>,
+    /// `--state <file>` (burn): the chain state JSON whose `const`/`addr`
+    /// entries ride the binding chain (priority level 3).
+    state: Option<String>,
+    /// `--require-burn` / `--no-fallback` (build/burn; fsr/c9d review D5):
+    /// refuse the recompile fallback — every binding must burn into the
+    /// template or the command fails with no artifact served. On `burn` it
+    /// additionally refuses a zero-hit face (no binding hit the unit) and
+    /// unmatched bindings; `build` keeps zero-hit legal (an `--all` pack
+    /// shares one chain across units).
+    require_burn: bool,
 }
 
 impl CommonArgs {
@@ -193,6 +214,7 @@ impl CommonArgs {
             no_input: false,
             hex: false,
             code: None,
+            guard_level: None,
             require_as_assert: None,
             assert_as_require_line: None,
             flavor_debug: None,
@@ -201,6 +223,8 @@ impl CommonArgs {
             addrs: BTreeMap::new(),
             consts: BTreeMap::new(),
             header_paths: Vec::new(),
+            state: None,
+            require_burn: false,
         };
         let mut i = 0;
         while i < args.len() {
@@ -254,6 +278,19 @@ impl CommonArgs {
                         ));
                     }
                     me.header_check = true;
+                }
+                "--guard-level" => {
+                    if sub != "build" && sub != "verify" {
+                        return Err(format!(
+                            "--guard-level is not valid for `{sub}` (it selects the \
+                             runtime guard level of a .fitsh build/verify)"
+                        ));
+                    }
+                    let v = val!("--guard-level");
+                    me.guard_level =
+                        Some(vm::lang::syntax::GuardLevel::parse(&v).ok_or_else(|| {
+                            format!("--guard-level expects 0-3 or L0-L3, got '{v}'")
+                        })?);
                 }
                 // Golden T7 C11: the retired `--no-build` (renamed to
                 // `--use-cache`) carries no rename hint anymore — it falls
@@ -358,13 +395,22 @@ impl CommonArgs {
                     me.all = true;
                 }
                 "--unit" => {
-                    if sub != "build" && sub != "verify" {
+                    if sub != "build" && sub != "verify" && sub != "burn" {
                         return Err(format!("--unit is not valid for `{sub}`"));
                     }
                     me.unit = Some(val!("--unit"));
                 }
+                "--state" => {
+                    if sub != "burn" && sub != "verify" {
+                        return Err(format!(
+                            "--state is not valid for `{sub}` (it names the chain state \
+                             JSON whose const/addr entries ride the burn/verify binding chain)"
+                        ));
+                    }
+                    me.state = Some(val!("--state"));
+                }
                 "--addr" => {
-                    if sub != "build" && sub != "verify" {
+                    if sub != "build" && sub != "verify" && sub != "burn" {
                         return Err(format!("--addr is not valid for `{sub}`"));
                     }
                     let v = val!("--addr");
@@ -383,7 +429,7 @@ impl CommonArgs {
                     me.addrs.insert(name.trim().to_string(), adr);
                 }
                 "--const" => {
-                    if sub != "build" {
+                    if sub != "build" && sub != "burn" && sub != "verify" {
                         return Err(format!(
                             "--const is not valid for `{sub}` (it overrides a const \
                              overlay value of a .fitsh build)"
@@ -422,6 +468,17 @@ impl CommonArgs {
                 }
                 "--require-as-assert" => me.require_as_assert = Some(true),
                 "--no-require-as-assert" => me.require_as_assert = Some(false),
+                // fsr/c9d review D5: refuse the recompile fallback — the
+                // artifact must be the burned template or the command fails.
+                "--require-burn" | "--no-fallback" => {
+                    if sub != "build" && sub != "burn" {
+                        return Err(format!(
+                            "--require-burn is not valid for `{sub}` (it refuses the \
+                             recompile fallback of a binding-carrying build/burn)"
+                        ));
+                    }
+                    me.require_burn = true;
+                }
                 other if other.starts_with("--") => {
                     return Err(format!("unknown flag '{other}' (try --help)"));
                 }
@@ -468,6 +525,11 @@ fn main() {
         // argument the same way (the commands themselves own the fallback —
         // `fitshc test` with no further arguments reaches cmd_test).
         "test" => test::cmd_test(&args[2..]),
+        // C9 wire-C (plan task 12): burn writes the Unit@instance artifacts.
+        "burn" if args.len() > 2 => burn::cmd_burn(&args[2..]),
+        "burn" => {
+            Err("burn requires a <file.fitsh> and --unit Unit@instance (try --help)".to_string())
+        }
         // FIX WP9c: read-only tooling (F9.6; T9 D6: the F9.8
         // `sync-upstream` assistant is retired — it now answers the generic
         // unknown-command error).
@@ -504,6 +566,44 @@ fn main() {
         eprintln!("fitshc: {e}");
         std::process::exit(1);
     }
+}
+
+/// fsr/c9d review D7(a): a unit/instance name lands in an artifact FILE name
+/// (`<Unit>@<instance>.code|.lockscript`), so it must never carry path
+/// structure. The path-safe law is the floor every `--unit` consumer
+/// (build/burn/verify/deploy/unlock) applies — source identifiers may use
+/// any spelling, but never one that escapes the artifact directory.
+pub(crate) fn check_path_safe_name(what: &str, name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err(format!("{what} must be non-empty"));
+    }
+    if name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Err(format!(
+            "{what} '{name}' must not contain path separators or '..'"
+        ));
+    }
+    Ok(())
+}
+
+/// fsr/c9d review D7(a): the instance label is a user-invented name — the
+/// strict charset `[A-Za-z0-9_.-]`, no leading `.`, no `..` on top of the
+/// path-safe floor. (`fitshc burn`'s `Unit@instance` spec; `verify` applies
+/// the same law to its `Unit@instance` spelling.)
+pub(crate) fn check_instance_label(what: &str, name: &str) -> Result<(), String> {
+    check_path_safe_name(what, name)?;
+    if name.starts_with('.') {
+        return Err(format!("{what} '{name}' must not start with '.'"));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    {
+        return Err(format!(
+            "{what} '{name}' carries a character outside the instance charset \
+             [A-Za-z0-9_.-]"
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_rewrites(
@@ -618,14 +718,19 @@ mod common_args_tests {
         assert_eq!(c.consts.get("E"), Some(&ConstOverride::Bytes(Vec::new())));
     }
 
-    /// `--const` is build-only; an unparsable value is a directed error.
+    /// `--const` is valid for the binding lanes (build/burn/verify and the
+    /// test front); other subcommands reject it. An unparsable value is a
+    /// directed error.
     #[test]
     fn const_rejected_outside_build_and_bad_values_error() {
-        let err = match CommonArgs::parse(&args(&["--const", "X=1"]), "verify") {
+        // D6 ruling (2026-12-07): verify accepts --const (it reproduces a
+        // burned instance from its `.burn.json` / flags).
+        assert!(CommonArgs::parse(&args(&["--const", "X=1"]), "verify").is_ok());
+        let err = match CommonArgs::parse(&args(&["--const", "X=1"]), "deploy") {
             Err(e) => e,
-            Ok(_) => panic!("--const must stay build-only"),
+            Ok(_) => panic!("--const must stay off the deploy lane"),
         };
-        assert!(err.contains("--const is not valid for `verify`"), "{err}");
+        assert!(err.contains("--const is not valid for `deploy`"), "{err}");
         let err = match CommonArgs::parse(&args(&["--const", "X=nope"]), "build") {
             Err(e) => e,
             Ok(_) => panic!("junk const value must be rejected"),
@@ -638,5 +743,30 @@ mod common_args_tests {
         assert!(err.contains("NAME=VAL"), "{err}");
         // Odd hex and address junk stay rejected.
         assert!(CommonArgs::parse(&args(&["--const", "X=0x1"]), "build").is_err());
+    }
+
+    /// fsr/c9d review D5: `--require-burn` (alias `--no-fallback`) is
+    /// build/burn only; both spellings arm the same switch.
+    #[test]
+    fn require_burn_is_build_and_burn_only() {
+        for spelling in ["--require-burn", "--no-fallback"] {
+            let err = match CommonArgs::parse(&args(&[spelling]), "verify") {
+                Err(e) => e,
+                Ok(_) => panic!("{spelling} must stay build/burn-only"),
+            };
+            assert!(err.contains("--require-burn is not valid"), "{err}");
+            assert!(
+                CommonArgs::parse(&args(&[spelling]), "build")
+                    .unwrap()
+                    .require_burn,
+                "{spelling} arms the switch on build"
+            );
+            assert!(
+                CommonArgs::parse(&args(&[spelling]), "burn")
+                    .unwrap()
+                    .require_burn,
+                "{spelling} arms the switch on burn"
+            );
+        }
     }
 }

@@ -62,9 +62,10 @@ fn parse_call_args(args: &[String], _gas_mode: bool) -> Result<CallArgs, String>
             }
             "--deploy" => {
                 let v = val!("--deploy");
-                let (name, path) = v
-                    .split_once('=')
-                    .ok_or("--deploy expects Name=file.fitsh or Name=file.code")?;
+                let (name, path) = v.split_once('=').ok_or(
+                    "--deploy expects Name=path (a stem, a .fitsh source \
+                            or a .code artifact)",
+                )?;
                 me.deploys
                     .push((name.trim().to_string(), PathBuf::from(path.trim())));
             }
@@ -178,7 +179,10 @@ fn call_usage(gas_mode: bool) {
          \x20                          above state.json addr / fitsh.toml [addr])\n\
          \x20   --const NAME=VAL       const override: true|false, decimal integer, readable\n\
          \x20                          address, or 0x-hex bytes (repeatable; above state.json / [const])\n\
-         \x20   --deploy Name=path     extra deploy source (.fitsh or .code; repeatable)\n\
+         \x20   --deploy Name=path     extra deploy source — stem (tries path.fitsh,\n\
+         \x20                          then path.code), exact path.fitsh source or\n\
+         \x20                          exact path.code artifact, same law as the\n\
+         \x20                          deploy map's src slot (repeatable)\n\
          \x20   --gas-max <0..=99>     transaction gas ceiling (default 17)\n\
          \x20   --unbounded            unlimited gas (mutually exclusive with --gas-max)\n\
          \x20   --message 0x..         attach a 1..=255-byte message (repeatable)\n\

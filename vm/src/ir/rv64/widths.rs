@@ -1190,6 +1190,17 @@ pub(crate) fn node_int_width_with(
     if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
         return node_int_width_with(&*w.node, slot, slotw);
     }
+    // C3-R1: struct wrapper transparency — a field read's width is its
+    // ITEMGET subtree's width (the receiver list slot's fixed element
+    // width, i.e. the struct's field width); a creation/retyping sideband
+    // views as its inner node. Without this the wrapper's ITEMGET op
+    // downcasts to nothing and every wrapped operand reads as widthless.
+    if let Some(n) = node.as_any().downcast_ref::<IRNodeTyped>() {
+        return node_int_width_with(&*n.node, slot, slotw);
+    }
+    if let Some(f) = node.as_any().downcast_ref::<IRNodeFieldRead>() {
+        return node_int_width_with(&*f.read, slot, slotw);
+    }
     let Ok(op) = Bytecode::try_from_u8(node.bytecode()) else {
         return None;
     };

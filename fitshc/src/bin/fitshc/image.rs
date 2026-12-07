@@ -94,7 +94,8 @@ fn cmd_image_fitsh(fitsh_path: &Path, common: &CommonArgs) -> Result<(), String>
     let source = fs::read_to_string(fitsh_path)
         .map_err(|e| format!("read {}: {e}", fitsh_path.display()))?;
     let cap = fitshc::format_space_cap();
-    let (name, bytes) = fitshc::single_body_kernel(fitsh_path, &source, &cap)?;
+    let (name, bytes) =
+        fitshc::single_body_kernel(fitsh_path, &source, &cap, vm::lang::syntax::GuardLevel::L2)?;
     let out = match &common.out {
         Some(o) => PathBuf::from(o),
         None => default_artifact(

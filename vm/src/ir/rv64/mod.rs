@@ -197,10 +197,11 @@
 pub(crate) use std::collections::{HashMap, HashSet};
 
 pub(crate) use super::{
-    IRNode, IRNodeArray, IRNodeBytecodes, IRNodeDouble, IRNodeEmpty, IRNodeLeaf, IRNodeParam1,
-    IRNodeParam1Double, IRNodeParam1Quad, IRNodeParam1Single, IRNodeParam1Triple, IRNodeParam2,
-    IRNodeParam2Single, IRNodeParams, IRNodeParamsSingle, IRNodeSingle, IRNodeText, IRNodeTriple,
-    IRNodeWrapOne,
+    IRNode, IRNodeArray, IRNodeBytecodes, IRNodeConstRef, IRNodeDouble, IRNodeEmpty,
+    IRNodeFieldRead, IRNodeLeaf, IRNodeParam1, IRNodeParam1Double, IRNodeParam1Quad,
+    IRNodeParam1Single, IRNodeParam1Triple, IRNodeParam2, IRNodeParam2Single, IRNodeParams,
+    IRNodeParamsSingle, IRNodeQuad, IRNodeQuint, IRNodeSingle, IRNodeSpliceBody, IRNodeSpliceRet,
+    IRNodeText, IRNodeTriple, IRNodeTyped, IRNodeWrapOne,
 };
 pub(crate) use crate::calc::container::{self, CODE_BASE, CalcSegment};
 pub(crate) use crate::calc::decode::{Inst, decode_at, inst_cycles};
@@ -469,6 +470,8 @@ pub(crate) fn lower_body_mode_arena_impl(
         probe.fuse = fuse.clone();
         probe.pair_root = fp.pair.root.clone();
         probe.pair_skip = fp.pair.skip.clone();
+        probe.packcat_root = fp.pair.packcat_root.clone();
+        probe.packcat_skip = fp.pair.packcat_skip.clone();
         probe.emit_prologue_body_epilogue(&ir.subs)?;
         let d = probe.max_depth.clamp(1, 8);
         pool_size = d;
@@ -709,6 +712,8 @@ pub(crate) fn lower_body_mode_arena_impl(
         lw.fuse = fuse.clone();
         lw.pair_root = fp.pair.root.clone();
         lw.pair_skip = fp.pair.skip.clone();
+        lw.packcat_root = fp.pair.packcat_root.clone();
+        lw.packcat_skip = fp.pair.packcat_skip.clone();
         lw.last_read = last_read.clone();
         lw.loop_carried = loop_carried.clone();
         lw.read_idx = read_idx.clone();

@@ -126,24 +126,41 @@ pub fn compile_call_body_unit(
     file: Option<&str>,
     unit_fns: Vec<crate::lang::SpliceFn>,
 ) -> Ret<Vec<u8>> {
-    compile_call_body_unit_with_macros(body_tokens, body_spans, libs, consts, file, unit_fns, &[])
+    // Frozen-track entry: no struct table in scope (the test frontend's
+    // struct-bearing units call `_structs` directly).
+    compile_call_body_unit_structs(
+        body_tokens,
+        body_spans,
+        libs,
+        consts,
+        file,
+        unit_fns,
+        &Default::default(),
+    )
 }
 
-/// TESTRT WP-R4 (REFACTOR-LIST §0.3 decision 2): [`compile_call_body_unit`] with a
-/// macro table — the test domain's `define` declarations ride the SAME
-/// expansion pass the contract domain already uses
-/// (`compile_body_with_macros` takes the table; the vm front end itself is
-/// unchanged). Known boundary, by design: the driver's scans (run refs,
-/// roles, contract names) operate on source tokens, so call points coming
-/// out of a macro body get no static protection — runtime errors answer.
-pub fn compile_call_body_unit_with_macros(
+/// TESTRT WP-R4 (REFACTOR-LIST §0.3 decision 2): [`compile_call_body_unit`]
+/// with the M2-core struct table (the test frontend's struct-bearing units
+/// call this entry; the frozen-track callers ride [`compile_call_body_unit`]).
+///
+/// CHANGES C7: the test domain's `define` macros expanded at the SEGMENT
+/// level since C7 — the frontend expands every section function body once
+/// (before the role scan, reserved-name set = the whole section), so this
+/// entry carries NO macro table anymore (`compile_body_with_macros` keeps
+/// expansion for the contract domain; the empty table here makes the
+/// compile path a no-op on macros). The former
+/// `compile_call_body_unit_with_macros` boundary note ("macro call points
+/// get no static protection") is retired with it: the frontend's scans see
+/// the expanded tokens.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_call_body_unit_structs(
     body_tokens: &[Token],
     body_spans: &[TokenSpan],
     libs: &[CallBodyLib],
     consts: &[(String, Box<dyn crate::IRNode>)],
     file: Option<&str>,
     unit_fns: Vec<crate::lang::SpliceFn>,
-    macros: &[super::state::MacroDef],
+    structs: &super::compile_body::StructEnv,
 ) -> Ret<Vec<u8>> {
     // §function-body-ending: no `return nil` synthesis and no hand-written `return`
     // prohibition — the body keeps only the shared function-body rule
@@ -165,7 +182,10 @@ pub fn compile_call_body_unit_with_macros(
         &lib_pairs,
         consts,
         false,
-        macros,
+        // C7: the test domain expands at the segment level — the compile
+        // path carries no macro table (expansion for the contract domain
+        // lives in `compile_body_with_macros` itself).
+        &[],
         &spans,
         file,
         // T6 call bodies are runner drivers — no header call checks.
@@ -179,6 +199,9 @@ pub fn compile_call_body_unit_with_macros(
         // `rewrite_asserts` law — never double-rewrite here.
         false,
         false,
+        // M2-core: the caller's struct environment (an empty env keeps the
+        // exact pre-struct bytes — struct-free units are untouched).
+        structs,
     ) {
         Ok((_, CompiledCode::Bytecode(codes), _)) => Ok(codes),
         Ok((_, CompiledCode::IrCode(_), _)) => {

@@ -309,7 +309,7 @@ fn host_error_faults_while_domain_failure_is_a_receipt_value() {
     // Domain failure: a receipt tuple `(false, "…", 0, 0, 0)` is just a value.
     let receipt = Value::pack_tuple([
         Value::Bool(false),
-        Value::Bytes(b"run rejected: expect_revert".to_vec()),
+        Value::Bytes(b"run rejected: insufficient funds".to_vec()),
         Value::U64(0),
         Value::U64(0),
         Value::U64(0),

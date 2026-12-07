@@ -3,22 +3,246 @@ use super::state::ParseState;
 use crate::Token::*;
 use crate::contract::Func;
 use crate::rt::SourceMap;
-use crate::rt::{KwTy, Token, TokenSpan};
+use crate::rt::{KwTy, OpTy, Token, TokenSpan};
 use crate::value::ValueTy;
 use sys::*;
 use sys::{Ret, errf};
 
+/// Scratch output of [`parse_func_sig`]: the struct names and flat container
+/// shapes seen in type positions (plan §8.2/D-S20, §3.6/D9 — the wire stays
+/// `Bytes`/`Compo`; the compile-time identity rides this sideband for
+/// entry/exit guards, L1 typing, container checks and abstract-hook identity).
+/// `last`/`last_container` hold the type most recently consumed by
+/// [`parse_type`]; the signature parser drains them into `params` / `ret`.
+#[derive(Debug, Clone, Default)]
+pub struct SigStructShapes {
+    pub last: Option<crate::ir::StructRefShape>,
+    pub params: Vec<Option<crate::ir::StructRefShape>>,
+    pub ret: Option<crate::ir::StructRefShape>,
+    pub last_container: Option<crate::ir::ContainerTypeShape>,
+    pub params_container: Vec<Option<crate::ir::ContainerTypeShape>>,
+    pub ret_container: Option<crate::ir::ContainerTypeShape>,
+    /// C2/G1: the declared scalar return type (`-> u64` etc.) when the
+    /// return position held neither a struct shape nor a flat container
+    /// shape. The struct/container sidebands carry the nominal identity for
+    /// their wire types; scalars had no sideband at all, so
+    /// `struct_env_for_sig` left `ret_l1` empty and `return` expressions in
+    /// scalar-returning bodies escaped every compile-time check. This field
+    /// gives the scalar declaration the same L1 channel.
+    pub ret_scalar: Option<ValueTy>,
+}
+
+fn is_container_head_kw(tk: &Token, kw: KwTy, spelling: &str) -> bool {
+    matches!(tk, Keyword(k) if *k == kw) || matches!(tk, Identifier(s) if s == spelling)
+}
+
+/// Parse one flat container element or map key type inside `list<T>` /
+/// `map<K, V>` (plan §3.6 D9): non-Nil scalar (or valid map key scalar) or a
+/// declared value-form struct name. Nested containers, tuples, `ref Struct`,
+/// `nil`, and `bool` keys are rejected with directed compile errors.
+fn parse_container_elem_shape(
+    state: &mut ParseState,
+    is_key: bool,
+    container_label: &str,
+) -> Ret<crate::ir::ContainerElemShape> {
+    let role = if is_key {
+        "map key"
+    } else {
+        "container element"
+    };
+    let Some(tk) = state.current().cloned() else {
+        return errf!(
+            "{}unexpected end of input: expected {role} type inside `{container_label}`",
+            state.pos_here()
+        );
+    };
+    if matches!(tk, Keyword(KwTy::Ref)) {
+        let target = state
+            .tokens
+            .get(state.idx + 1)
+            .and_then(|t| t.ident_text())
+            .unwrap_or("<Struct>");
+        return errf!(
+            "{}`ref {target}` cannot be used as a {role} type in `{container_label}`: \
+             reference-form structs are forbidden inside containers (plan §3.6 D9 — store \
+             the value form `{target}` instead)",
+            state.pos_here()
+        );
+    }
+    if is_container_head_kw(&tk, KwTy::List, "list")
+        || is_container_head_kw(&tk, KwTy::Map, "map")
+        || is_container_head_kw(&tk, KwTy::Tuple, "tuple")
+    {
+        return errf!(
+            "{}nested container/tuple type {} is not allowed as a {role} in `{container_label}`: \
+             container element types are flat (plan §3.6 D9 — only scalars or value-form structs)",
+            state.pos_here(),
+            crate::lang::token_desc(&tk)
+        );
+    }
+    if matches!(tk, Keyword(KwTy::Nil)) {
+        return errf!(
+            "{}`nil` is not a valid {role} type in `{container_label}` (plan §3.6 D9)",
+            state.pos_here()
+        );
+    }
+    if let Some(vt) = type_token_to_ty(&tk) {
+        let valid = if is_key {
+            crate::ir::ContainerElemTy::is_valid_map_key_scalar(vt)
+        } else {
+            crate::ir::ContainerElemTy::is_valid_elem_scalar(vt)
+        };
+        if !valid {
+            return errf!(
+                "{}`{}` is not a valid {role} type in `{container_label}` (plan §3.6 D9{})",
+                state.pos_here(),
+                vt.name(),
+                if is_key {
+                    ": map keys must be u8..u128, bytes, address, or a value-form struct"
+                } else {
+                    ""
+                }
+            );
+        }
+        state.advance();
+        return Ok(crate::ir::ContainerElemShape::Scalar(vt));
+    }
+    if let Some(name) = tk.ident_text() {
+        let name = name.to_string();
+        if state.struct_schema(&name).is_none() {
+            return errf!(
+                "{}unknown {role} type '{name}' in `{container_label}`: expected a scalar \
+                 or a declared value-form struct (plan §3.6 D9)",
+                state.pos_here()
+            );
+        }
+        state.advance();
+        return Ok(crate::ir::ContainerElemShape::Struct(name));
+    }
+    errf!(
+        "{}expected {role} type in `{container_label}`, got {} (plan §3.6 D9)",
+        state.pos_here(),
+        crate::lang::token_desc(&tk)
+    )
+}
+
+fn expect_container_close_gt(state: &mut ParseState, container_label: &str) -> Rerr {
+    match state.current() {
+        Some(Operator(OpTy::GT)) => {
+            state.advance();
+            Ok(())
+        }
+        Some(Operator(OpTy::BSHR)) => errf!(
+            "{}unexpected '>>' closing `{container_label}`: nested containers are not allowed \
+             (plan §3.6 D9)",
+            state.pos_here()
+        ),
+        Some(Partition(',')) if container_label.starts_with("list") => errf!(
+            "{}`list<T>` takes exactly one element type argument (use `map<K, V>` for \
+             key-value maps, plan §3.6 D9)",
+            state.pos_here()
+        ),
+        other => errf!(
+            "{}expected '>' to close `{container_label}`, got {}",
+            state.pos_here(),
+            crate::lang::token_desc_opt(other)
+        ),
+    }
+}
+
 pub(super) fn parse_type(state: &mut ParseState) -> Ret<Option<ValueTy>> {
+    state.sig_structs.last = None;
+    state.sig_structs.last_container = None;
     if state.idx >= state.max {
         return Ok(None);
     }
-    let tk = &state.tokens[state.idx];
-    let ty = type_token_to_ty(tk);
-
-    if ty.is_some() {
-        state.advance();
+    // `ref <Name>` (plan D7/C4): the reference-form struct type — a two-token
+    // tail with wire base `Compo` (D-S1). `ref` is exclusive to structs (CN22).
+    if let Some(Keyword(KwTy::Ref)) = state.current() {
+        let next = state.tokens.get(state.idx + 1);
+        if let Some(Keyword(KwTy::List | KwTy::Map | KwTy::Tuple)) = next {
+            return errf!(
+                "{}`ref` is exclusive to struct types: '{}' is already a container type \
+                 (plan §8.8 C4)",
+                state.pos_here(),
+                crate::lang::token_desc(next.unwrap())
+            );
+        }
+        if let Some(name) = next.and_then(|t| t.ident_text()) {
+            let name = name.to_string();
+            if state.struct_schema(&name).is_none() {
+                return errf!(
+                    "{}`ref {}`: '{}' is not a declared struct in scope",
+                    state.pos_here(),
+                    name,
+                    name
+                );
+            }
+            state.advance();
+            state.advance();
+            state.sig_structs.last = Some(crate::ir::StructRefShape::Ref(name));
+            return Ok(Some(ValueTy::Compo));
+        }
+        return errf!(
+            "{}expected a declared struct name after `ref`, got {} (plan §8.8 C4)",
+            state.pos_here(),
+            crate::lang::token_desc_opt(next)
+        );
     }
-    Ok(ty)
+    let tk = state.tokens[state.idx].clone();
+    let next_is_lt = matches!(state.tokens.get(state.idx + 1), Some(Operator(OpTy::LT)));
+    // Flat container annotations (plan §3.6 D9): `list<T>`, `map<K, V>`;
+    // `tuple<T...>` is not supported; bare `list`/`map`/`tuple` stay dynamic.
+    if next_is_lt && is_container_head_kw(&tk, KwTy::Tuple, "tuple") {
+        return errf!(
+            "{}`tuple<T...>` generic annotation is not supported (plan §3.6 D9): tuple \
+             remains dynamic — write plain `tuple` instead",
+            state.pos_here()
+        );
+    }
+    if next_is_lt && is_container_head_kw(&tk, KwTy::List, "list") {
+        state.advance(); // `list`
+        state.advance(); // `<`
+        let elem = parse_container_elem_shape(state, false, "list<T>")?;
+        expect_container_close_gt(state, "list<T>")?;
+        state.sig_structs.last_container = Some(crate::ir::ContainerTypeShape::List(elem));
+        return Ok(Some(ValueTy::Compo));
+    }
+    if next_is_lt && is_container_head_kw(&tk, KwTy::Map, "map") {
+        state.advance(); // `map`
+        state.advance(); // `<`
+        let key = parse_container_elem_shape(state, true, "map<K, V>")?;
+        if matches!(state.current(), Some(Partition(','))) {
+            state.advance();
+        } else {
+            return errf!(
+                "{}expected ',' between key and value types in `map<K, V>`, got {}",
+                state.pos_here(),
+                crate::lang::token_desc_opt(state.current())
+            );
+        }
+        let val = parse_container_elem_shape(state, false, "map<K, V>")?;
+        expect_container_close_gt(state, "map<K, V>")?;
+        state.sig_structs.last_container = Some(crate::ir::ContainerTypeShape::Map(key, val));
+        return Ok(Some(ValueTy::Compo));
+    }
+    if let Some(ty) = type_token_to_ty(&tk) {
+        state.advance();
+        return Ok(Some(ty));
+    }
+    // A struct NAME in a type position (§7.3.1 raw escapes included): the
+    // value form rides wire `Bytes` (plan §8.2/D-S1). The name must resolve
+    // in the current scope's struct tables (block-level first, then the
+    // file-level table); an unknown name stays `None` so the signature
+    // parser reports it with the supported-type list.
+    if let Some(name) = tk.ident_text()
+        && state.struct_schema(name).is_some()
+    {
+        state.sig_structs.last = Some(crate::ir::StructRefShape::Value(name.to_string()));
+        state.advance();
+        return Ok(Some(ValueTy::Bytes));
+    }
+    Ok(None)
 }
 
 /// One token → `ValueTy` for the parameter/return type grammar (WP-C: shared
@@ -61,19 +285,48 @@ pub(super) fn type_token_to_ty(tk: &Token) -> Option<ValueTy> {
 fn reserved_modifier_name(kw: KwTy) -> Option<&'static str> {
     match kw {
         KwTy::Virtual => Some("virtual"),
-        KwTy::Inner => Some("inner"),
         KwTy::View => Some("view"),
         KwTy::Pure => Some("pure"),
         KwTy::Struct => Some("struct"),
+        // §7.3 upgraded keywords: reserved at every modifier position
+        // (`inner` is special-cased below with the retirement wording).
+        KwTy::Ref => Some("ref"),
+        KwTy::Define => Some("define"),
+        KwTy::Macro => Some("macro"),
+        KwTy::Debug => Some("debug"),
+        KwTy::Release => Some("release"),
+        KwTy::Rv64im => Some("rv64im"),
+        KwTy::Account => Some("account"),
         _ => None,
     }
 }
 
 fn reject_reserved_modifier(kw: KwTy, context: &str) -> Rerr {
+    if kw == KwTy::Inner {
+        // §7.2: the `inner` modifier spelling is retired in every form —
+        // the directed error points at `inline`, never a generic message.
+        return errf!(
+            "reserved {} modifier 'inner' is not supported: the 'inner' spelling is \
+             retired — write `inline` instead (plan §7.2; a NAME `inner` escapes as \
+             ``inner``)",
+            context
+        );
+    }
     if let Some(name) = reserved_modifier_name(kw) {
         return errf!("reserved {} modifier '{}' is not supported", context, name);
     }
     Ok(())
+}
+
+/// §7.3 name-position carve-out: a keyword whose NEXT token is `(`, `->` or
+/// `{` cannot be continuing a modifier — it sits at the declaration NAME
+/// position. The signature parser answers it with the K8 backtick-escape
+/// hint instead of the modifier rejection.
+fn keyword_at_name_position(tokens: &[Token], idx: usize) -> bool {
+    matches!(
+        tokens.get(idx + 1),
+        Some(Partition('(' | '{')) | Some(Keyword(KwTy::Arrow))
+    )
 }
 
 pub(super) fn parse_optional_code_modifier(state: &mut ParseState, context: &str) -> Ret<bool> {
@@ -86,8 +339,15 @@ pub(super) fn parse_optional_code_modifier(state: &mut ParseState, context: &str
             state.advance();
             false
         }
+        // `inline` never rejects here: it is dispatched before this pass
+        // (`function inline name(..)`), conflicts above, or it IS the name
+        // (`function inline(..)`), which the signature parser answers with
+        // the K8 escape hint.
+        Some(Keyword(KwTy::Inline)) => false,
         Some(Keyword(kw)) => {
-            reject_reserved_modifier(*kw, context)?;
+            if !keyword_at_name_position(&state.tokens, state.idx) {
+                reject_reserved_modifier(*kw, context)?;
+            }
             false
         }
         _ => false,
@@ -97,7 +357,9 @@ pub(super) fn parse_optional_code_modifier(state: &mut ParseState, context: &str
             errf!("{} code modifier must appear at most once", context)
         }
         Some(Keyword(kw)) => {
-            reject_reserved_modifier(*kw, context)?;
+            if !keyword_at_name_position(&state.tokens, state.idx) {
+                reject_reserved_modifier(*kw, context)?;
+            }
             Ok(is_ircode)
         }
         _ => Ok(is_ircode),
@@ -107,19 +369,20 @@ pub(super) fn parse_optional_code_modifier(state: &mut ParseState, context: &str
 fn asm_token_text(token: &Token) -> Ret<String> {
     Ok(match token {
         Token::Identifier(s) => s.clone(),
+        // §7.3.1: a raw identifier in a `bytecode` body is its name text —
+        // `` call edit `self` <sel> `` and `call edit self <sel>` assemble
+        // to the same bytes.
+        Token::RawIdentifier(s) => s.clone(),
         Token::Integer(n) => n.to_string(),
         Token::Bytes(bytes) => format!("0x{}", hex::encode(bytes)),
-        Token::Keyword(k) => {
-            let name = format!("{:?}", k);
-            let mut out = String::new();
-            for (i, c) in name.chars().enumerate() {
-                if c.is_ascii_uppercase() && i > 0 {
-                    out.push('_');
-                }
-                out.push(c.to_ascii_lowercase());
-            }
-            out
-        }
+        // §7.3: keyword tokens render their SOURCE spelling — the assembler
+        // word tables match it (mnemonics `callselfview`.., effects
+        // `edit`/`view`/`pure`, call targets `this`/`self`/`upper`/`super`).
+        // The old Debug-name snake_case spelled `Self_` as "self_" (the
+        // assembler rejected the target word) and compound mnemonics as
+        // "call_self_view" (unknown word) — §7.3 point 2's spelling defect,
+        // asm rendering side.
+        Token::Keyword(k) => crate::lang::kw_source_spelling(*k),
         Token::Operator(op) => op.symbol().to_string(),
         Token::Partition(c) => c.to_string(),
         other => {
@@ -162,15 +425,31 @@ fn raw_bytecode_function(body: &[Token]) -> Ret<Vec<u8>> {
     Ok(codes)
 }
 
-fn parse_rv64im_param_type(state: &mut ParseState, name: &str) -> Ret<ValueTy> {
+fn parse_rv64im_param_type(
+    state: &mut ParseState,
+    name: &str,
+) -> Ret<(ValueTy, Option<std::rc::Rc<crate::ir::StructSchema>>)> {
     // Capture the declared type token before parse_type() consumes it, so the
     // reject names what the user actually wrote (T5/E05).
     let got = crate::lang::token_desc_opt(state.current());
     let at = state.pos_here();
     match parse_type(state)? {
-        Some(ValueTy::Bytes) => Ok(ValueTy::Bytes),
+        Some(ValueTy::Bytes) => {
+            // C3-B3 R5 (CHANGES C3): a declared value-form struct name rides
+            // wire Bytes — the ABI is UNCHANGED (the call data is the wire);
+            // parse_type recorded the shape in sig_structs.last. The schema
+            // flows to the kernel body compile as the L1 sideband (the field
+            // chains type through it) and, at L3, arms the entry decode
+            // guard (ruling IV-1).
+            let schema = match state.sig_structs.last.take() {
+                Some(crate::ir::StructRefShape::Value(n)) => state.struct_schema(&n),
+                _ => None,
+            };
+            Ok((ValueTy::Bytes, schema))
+        }
         _ => errf!(
-            "{}rv64im function '{}' parameter type must be bytes (got {}); \
+            "{}rv64im function '{}' parameter type must be bytes or a declared \
+             value-form struct (got {}); \
              rv64im kernels take at most one bytes parameter — the call data",
             at,
             name,
@@ -180,14 +459,15 @@ fn parse_rv64im_param_type(state: &mut ParseState, name: &str) -> Ret<ValueTy> {
 }
 
 pub(super) fn parse_rv64im_function(state: &mut ParseState) -> Ret<(Func, String)> {
-    let Some(Identifier(name)) = state.current() else {
-        return errf!("{}expected rv64im function name", state.pos_here());
-    };
-    let name = name.clone();
-    state.advance();
+    let name = state
+        .take_ident_name()
+        .ok_or_else(|| state.expected_ident_error("rv64im function name"))?;
 
     let mut param_types = Vec::new();
     let mut arg_name: Option<String> = None;
+    // C3-B3 R5: the parameter's value-form schema (None = a plain `bytes`
+    // param or no parameter)
+    let mut param_schema: Option<std::rc::Rc<crate::ir::StructSchema>> = None;
     if matches!(state.current(), Some(Partition('('))) {
         state.advance();
         loop {
@@ -201,13 +481,12 @@ pub(super) fn parse_rv64im_function(state: &mut ParseState) -> Ret<(Func, String
             if state.idx >= state.max {
                 return errf!("{}args list not closed (missing ')')", state.pos_here());
             }
-            let Some(Identifier(pname)) = state.current() else {
-                return errf!("{}expected arg name", state.pos_here());
-            };
+            let pname = state
+                .take_ident_name()
+                .ok_or_else(|| state.expected_ident_error("arg name"))?;
             if arg_name.is_none() {
                 arg_name = Some(pname.clone());
             }
-            state.advance();
             if param_types.len() >= crate::MAX_FUNC_PARAM_LEN {
                 return errf!(
                     "rv64im function '{}' takes at most {} parameters",
@@ -223,7 +502,13 @@ pub(super) fn parse_rv64im_function(state: &mut ParseState) -> Ret<(Func, String
             } else {
                 return errf!("{}expected ':' after arg name", state.pos_here());
             }
-            param_types.push(parse_rv64im_param_type(state, &name)?);
+            let (aty, schema) = parse_rv64im_param_type(state, &name)?;
+            if schema.is_some() {
+                // the ABI law caps the parameter list at one — so does the
+                // schema sideband
+                param_schema = schema;
+            }
+            param_types.push(aty);
             if matches!(state.current(), Some(Partition(','))) {
                 state.advance();
             }
@@ -267,11 +552,34 @@ pub(super) fn parse_rv64im_function(state: &mut ParseState) -> Ret<(Func, String
                 state.advance();
                 bytes
             }
-            Some(Identifier(const_name)) => {
+            Some(t) if t.ident_text().is_some() => {
+                let const_name = t.ident_text().unwrap().to_string();
                 state.advance();
                 let Some((_, node)) = state.consts.iter().find(|(n, _)| n == &const_name) else {
                     return errf!("{}unknown const '{}'", state.pos_here(), const_name);
                 };
+                // D5 ruling (2026-12-07): `bytes = CONST` bakes the value
+                // into the rv64im kernel container — a burn can never reach
+                // it. Record the compile-time face so the slot gate refuses
+                // bindings (the recompile bakes the real value). A value-less
+                // const on its template placeholder would bake an EMPTY
+                // container here, which is not even structurally valid: the
+                // template compile cannot represent it, so the directed
+                // error asks for a source default (D5=B).
+                if state.placeholder_missing_consts
+                    && state.placeholder_consts.iter().any(|n| n == &const_name)
+                {
+                    return errf!(
+                        "{}rv64im function kernel data uses the value-less const '{}' — the \
+                         template compile would bake an empty container. Give the const a \
+                         source default (`const {}: bytes = 0x…`) or use a bytes literal \
+                         (D5 ruling: kernel-data constants are not burnable)",
+                        state.pos_here(),
+                        const_name,
+                        const_name
+                    );
+                }
+                state.const_compile_time_faces.insert(const_name.clone());
                 match crate::lang::ir_literal_value(node.as_ref())? {
                     Some(crate::value::Value::Bytes(bytes)) => bytes,
                     _ => return errf!("{}const '{}' is not bytes", state.pos_here(), const_name),
@@ -305,6 +613,21 @@ pub(super) fn parse_rv64im_function(state: &mut ParseState) -> Ret<(Func, String
                 &crate::fitshc::kernel::Rv64imBodyMeta::default(),
                 &crate::fitshc::kernel::format_space_cap(),
                 state.file.as_deref(),
+                // C3-R2: the scope's struct table reaches the kernel body
+                // (mainline passed no table — the C3 root cause ①). The
+                // file+block tables are disjoint by the D-S20 no-shadow law.
+                // C3-B3 R5: a value-form struct parameter rides the L1
+                // sideband and arms the entry decode guard at L3 only
+                // (ruling IV-1 — `framed_entry_arming(false)` leaves L2's
+                // external-only arming inert on the kernel-internal edge).
+                &{
+                    let mut kenv = state.struct_env_for_kernel();
+                    if let Some(schema) = &param_schema {
+                        kenv.param_l1 = vec![crate::ir::L1Ty::Struct(schema.clone())];
+                        kenv.framed_entry = state.guard_level.framed_entry_arming(false);
+                    }
+                    kenv
+                },
             )?,
         }
     } else {
@@ -347,13 +670,19 @@ pub(super) fn parse_rv64im_function(state: &mut ParseState) -> Ret<(Func, String
 pub fn parse_inline_function(state: &mut ParseState) -> Ret<()> {
     state.advance(); // `function`
     let helper = match state.current() {
-        Some(Identifier(w)) if w == "inline" => "inline",
-        Some(Keyword(KwTy::Inner)) => "inner",
-        _ => {
+        Some(Keyword(KwTy::Inline)) => "inline",
+        Some(Keyword(KwTy::Inner)) => {
+            // §7.2: the retired spelling never parses — a directed error
+            // pointing at `inline`.
             return errf!(
-                "{}expected 'inline' or 'inner' after 'function'",
+                "{}'function inner' is retired — write `function inline` instead \
+                 (plan §7.2; 'inner' stays a reserved keyword: a function named inner \
+                 is `function `inner`(..)`)",
                 state.pos_here()
             );
+        }
+        _ => {
+            return errf!("{}expected 'inline' after 'function'", state.pos_here());
         }
     };
     state.advance();
@@ -430,6 +759,28 @@ pub fn parse_function(state: &mut ParseState, consume_kw: bool) -> Ret<(Func, So
     if consume_kw {
         state.advance(); // function
     }
+    // §7.2: the `function inner` spelling is retired in every form — a
+    // directed error pointing at `inline` (never a generic syntax error).
+    if matches!(state.current(), Some(Keyword(KwTy::Inner))) {
+        return errf!(
+            "{}'function inner' is retired — write `function inline` instead (plan §7.2; \
+             'inner' stays a reserved keyword: a function named inner is \
+             `function `inner`(..)`)",
+            state.pos_here()
+        );
+    }
+    // `function inline inner …` — the retired spelling never combines with
+    // the live modifier; the pair answers the same directed error (it parsed
+    // as an inner helper before §7.2).
+    if matches!(state.current(), Some(Keyword(KwTy::Inline)))
+        && matches!(state.tokens.get(state.idx + 1), Some(Keyword(KwTy::Inner)))
+    {
+        return errf!(
+            "{}'function inner' is retired — write `function inline` instead (plan §7.2); \
+             'inline' and 'inner' never combine",
+            state.pos_here()
+        );
+    }
 
     let is_external = if matches!(state.current(), Some(Keyword(KwTy::External))) {
         if state.in_lockscript {
@@ -456,10 +807,12 @@ pub fn parse_function(state: &mut ParseState, consume_kw: bool) -> Ret<(Func, So
     // so an 'inline' identifier in the name/modifier position followed by
     // another name or modifier is a conflict. (`function inline(..)` — a
     // function actually named "inline" — falls through untouched.)
-    if matches!(state.current(), Some(Identifier(w)) if w == "inline")
+    if matches!(state.current(), Some(Keyword(KwTy::Inline)))
         && matches!(
             state.tokens.get(state.idx + 1),
-            Some(Identifier(_)) | Some(Keyword(KwTy::External | KwTy::IrCode | KwTy::ByteCode))
+            Some(t)
+                if t.ident_text().is_some()
+                    || matches!(t, Keyword(KwTy::External | KwTy::IrCode | KwTy::ByteCode))
         )
     {
         return errf!(
@@ -559,6 +912,52 @@ pub fn parse_function(state: &mut ParseState, consume_kw: bool) -> Ret<(Func, So
     // Compile body using shared compile function
     // A function-level `bytecode` modifier makes the body a complete assembly
     // stream, so no FitSH parameter prelude or local-slot allocation is added.
+    // Contract-table entries are framed boundaries; whether the boundary is
+    // GUARDED is level policy (CHANGES C4, plan §2.4 — registration table
+    // C①): L2 arms `function external` only (state isolation —
+    // instance-internal callers are not an unenumerable edge, ruling II-2),
+    // L3 arms the whole framed table (insurance tier, C⑦), L0/L1 arm
+    // nothing. `external` rides along so the exit-guard dispatcher can see
+    // the contract boundary.
+    let mut struct_env = state.struct_env_for_sig(args.len());
+    struct_env.external = is_external;
+    struct_env.framed_entry = state.guard_level.framed_entry_arming(is_external);
+    // D13-a loud warning (extended to L0/L1, three-round ladder): an
+    // `external` function whose signature carries struct/container shapes
+    // compiles with NO boundary decode guards at these levels — say so,
+    // loudly, at zero byte cost (tool-side only).
+    if is_external
+        && matches!(
+            state.guard_level,
+            crate::lang::syntax::GuardLevel::L0 | crate::lang::syntax::GuardLevel::L1
+        )
+        && (struct_env.param_l1.iter().any(|l1| {
+            matches!(
+                l1,
+                crate::ir::L1Ty::Struct(_)
+                    | crate::ir::L1Ty::RefStruct(_)
+                    | crate::ir::L1Ty::List(_)
+                    | crate::ir::L1Ty::Map(_, _)
+            )
+        }) || matches!(
+            struct_env.ret_l1.as_ref(),
+            Some(crate::ir::L1Ty::Struct(_))
+                | Some(crate::ir::L1Ty::RefStruct(_))
+                | Some(crate::ir::L1Ty::List(_))
+                | Some(crate::ir::L1Ty::Map(_, _))
+        ))
+    {
+        // Guard-rail 4 faces the same set: a contract that exposes struct
+        // parameters across the external boundary should be at least L2
+        // (cross-level interop is non-compositional — the system is only as
+        // strong as the lowest level, plan §2.4). One loud line covers both
+        // obligations; warnings never fail the build.
+        state.warnings.push(format!(
+            "guard level {}: 'function external {}' exposes struct/container types in its              signature but external boundary decode guards are OFF at this level              (plan §2.4/D13-a; guard rail 4: cross-level interop expects >= L2 for              contracts exposing struct parameters)",
+            state.guard_level.name(),
+            name
+        ));
+    }
     let source_map = if is_raw_bytecode {
         let codes = raw_bytecode_function(&body_tokens)?;
         func = func.bytecode(codes)?;
@@ -602,8 +1001,41 @@ pub fn parse_function(state: &mut ParseState, consume_kw: bool) -> Ret<(Func, So
             // the compile option; off unless `--assert-lines` armed it.
             state.assert_lines,
             state.require_as_assert,
+            &struct_env,
         )?;
         state.warnings.extend(warnings);
+        // C9 wire-A (plan task 2): claim this body's relocation record. The
+        // compile lane records contract functions (userfuncs) under their
+        // signature target. IR-encoded functions claim too: their record
+        // carries the reference tally with NO regions, which the table
+        // builder reads as "references in a non-burnable (non-bytecode)
+        // function".
+        // C9 wire-B (plan task 8, lockscript path): a lockscript leaf's
+        // record is claimed on its OWN lane, paired with the leaf's
+        // source-order index — the lockscript is a separate burn unit
+        // (`compiler::build_lockscript_burn_plan` pairs these with the
+        // leaves' lockboxes); a leaf's references never mark a same-named
+        // contract const non-burnable.
+        // C9 unit bucketing: records carry the owning unit's name (the
+        // contract / script being parsed) — the file compiles in one pass,
+        // so the key is what keeps a multi-unit file's records from pairing
+        // with another unit's code containers.
+        if let Some(rec) = crate::ir::c9_take_body_record() {
+            if state.in_lockscript {
+                state.lockscript_burn_records.push((
+                    state.lockscript_name.clone(),
+                    state.lockscript_leaves.len(),
+                    rec,
+                ));
+            } else {
+                let sign = crate::rt::calc_func_sign(&name);
+                state.burn_records.push((
+                    state.contract_name.clone(),
+                    crate::fitshc::burn::FuncCodeTarget::UserFunc(sign),
+                    rec,
+                ));
+            }
+        }
 
         func = match compiled {
             CompiledCode::IrCode(_) => func.irnode(irnodes)?,
@@ -662,23 +1094,23 @@ fn scan_leaf_lib_refs(
         // splice target resolves through the same injected binding as the
         // `Lib::` Use form, so the scanner must see both shapes.
         if matches!(tokens[i], Keyword(KwTy::CodeCall)) {
-            if let Some(Identifier(n)) = tokens.get(i + 1)
+            if let Some(n) = tokens.get(i + 1).and_then(|t| t.ident_text())
                 && all.iter().any(|a| a == n)
                 && matches!(tokens.get(i + 2), Some(Keyword(KwTy::Dot)))
             {
-                used.insert(n.clone());
+                used.insert(n.to_string());
             }
             continue;
         }
-        let Identifier(n) = &tokens[i] else {
+        let Some(n) = tokens[i].ident_text() else {
             continue;
         };
         if all.iter().any(|a| a == n) && matches!(tokens.get(i + 1), Some(Keyword(KwTy::DColon))) {
-            used.insert(n.clone());
+            used.insert(n.to_string());
         }
         if matches!(tokens.get(i + 1), Some(Partition('(')))
-            && let Some(uf) = unit_fns.iter().find(|f| f.name == *n)
-            && visited.insert(n.clone())
+            && let Some(uf) = unit_fns.iter().find(|f| f.name == n)
+            && visited.insert(n.to_string())
         {
             scan_leaf_lib_refs(&uf.tokens, unit_fns, all, used, visited);
         }
@@ -752,7 +1184,7 @@ fn leaf_compares_param(body: &[Token], kind_name: &str) -> bool {
         )
     }
     for (i, tok) in body.iter().enumerate() {
-        if !matches!(tok, Identifier(w) if w == kind_name) {
+        if tok.ident_text() != Some(kind_name) {
             continue;
         }
         let prev = i > 0 && is_cmp(&body[i - 1]);
@@ -935,18 +1367,11 @@ fn signature_mismatch_msg(
 
 pub fn parse_func_sig(state: &mut ParseState) -> Ret<(String, FuncSigArgs, Option<ValueTy>)> {
     // Name(args?) -> Ret
-    let name = if let Some(Identifier(n)) = state.current() {
-        let n = n.clone();
-        state.advance();
-        n
-    } else {
-        return errf!(
-            "{}expected function name but got {}",
-            state.pos_here(),
-            crate::lang::token_desc_opt(state.current())
-        );
-    };
+    let name = state
+        .take_ident_name()
+        .ok_or_else(|| state.expected_ident_error("function name"))?;
 
+    state.sig_structs = Default::default();
     let mut args: FuncSigArgs = Vec::new();
     if let Some(Partition('(')) = state.current() {
         state.advance();
@@ -963,13 +1388,9 @@ pub fn parse_func_sig(state: &mut ParseState) -> Ret<(String, FuncSigArgs, Optio
             }
 
             // arg: type
-            let arg_name = if let Some(Identifier(n)) = state.current() {
-                let n = n.clone();
-                state.advance();
-                n
-            } else {
-                return errf!("{}expected arg name", state.pos_here());
-            };
+            let arg_name = state
+                .take_ident_name()
+                .ok_or_else(|| state.expected_ident_error("parameter name"))?;
 
             // ':' — optional since T4: `function entry(x)` declares x
             // without a type and the whole call data binds to it.
@@ -994,12 +1415,15 @@ pub fn parse_func_sig(state: &mut ParseState) -> Ret<(String, FuncSigArgs, Optio
 
             // type
             let rtype = parse_type(state)?;
+            let arg_struct = state.sig_structs.last.take();
+            let arg_container = state.sig_structs.last_container.take();
             let aty = match rtype {
                 Some(t) => t,
                 None => {
                     return errf!(
                         "{}unknown type for parameter '{}': got {} (supported: u8, \
-                         u16, u32, u64, u128, address, bytes, bool, tuple, list, map)",
+                         u16, u32, u64, u128, address, bytes, bool, tuple, list, map, \
+                         list<T>, map<K, V>, a declared struct name, `ref <StructName>`)",
                         state.pos_here(),
                         arg_name,
                         crate::lang::token_desc_opt(state.current())
@@ -1007,6 +1431,8 @@ pub fn parse_func_sig(state: &mut ParseState) -> Ret<(String, FuncSigArgs, Optio
                 }
             };
             aty.check_func_argv_type()?;
+            state.sig_structs.params.push(arg_struct);
+            state.sig_structs.params_container.push(arg_container);
             args.push((arg_name, Some(aty)));
 
             // comma
@@ -1032,17 +1458,30 @@ pub fn parse_func_sig(state: &mut ParseState) -> Ret<(String, FuncSigArgs, Optio
             return errf!("expected return type");
         }
         let rtype = parse_type(state)?;
+        let ret_struct = state.sig_structs.last.take();
+        let ret_container = state.sig_structs.last_container.take();
 
         ret_ty = match rtype {
             Some(t) => Some(t),
             None => {
                 return errf!(
                     "unknown return type: got {} (supported: u8, u16, u32, u64, \
-                     u128, address, bytes, bool, tuple, list, map)",
+                     u128, address, bytes, bool, tuple, list, map, list<T>, map<K, V>, \
+                     a declared struct name, `ref <StructName>`)",
                     crate::lang::token_desc_opt(state.current())
                 );
             }
         };
+        state.sig_structs.ret = ret_struct;
+        state.sig_structs.ret_container = ret_container;
+        // C2/G1: a return type that carried no struct/container shape IS the
+        // scalar declaration (wire `ValueTy` is the whole type there).
+        state.sig_structs.ret_scalar =
+            if state.sig_structs.ret.is_none() && state.sig_structs.ret_container.is_none() {
+                ret_ty
+            } else {
+                None
+            };
 
         if wrapped {
             if let Some(Partition(')')) = state.current() {
@@ -1153,6 +1592,31 @@ mod parse_func_tests {
             compiled_bytecode("function bytecode open() { 0x1200e85fde5d }").unwrap(),
             expected
         );
+    }
+
+    /// §7.3 / task m2-scanfix: keyword tokens inside a `bytecode` body
+    /// render their SOURCE spelling into the assembly word stream. The
+    /// generic `call` form carries three keyword words — effect, target,
+    /// and the `call` mnemonic itself — and the `self` target used to
+    /// render as "self_" (Debug-name snake_case), failing assembly with
+    /// `unknown call target self_`. The raw-identifier spelling of the
+    /// same words must assemble to the same bytes (§7.3.1).
+    #[test]
+    fn asm_body_keyword_words_render_source_spellings() {
+        let keyword_form =
+            compiled_bytecode("function bytecode open() { call edit self 0x11223344 }")
+                .expect("keyword-spelled asm call assembles");
+        let raw_form =
+            compiled_bytecode("function bytecode open() { call edit `self` 0x11223344 }")
+                .expect("raw-identifier-spelled asm call assembles");
+        assert_eq!(
+            keyword_form, raw_form,
+            "the escaped and bare keyword target words must be the same bytes"
+        );
+        // The compound call mnemonics are single keyword words too — the
+        // old snake_case rendering ("call_self_view") was an unknown word.
+        let _ = compiled_bytecode("function bytecode open() { callselfview 0x11223344 }")
+            .expect("compound call mnemonic keyword assembles");
     }
 
     #[test]

@@ -185,12 +185,14 @@ enum UpdatePayload {
 // ---------------------------------------------------------------------------
 
 /// One entry of the root's [`TestRtHost::receipt_history`] (BTP T5; O3 B7
-/// added `obs`). The lookup key stays the six-tuple `items` (`expect_log`
-/// matches by value, last equal wins); `logs` feeds the scoped log match;
-/// `obs` is the receipt's structured exit observation (plan §4.7 — failed
-/// transactions of non-Off VMs only; success never carries one). The lock
-/// never renders any of this (plan §8: structured fields stay out of lock
-/// comparison).
+/// added `obs`). The lookup key stays the six canonical status `items`
+/// (`expect_log` matches by value, last equal wins; since C7 the receipt
+/// VALUE is a map — these are the values its keys carry in
+/// [`super::dispatch::RECEIPT_KEYS`] order, the retired positional tuple's
+/// item order); `logs` feeds the scoped log match; `obs` is the receipt's
+/// structured exit observation (plan §4.7 — failed transactions of non-Off
+/// VMs only; success never carries one). The lock never renders any of
+/// this (plan §8: structured fields stay out of lock comparison).
 pub(super) struct ReceiptRecord {
     pub items: Vec<Value>,
     pub logs: Vec<LogRecord>,
@@ -233,6 +235,13 @@ pub struct TestRtHost<'a> {
     /// in-root deploy beats CLI `--addr`, `state.json`, `[addr]`, and fresh
     /// counters in subsequent `test.deploy` / `test.update` backfills.
     runtime_deploys: BTreeMap<String, Address>,
+    /// C9 wire-B (plan task 10): the recorded binding tables by contract
+    /// name — seeded from the prepared section's deploys (the effective
+    /// table each unit compiled with: folded chain + braces) and extended by
+    /// runtime `test.deploy`s. A `test.update` of one name recompiles its
+    /// source against THIS table ("the bindings recorded for contract-upgrade reuse") instead of the
+    /// bare section chain.
+    recorded_bindings: BTreeMap<String, Vec<(String, vm::fitshc::ConstOverride)>>,
     hooks: HookSigns,
     mods: Modifiers,
     default_by: String,

@@ -45,6 +45,13 @@ include!("xop.rs");
 pub const IR_NAME_DIV: &str = "div";
 pub const IR_NAME_MUL_DIV: &str = "mul_div";
 include!("bytecode.rs");
+// C9 burn-relocation gate: the one wildcard-free opcode classifier (plan C9
+// task 7.1). Codec-safe, sits next to `bytecode.rs` so a new opcode fails to
+// compile until classified.
+mod bytecode_class;
+#[allow(unused_imports)]
+// C9 burn gate surface (fitshc burn core + wiring batch consume these)
+pub use bytecode_class::{OpcodeClass, classify_bytecode, is_burnable_jump, jump_disp_width};
 include!("error.rs");
 use ItrErrCode::*;
 include!("code.rs");
@@ -73,8 +80,9 @@ mod call_site;
 #[allow(unused_imports)] // encode_call_body/encode_splice_body used only in tests
 pub use call_site::{
     CALL_BODY_WIDTH, CallSpec, CallTarget, FnParamShape, FnShapeEntry, HeaderCallTable,
-    HeaderSigTable, SPLICE_BODY_WIDTH, decode_call_body, decode_splice_body, decode_user_call_site,
-    encode_call_body, encode_splice_body, encode_user_call_site, is_user_call_inst,
+    HeaderParamTy, HeaderSigTable, SPLICE_BODY_WIDTH, decode_call_body, decode_splice_body,
+    decode_user_call_site, encode_call_body, encode_splice_body, encode_user_call_site,
+    is_user_call_inst, struct_layout_fingerprint,
 };
 include!("action_defs.rs");
 include!("asm_lex.rs");

@@ -157,7 +157,16 @@ impl P2PNode {
         );
         let result = match self.engine.discover_block(blk.clone()) {
             Ok(r) => {
-                println!("{}ok.", insert_log);
+                // Only a real attach is "ok."; duplicate/orphan/deferred never
+                // touched the tree and must not read as an insert.
+                let tail = match r.status {
+                    BlockAcceptStatus::Accepted => "ok.",
+                    BlockAcceptStatus::Duplicate => "duplicate, already in tree.",
+                    BlockAcceptStatus::Orphan => "orphan-cached, parent missing.",
+                    BlockAcceptStatus::Deferred => "deferred.",
+                    BlockAcceptStatus::Ignored => "ignored.",
+                };
+                println!("{}{}", insert_log, tail);
                 r
             }
             Err(e) => {

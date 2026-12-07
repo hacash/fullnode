@@ -27,6 +27,263 @@ impl<'a> Lower<'a> {
         bytes_receiver_slot(node, self.slot, op)
     }
 
+    /* ---- C3-B2 R3: the value-form assembly fold ----------------------- *
+     * plan()'s sequence walk recognized `[elems…, count, PACKLIST,        *
+     * ITEMCAT]` (packcat_fold_parts) and marked Root on the array's       *
+     * first element sub. The fold replaces the run with ONE native bytes  *
+     * build (audit §5.3b — the memcpy-style emission): every element      *
+     * contributes its `extract_bytes` form into a single fresh arena      *
+     * allocation; no list value ever materializes (the stack model has    *
+     * no list representation, and the ITEMCAT arm's list-slot receiver    *
+     * does not exist on this chain).                                      *
+     *                                                                     *
+     * Faces vs the interpreter's PACKLIST+ITEMCAT chain: the pack's       *
+     * non-scalar (76) and capacity (40, OutOfCompoLen — C10 rejects       *
+     * >128-field schemas at resolve_struct) faces are structurally        *
+     * absent; the element 91 face is kept per leaf (a may-Nil field);     *
+     * the OutOfValueSize(39) face is kept as ONE runtime compare on the   *
+     * total (≡ the interpreter's per-element checked_value_output_add     *
+     * running total: monotone sums fault iff the final total faults);    *
+     * then the arena-exhaustion face, then the copies — the VM's          *
+     * concat_call_chunks allocation order.                                */
+
+    /// The fold's element count when a root mark sits at subs[i] (with
+    /// the defensive span-end sibling check — the pair_sibling
+    /// discipline). The span is `[i..i+n+3)`.
+    pub(crate) fn packcat_span_at(
+        &self,
+        subs: &[Box<dyn IRNode>],
+        i: usize,
+    ) -> Option<(u64, usize)> {
+        let root = fuse_unwrap(&*subs[i]);
+        let &(n, span, _) = self.packcat_root.get(&node_addr(root))?;
+        let end = i + span - 1;
+        if end >= subs.len() {
+            return None;
+        }
+        let skip = fuse_unwrap(&*subs[end]);
+        if !self.packcat_skip.contains(&node_addr(skip)) {
+            return None;
+        }
+        Some((n, span))
+    }
+
+    /// The folded assembly build over `span` = `[elems…, count, PACKLIST,
+    /// ITEMCAT]`. `web_base` = Some(sub_base) advances the statement
+    /// cursor over the span's own per-sub positions (the statement-array
+    /// dispatch site — the WebWalk numbers every sub); None = the value
+    /// position (all reads record at the enclosing statement's single
+    /// index). Pushes one bytes descriptor (the folded value).
+    pub(crate) fn emit_packcat_fold(
+        &mut self,
+        span: &[Box<dyn IRNode>],
+        n: u64,
+        web_base: Option<usize>,
+    ) -> Ret<()> {
+        let pack_pos = span.len() - 2;
+        // the region's net stack effect == n holds (plan's simulator); the
+        // SUB count differs whenever a varlen field's frame segment rides
+        debug_assert!(pack_pos >= 2, "fold span too short");
+        let region_end = pack_pos - 1;
+        // 1. evaluate the region in IR order, KEEPING every value (the raw
+        // chain's stack contract — PACKLIST would consume them all). A
+        // D-S18 frame segment lowers natively (its dup'd copy only feeds
+        // the length read: [val] → check len ≤ 255 (the CU8 CastFail 71
+        // face) → materialize the 1-byte len8 pair below the value pair →
+        // emit_cat), a value expression evals; the web cursor advances per
+        // sub.
+        let region_ops =
+            assembly_region_ops(span, region_end).expect("plan validated the region ops");
+        for op in &region_ops {
+            match op {
+                RegionOp::FrameSeg(i) => {
+                    if let Some(b) = web_base {
+                        // the segment leaves carry no slot events; the
+                        // cursor parks on the segment's last leaf
+                        self.web_idx = b + i + 4;
+                    }
+                    // the value pair sits at the vstack top
+                    let vl = self.vstack.len();
+                    let rl_top = loc_reg(self.vstack[vl - 1]);
+                    let ck = self.push_vreg();
+                    self.asm.mv(ck, rl_top);
+                    let l71 = self.fault_cast;
+                    self.asm.li(self.asm.sc1, 256);
+                    self.asm.bgeu(ck, self.asm.sc1, l71); // CU8 >255 face
+                    let _ = self.pop_vreg(); // the len entry (the reg stays ours)
+                    self.emit_cbytes_from_reg(ck, 1)?; // [valpair, len8pair]
+                    // SWAP: rotate the len8 pair below the value pair —
+                    // pure vstack bookkeeping, zero code
+                    let l8p = self.vstack.split_off(self.vstack.len() - 2);
+                    let vp = self.vstack.split_off(self.vstack.len() - 2);
+                    self.vstack.extend(l8p);
+                    self.vstack.extend(vp);
+                    self.emit_cat()?; // [len8 ++ val]
+                }
+                RegionOp::Value(i) => {
+                    if let Some(b) = web_base {
+                        self.web_idx = b + i;
+                    }
+                    self.eval(&*span[*i])?;
+                }
+            }
+        }
+        if let Some(b) = web_base {
+            // park the cursor on the ITEMCAT's position (the span's last
+            // consumed sub); the dispatch loop continues from there
+            self.web_idx = b + pack_pos + 1;
+        }
+        // 2. classify the leaves (static species/width — the plan walk
+        // gated Int|Bytes|Address) and pop them into leaf records
+        #[derive(Clone, Copy)]
+        enum PackLeaf {
+            /// BE bytes of a uint value (a bool's canonical 0/1 byte
+            /// included — its width is 1)
+            Uint { w: u32, lo: u8, hi: Option<u8> },
+            /// a bytes/address descriptor (an address's kernel value IS
+            /// its 21 content bytes)
+            Bytes { p: u8, l: u8 },
+        }
+        let mut leaves: Vec<PackLeaf> = Vec::with_capacity(n as usize);
+        let elems: Vec<&dyn IRNode> = region_ops
+            .iter()
+            .filter_map(|op| match op {
+                RegionOp::Value(i) => Some(&*span[*i] as &dyn IRNode),
+                RegionOp::FrameSeg(_) => None,
+            })
+            .collect();
+        for e in elems.iter().rev() {
+            let ty = node_res_ty(&**e, self.slot)?;
+            let m = self.nil_val(&**e);
+            match ty {
+                Ty::Bytes | Ty::Address => {
+                    if m {
+                        // extract_bytes(Nil) → BytesHandle(91); the tag
+                        // sits under the descriptor's ptr half
+                        let d = self.vstack.len() - 2;
+                        self.nil_guard_tag(d, 91);
+                    }
+                    let l = self.pop_reg();
+                    let p = self.pop_reg();
+                    leaves.push(PackLeaf::Bytes { p, l });
+                }
+                _ => {
+                    let w = self.int_width(&**e).filter(|&w| w >= 1).ok_or_else(|| {
+                        "rv64 lower: opcode PACKLIST is outside the translatable kernel \
+                         subset (an assembly element has no static uint width — pin bool \
+                         or comparison values with an explicit cast)"
+                            .to_string()
+                    })?;
+                    if m {
+                        // the interpreter faults 91 when ITEMCAT extracts
+                        // the Nil element's bytes (not the pack's 76 —
+                        // check_scalar admits Nil); a u128 pair's tag
+                        // sits on its LOW entry
+                        let d = if w == 128 {
+                            self.vstack.len() - 2
+                        } else {
+                            self.vstack.len() - 1
+                        };
+                        self.nil_guard_tag(d, 91);
+                    }
+                    if w == 128 {
+                        let hi = self.pop_reg();
+                        let lo = self.pop_reg();
+                        leaves.push(PackLeaf::Uint {
+                            w,
+                            lo,
+                            hi: Some(hi),
+                        });
+                    } else {
+                        let r = self.pop_reg();
+                        leaves.push(PackLeaf::Uint { w, lo: r, hi: None });
+                    }
+                }
+            }
+        }
+        leaves.reverse(); // eval order for the copies
+        // 3. total length: static uint byte sum + runtime descriptor lens
+        let static_nb: u64 = leaves
+            .iter()
+            .map(|l| match *l {
+                PackLeaf::Uint { w, .. } => (w / 8).max(1) as u64,
+                PackLeaf::Bytes { .. } => 0,
+            })
+            .sum();
+        let dyn_lens: Vec<u8> = leaves
+            .iter()
+            .filter_map(|l| match *l {
+                PackLeaf::Bytes { l, .. } => Some(l),
+                _ => None,
+            })
+            .collect();
+        let sc1 = self.asm.sc1;
+        if dyn_lens.is_empty() {
+            self.li_k(sc1, static_nb);
+        } else {
+            // each len ≤ the arena end (an allocation) and ≤128 leaves —
+            // the sum cannot wrap u64; the interpreter's ITEMCAT has no
+            // overflow face (its gas add is saturating)
+            self.asm.mv(sc1, dyn_lens[0]);
+            for &l in &dyn_lens[1..] {
+                self.asm.r(0, sc1, l, 0, sc1, 0b0110011); // add
+            }
+            if static_nb > 0 {
+                if static_nb <= 2047 {
+                    self.asm.addi(sc1, sc1, static_nb as i32);
+                } else {
+                    let t = self.push_vreg();
+                    self.li_k(t, static_nb);
+                    self.asm.r(0, sc1, t, 0, sc1, 0b0110011);
+                    let _ = self.pop_vreg();
+                }
+            }
+        }
+        // 4. OutOfValueSize(39): the total against the output budget (S3;
+        // == is legal — checked_value_output_add), then the arena face,
+        // then the copies (the VM's concat order)
+        let l39 = self.nil_thunk(39);
+        self.asm.bltu(S3, sc1, l39);
+        self.emit_arena_check(sc1);
+        self.cat_top_kill(); // the copies bump S1
+        for leaf in &leaves {
+            match *leaf {
+                PackLeaf::Uint { w, lo, hi } => {
+                    // BE bytes at the cursor: byte j = (v >> 8*(nb-1-j))
+                    // low 8 bits — the emit_cbytes128 unroll (S1 is the
+                    // invariant base, sb's imm12 covers the element)
+                    let sc2 = self.asm.sc2;
+                    let nb = (w / 8).max(1);
+                    if let Some(hi) = hi {
+                        // 16B: hi word first, then lo (the u128 BE form)
+                        for (half, base) in [(hi, 0i32), (lo, 8)] {
+                            for j in 0..8u32 {
+                                self.asm.srli_(sc2, half, 8 * (7 - j));
+                                self.asm.sb(sc2, S1, base + j as i32);
+                            }
+                        }
+                    } else {
+                        for j in 0..nb {
+                            self.asm.srli_(sc2, lo, 8 * (nb - 1 - j));
+                            self.asm.sb(sc2, S1, j as i32);
+                        }
+                    }
+                    self.asm.addi(S1, S1, nb as i32);
+                }
+                PackLeaf::Bytes { p, l } => {
+                    self.emit_memcpy(p, l);
+                }
+            }
+        }
+        // 5. descriptor (ptr, len): the allocation base is S1 - total
+        let dstp = self.push_vreg();
+        let dstl = self.push_vreg();
+        self.asm.mv(dstl, sc1);
+        self.asm.r(0x20, dstl, S1, 0, dstp, 0b0110011); // sub dstp, S1 - dstl
+        self.cat_top_establish(dstp, dstl);
+        Ok(())
+    }
+
     /// T16: the receiver slot of a read-only list consumer — admits the
     /// uint-element class and the map-produced Bytes class.
     pub(crate) fn list_any_slot_of(&self, node: &dyn IRNode, op: Bytecode) -> Ret<usize> {
@@ -148,6 +405,23 @@ impl<'a> Lower<'a> {
         value: &dyn IRNode,
         s: usize,
     ) -> Ret<()> {
+        let home = self.web_idx;
+        self.emit_itemset_write_homes(index, value, s, home, home)
+    }
+
+    /// `emit_itemset_write` with explicit bank-home positions for the two
+    /// operand evals. The IRNodeTriple statement form evaluates everything
+    /// at the statement's own web position; the C3-R6/S2 struct field-write
+    /// statement array records its sub events at their own walk positions
+    /// (index sub, then value sub), so its arm passes those homes down.
+    pub(crate) fn emit_itemset_write_homes(
+        &mut self,
+        index: &dyn IRNode,
+        value: &dyn IRNode,
+        s: usize,
+        idx_home: usize,
+        val_home: usize,
+    ) -> Ret<()> {
         let arena_kind = matches!(self.lists.kind.get(s), Some(ListKind::Arena { .. }));
         if !arena_kind && !matches!(self.lists.kind.get(s), Some(ListKind::Growable { .. })) {
             return errf!(
@@ -170,6 +444,7 @@ impl<'a> Lower<'a> {
         // interpreter order: index subtree, then value subtree, then the
         // instruction's own checks. T17: a list VALUE is item_set's
         // check_scalar 76 face (it runs before any index check).
+        self.web_idx = idx_home;
         self.eval_int(index)?;
         if matches!(node_res_ty(value, self.slot)?, Ty::List) {
             for _ in 0..Self::entries_of_width(self.int_width(index)) {
@@ -179,6 +454,7 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let kd = self.vstack.len() - 1;
+        self.web_idx = val_home;
         self.eval_int(value)?;
         // T19: a u128 element value is a (lo, hi) pair — two entries (the
         // width replay guarantees the value width equals the slot's)
@@ -323,6 +599,15 @@ impl<'a> Lower<'a> {
             ListKind::Empty => (Some(0u64), None),
             ListKind::Rodata { n } => (Some(n), Some(())),
             ListKind::FrameStatic { n } => (Some(n), None),
+            // C3-B2 S4 subset boundary: the container freeze (concat of
+            // the wire rows) is not in this batch's shape set
+            ListKind::FrameBytes { .. } => {
+                return errf!(
+                    "rv64 lower: opcode ITEMCAT is outside the translatable kernel \
+                     subset (item_concat over a struct container is not lowered — \
+                     freeze the elements individually)"
+                );
+            }
             ListKind::Growable { .. } => (None, None),
             // P2 prework boundary: the tagged-cell splice is T17's
             // lowering (plan already rejects the shape with the arena
@@ -592,6 +877,27 @@ impl<'a> Lower<'a> {
         } else if let Some(w) = src_w {
             self.emit_cbytes(w)?;
         }
+        let src_w2 = src_w;
+        self.emit_bufset_patch(s, src_is_bytes, src_w2, stracked)
+    }
+
+    /// C3-B2 R4: the patch body of [`Self::emit_bufset`] — the vstack
+    /// carries `[.., ost, sp, sl]` (the offset evaluated, the source
+    /// already materialized as its bytes pair). Reads the receiver from
+    /// slot `s`, performs the boundary faces, the fresh-copy patch and
+    /// pushes the result pair. The value-form field-write chains call
+    /// this directly (their own operand evaluation order — RHS-first for
+    /// the compound — differs from buf_set's).
+    pub(crate) fn emit_bufset_patch(
+        &mut self,
+        s: usize,
+        src_is_bytes: bool,
+        src_w: Option<u32>,
+        stracked: bool,
+    ) -> Ret<()> {
+        let od = self.vstack.len() - 3;
+        let kr = loc_reg(self.vstack[od]);
+        let sc1 = self.asm.sc1;
         // after emit_cbytes both source shapes are the bytes pair
         // [.., sp, sl] (the scalar slot became the ptr, len pushed above)
         let sl_d = self.vstack.len() - 1;
@@ -1695,6 +2001,35 @@ impl<'a> Lower<'a> {
                         self.list_rodata_lbl(s)?;
                         Ok(())
                     }
+                    ListKind::FrameBytes { nb, .. } => {
+                        // C3-B2 S4: the struct container — each element
+                        // is a fixed-length wire; evaluate it (a bytes
+                        // descriptor) and copy its nb bytes into the row
+                        let base = self.list_data_off[s];
+                        debug_assert!(base >= 0, "list data block missing from the frame plan");
+                        for (i, e) in arr.subs[..n as usize].iter().enumerate() {
+                            if self.nil_val(&**e) {
+                                return errf!(
+                                    "rv64 lower: opcode PACKLIST is outside the translatable \
+                                     kernel subset (element {i} may be Nil; bind list elements \
+                                     unconditionally first)"
+                                );
+                            }
+                            self.eval_bytes(&**e)?;
+                            let l = self.pop_reg();
+                            let p = self.pop_reg();
+                            // the wire's length is literal-exact nb (the
+                            // plan oracle) — a constant-length row copy
+                            let sc1 = self.asm.sc1;
+                            for j in 0..nb {
+                                self.asm.lbu(sc1, p, j as i32);
+                                self.asm
+                                    .sb(sc1, S0, base + (i as i32) * (nb as i32) + j as i32);
+                            }
+                            let _ = l;
+                        }
+                        Ok(())
+                    }
                     ListKind::FrameStatic { .. } | ListKind::Growable { .. } => {
                         if let ListKind::Growable { init_n } = kind
                             && init_n != n
@@ -1750,5 +2085,275 @@ impl<'a> Lower<'a> {
                  (unsupported list creation shape)"
             ),
         }
+    }
+}
+
+impl<'a> Lower<'a> {
+    /// C3-B2 R4: store the vstack-top bytes pair into slot `idx` — the PUT
+    /// tail of the value-form field-write chains. The frame/bank/fwd/nil
+    /// discipline of emit_put_slot's bytes path, minus the source
+    /// evaluation (the patched pair is already on the vstack; the caller
+    /// consumed it from emit_bufset / emit_bufset_patch).
+    pub(crate) fn store_vstack_bytes_pair(&mut self, idx: usize) -> Ret<()> {
+        let stracked = self.tracked.get(idx).copied().unwrap_or(false);
+        let rl = self.pop_reg();
+        let rp = self.pop_reg();
+        if self.store_is_dead(idx as u8) {
+            self.fwd_bytes[idx] = None;
+            return Ok(());
+        }
+        if let Some((bp, bl)) = self.bank_bytes_write(idx as u8) {
+            // B9: the patched copy IS the arena top — when the descriptor
+            // moves under the bank home the claim transfers to the new
+            // pair (same VALUES, ptr + len == S1)
+            let was_top = self.cat_top == Some((rp, rl));
+            self.kill_fwd_reg(bp);
+            self.kill_fwd_reg(bl);
+            if rp != bp {
+                self.asm.mv(bp, rp);
+            }
+            if rl != bl {
+                self.asm.mv(bl, rl);
+            }
+            if was_top {
+                self.cat_top_establish(bp, bl);
+            }
+            self.fwd_bytes[idx] = Some((bp, bl));
+            if stracked {
+                self.nil_set_flag_one(idx as u8);
+            }
+        } else {
+            let off = self.slot_offset(idx as u8);
+            self.asm.sd(rp, S0, off);
+            self.asm.sd(rl, S0, off + 8);
+            self.fwd_bytes[idx] = Some((rp, rl));
+            if stracked {
+                self.nil_set_flag_one(idx as u8);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Lower<'a> {
+    /* ---- C3-B2 S4: the struct container (`list<Point>`, FrameBytes) ---- *
+     * N fixed-length wire rows in one frame block; item_get yields a       *
+     * FRESH arena copy of the row (the interpreter's value-copy            *
+     * semantics — no row ever aliases, so the coll[i].x patch may store    *
+     * in place); faces mirror the plain item_get: the u32 extract (72)     *
+     * then idx ≥ len (85).                                                 */
+
+    /// `coll[i]` on a struct container — a fresh copy of the nb-byte row.
+    pub(crate) fn emit_framebytes_itemget(&mut self, index: &dyn IRNode, s: usize) -> Ret<()> {
+        let ListKind::FrameBytes { n, nb } = self.lists.kind[s] else {
+            return errf!(
+                "rv64 lower: opcode ITEMGET is outside the translatable kernel subset \
+                 (internal: struct container read on a non-FrameBytes slot)"
+            );
+        };
+        let base = self.list_data_off[s];
+        debug_assert!(base >= 0, "list data block missing from the frame plan");
+        let lit = crate::lang::ir_literal_value(index)
+            .ok()
+            .flatten()
+            .and_then(|v| v.extract_u128().ok());
+        // 1. the row index: constant (static bounds, guard-free) or
+        // runtime (the 72 extract + 85 bound faces)
+        let kr = if let Some(k) = lit {
+            if k >= 1u128 << 32 {
+                return errf!("rv64 lower: ITEMGET constant index {k} exceeds the u32 index space");
+            }
+            if k >= n as u128 {
+                return errf!(
+                    "rv64 lower: ITEMGET constant index {k} is out of bounds \
+                     for a struct container of length {n}"
+                );
+            }
+            let kr = self.push_vreg();
+            self.asm.li(kr, k as u64);
+            kr
+        } else {
+            self.eval_int(index)?;
+            let kd = self.vstack.len() - 1;
+            if self.nil_val(index) {
+                self.nil_guard_tag(kd, 72);
+            }
+            let kr = loc_reg(self.vstack[kd]);
+            if !self.idx_below_2pow32(index) {
+                let l72 = self.nil_thunk(72);
+                self.asm.li(self.asm.sc1, 1u64 << 32);
+                self.asm.bgeu(kr, self.asm.sc1, l72);
+            }
+            let l85 = self.nil_thunk(85);
+            self.asm.li(self.asm.sc2, n);
+            self.asm.bgeu(kr, self.asm.sc2, l85);
+            kr
+        };
+        // 2. the row address (S0 + base + idx*nb) in a fresh register —
+        // nb may be a non-power-of-two (a 3×u64 struct strides 24): slli
+        // for pow2, mul otherwise (idx < len ≤ u32, nb ≤ 255 — no wrap)
+        let sc2 = self.asm.sc2;
+        let sh = (nb as u32).trailing_zeros();
+        let row = self.push_vreg();
+        if (nb as u64).is_power_of_two() && sh > 0 {
+            self.asm.slli_(sc2, kr, sh);
+            self.asm.addi(sc2, sc2, base);
+            self.asm.add(row, S0, sc2);
+        } else {
+            self.asm.li(self.asm.sc1, nb);
+            self.asm.r(1, kr, self.asm.sc1, 0, sc2, 0b0110011); // mul
+            self.asm.addi(sc2, sc2, base);
+            self.asm.add(row, S0, sc2);
+        }
+        // the index + row-address entries pop before the result pair (the
+        // freed pool slots hand the descriptor pushes their registers)
+        let _ = self.pop_vreg(); // row addr
+        let _ = self.pop_vreg(); // index
+        let _ = kr;
+        // 3. the fresh copy: arena room for nb bytes, then the constant-
+        // length row copy (emit_memcpy_const reads through the register),
+        // bump S1
+        self.cat_top_kill(); // the copy bumps S1
+        self.asm.li(self.a0, self.arena_end);
+        self.asm.addi(self.a1, S1, nb as i32);
+        self.asm.bgeu(self.a1, self.a0, self.fault_cast);
+        self.emit_memcpy_const(row, nb as u32);
+        let rp = self.push_vreg();
+        let rl = self.push_vreg();
+        // rl = nb FIRST — the sub below reads it (rp = S1 - nb = the copy
+        // start; memcpy_const already bumped S1)
+        self.asm.mv(rl, ZERO);
+        self.asm.addi(rl, ZERO, nb as i32);
+        self.asm.r(0x20, rl, S1, 0, rp, 0b0110011); // sub rp = S1 - rl
+        // B9: the fresh row copy IS the arena top
+        self.cat_top_establish(rp, rl);
+        Ok(())
+    }
+}
+
+impl<'a> Lower<'a> {
+    /// C3-B2 S4: the struct container's whole-element store `coll[i] =
+    /// wire` — interpreter order: the index subtree, then the value
+    /// subtree (its own faces fire inside it — extract_bytes(Nil) → 91),
+    /// then the instruction's own checks (the 72 extract / 85 bound, the
+    /// emit_itemset_write_homes law), then the nb-byte wire copy lands in
+    /// the row (the plan oracle proved the wire's static length == nb).
+    pub(crate) fn emit_framebytes_itemset_write(
+        &mut self,
+        index: &dyn IRNode,
+        value: &dyn IRNode,
+        s: usize,
+    ) -> Ret<()> {
+        let ListKind::FrameBytes { n, nb } = self.lists.kind[s] else {
+            return errf!(
+                "rv64 lower: opcode ITEMSET is outside the translatable kernel subset \
+                 (internal: struct container store on a non-FrameBytes slot)"
+            );
+        };
+        let base = self.list_data_off[s];
+        debug_assert!(base >= 0, "list data block missing from the frame plan");
+        // 1. the index subtree (a constant indexes through the same
+        // runtime guards — the store's 85 bound fires at the instruction's
+        // check position, after the value, the emit_itemset_write law)
+        self.eval_int(index)?;
+        let kd = self.vstack.len() - 1;
+        let may_nil_idx = self.nil_val(index);
+        let fits32 = self.idx_below_2pow32(index);
+        // 2. the value subtree (the wire — a static-length element per the
+        // plan oracle)
+        let m = self.nil_val(value);
+        self.eval_bytes(value)?;
+        if m {
+            // extract_bytes(Nil) → BytesHandle(91); the tag sits under
+            // the descriptor's ptr half
+            self.nil_guard_tag(self.vstack.len() - 2, 91);
+        }
+        // 3. the instruction's checks: extract_u32 (Nil → 72 tag, ≥ 2³² →
+        // 72 branch), then idx ≥ n → 85
+        if may_nil_idx {
+            self.nil_guard_tag(kd, 72);
+        }
+        let kr = loc_reg(self.vstack[kd]);
+        if !fits32 {
+            let l72 = self.nil_thunk(72);
+            self.asm.li(self.asm.sc1, 1u64 << 32);
+            self.asm.bgeu(kr, self.asm.sc1, l72);
+        }
+        let l85 = self.nil_thunk(85);
+        self.asm.li(self.asm.sc2, n);
+        self.asm.bgeu(kr, self.asm.sc2, l85);
+        // 4. the row copy: row address sc2 = S0 + base + idx*nb; the sb
+        // imm12 covers j (the block budget ≤ 1024B keeps the row inside
+        // the window)
+        let vl = self.pop_reg();
+        let vp = self.pop_reg();
+        let _ = vl;
+        let sc1 = self.asm.sc1;
+        let sc2 = self.asm.sc2;
+        self.framebytes_row_addr(kr, nb, base);
+        for j in 0..nb {
+            self.asm.lbu(sc1, vp, j as i32);
+            self.asm.sb(sc1, sc2, j as i32);
+        }
+        let _ = self.pop_vreg(); // the index entry
+        Ok(())
+    }
+
+    /// The patch's shared index evaluation: constant (static bounds) or
+    /// runtime (the 72 extract + 85 bound faces — both BEFORE the value's
+    /// evaluation, the interpreter's itemget order). Returns the index
+    /// register.
+    pub(crate) fn framebytes_index(&mut self, index: &dyn IRNode, n: u64) -> Ret<u8> {
+        let lit = crate::lang::ir_literal_value(index)
+            .ok()
+            .flatten()
+            .and_then(|v| v.extract_u128().ok());
+        if let Some(k) = lit {
+            if k >= 1u128 << 32 {
+                return errf!("rv64 lower: ITEMGET constant index {k} exceeds the u32 index space");
+            }
+            if k >= n as u128 {
+                return errf!(
+                    "rv64 lower: ITEMGET constant index {k} is out of bounds \
+                     for a struct container of length {n}"
+                );
+            }
+            let kr = self.push_vreg();
+            self.asm.li(kr, k as u64);
+            return Ok(kr);
+        }
+        self.eval_int(index)?;
+        let kd = self.vstack.len() - 1;
+        if self.nil_val(index) {
+            self.nil_guard_tag(kd, 72);
+        }
+        let kr = loc_reg(self.vstack[kd]);
+        if !self.idx_below_2pow32(index) {
+            let l72 = self.nil_thunk(72);
+            self.asm.li(self.asm.sc1, 1u64 << 32);
+            self.asm.bgeu(kr, self.asm.sc1, l72);
+        }
+        let l85 = self.nil_thunk(85);
+        self.asm.li(self.asm.sc2, n);
+        self.asm.bgeu(kr, self.asm.sc2, l85);
+        Ok(kr)
+    }
+
+    /// sc2 ← S0 + base + kr * nb — the row's full frame address (slli for
+    /// pow2 nb, mul otherwise — a 3×u64 struct strides 24; idx < len ≤ u32
+    /// and nb ≤ 255 keep the product far under 2^48, no wrap face; base +
+    /// the imm12 store window stays inside the ≤ LIST_BLOCK_MAX block).
+    /// Every row load/store then addresses sc2 with a plain imm12.
+    pub(crate) fn framebytes_row_addr(&mut self, kr: u8, nb: u64, base: i32) {
+        let sc2 = self.asm.sc2;
+        let sh = (nb as u32).trailing_zeros();
+        if (nb as u64).is_power_of_two() && sh > 0 {
+            self.asm.slli_(sc2, kr, sh);
+        } else {
+            self.asm.li(self.asm.sc1, nb);
+            self.asm.r(1, kr, self.asm.sc1, 0, sc2, 0b0110011); // mul
+        }
+        self.asm.addi(sc2, sc2, base);
+        self.asm.add(sc2, S0, sc2);
     }
 }

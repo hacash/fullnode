@@ -15,6 +15,14 @@ impl<'a> Lower<'a> {
         if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
             return self.branch_cond(&*w.node, when_true, label);
         }
+        // C3-R1: struct wrapper transparency (a field-read condition —
+        // `if q.x > 0` — branches on its ITEMGET subtree like eval does).
+        if let Some(n) = node.as_any().downcast_ref::<IRNodeTyped>() {
+            return self.branch_cond(&*n.node, when_true, label);
+        }
+        if let Some(f) = node.as_any().downcast_ref::<IRNodeFieldRead>() {
+            return self.branch_cond(&*f.read, when_true, label);
+        }
         let op = Bytecode::try_from_u8(node.bytecode()).map_err(|e| format!("rv64 lower: {e}"))?;
         use Bytecode::*;
         match op {

@@ -24,7 +24,7 @@ use crate::testrt_front::{
 };
 use crate::txbuild::{self, Names};
 
-use super::dispatch::{pack_tuple, receipt_value, tuple_items};
+use super::dispatch::{deploy_receipt_value, receipt_items, receipt_value};
 use super::fault::{FaultLayer, GuardConfig, StubTx};
 use super::hooks::HookSigns;
 use super::{Modifiers, ReceiptRecord, RevertedNote, TestRtHost, UpdatePayload};
@@ -266,6 +266,12 @@ impl<'a> TestRtHost<'a> {
             section,
             deploy_nonces,
             runtime_deploys: std::collections::BTreeMap::new(),
+            // C9 wire-B (task 10): the prepared deploys' effective binding
+            // tables seed the reuse map (`test.update` reads it).
+            recorded_bindings: section
+                .deploy_steps()
+                .map(|d| (d.name.clone(), d.bindings.clone()))
+                .collect(),
             hooks: HookSigns::new(),
             mods: Modifiers::default(),
             default_by,
@@ -444,7 +450,7 @@ impl<'a> TestRtHost<'a> {
             Some(receipt.error.clone().unwrap_or_default())
         };
         if let Some(text) = &revert_text {
-            // Failed submits are expected (negative tests assert r[0]); the
+            // Failed submits are expected (negative tests assert r["ok"]); the
             // neutral error text is buffered per root (WP3 F3.6): a green
             // run's stderr stays clean, the buffer flushes only when the
             // root ultimately fails. `--verbose` prints live (observational
@@ -482,17 +488,13 @@ impl<'a> TestRtHost<'a> {
         }
         // F9.2: keep raw logs (failed-tx logs included) for expect_log.
         self.seen_logs.extend(receipt.logs.iter().cloned());
-        // BTP T5: pair the receipt's RETURN VALUE (the six-tuple the root
-        // observed from `main.*()` / `test.update*()`) with its logs. Deploy
-        // receipts append the new address on top of this same six-tuple
-        // (`pack_deploy_receipt`), so receipt-scoped `test.expect_log` looks
-        // a 7-item deploy tuple up by its first six items.
-        let rv = receipt_value(receipt);
-        let items = match tuple_items(&rv) {
-            Some(v) => v,
-            None => vec![rv],
-        };
-        // O3 (B7): pair the six-tuple with the logs AND the structured exit
+        // BTP T5: pair the receipt's RETURN VALUE (the status map the root
+        // observed from `main.*()` / `test.update*()` — C7) with its logs.
+        // Deploy receipts add the new address under the map's `address` key
+        // (`pack_deploy_receipt`), so receipt-scoped `test.expect_log`
+        // matches a deploy receipt by its six status items.
+        let items = receipt_items(receipt);
+        // O3 (B7): pair the items with the logs AND the structured exit
         // observation (failed txs of non-Off VMs only; `Receipt.exit_obs` is
         // already success-dropped by `convert_receipt`). Lock rendering above
         // is untouched — `exit_obs` has no path into `LockEntry::lines`.
@@ -700,8 +702,8 @@ impl<'a> TestRtHost<'a> {
     /// root's counter stream AT SUBMIT TIME, in execution order — the
     /// stream seeds from the section's post-prelude counters, so in-test
     /// deploys continue the prelude sequence deterministically and every
-    /// root starts from the same seed (fork isolation). Receipt = six-tuple
-    /// + the new address.
+    /// root starts from the same seed (fork isolation). Receipt = the
+    /// status map + the new address under `address` (C7).
     pub(super) fn submit_deploy(
         &mut self,
         name: &str,
@@ -764,6 +766,14 @@ impl<'a> TestRtHost<'a> {
             return Ok(self.pack_deploy_receipt(&receipt, addr));
         }
         self.record_runtime_source(path.clone());
+        // C9 wire-B (task 10): a runtime deploy carries no brace layer — it
+        // reuses any earlier recorded table for the name and records its own
+        // effective table for a later `test.update` reuse.
+        let recorded = self
+            .recorded_bindings
+            .get(name)
+            .cloned()
+            .unwrap_or_default();
         let sto = {
             let scope = BackfillScope {
                 prelude_bound: &self.section.runtime_bound,
@@ -782,7 +792,9 @@ impl<'a> TestRtHost<'a> {
                 same_file.then_some(name),
                 self.section.assert_lines,
                 self.section.require_as_assert,
+                self.section.guard_level,
                 self.section.const_overrides.clone(),
+                recorded.clone(),
             ) {
                 Ok(s) => s,
                 Err(e) => return Err(self.fault(&format!("test.deploy: {e}"))),
@@ -816,6 +828,12 @@ impl<'a> TestRtHost<'a> {
         let receipt = self.chain.execute_tx(tx);
         if receipt.ok {
             self.runtime_deploys.insert(name.to_string(), addr);
+            // C9 wire-B (task 10): the deployed name's effective binding
+            // table rides the reuse map (merge_bindings lives in the front).
+            self.recorded_bindings.insert(
+                name.to_string(),
+                testrt_front::merge_bindings(&self.section.const_overrides, &recorded),
+            );
         }
         self.record_deploy_receipt(&receipt);
         Ok(self.pack_deploy_receipt(&receipt, addr))
@@ -833,7 +851,7 @@ impl<'a> TestRtHost<'a> {
     ///
     /// The transaction carries exactly one top action: update scope is
     /// `TOP_ONLY_CAN_WITH_GUARD`, so no transfer or second top action may
-    /// ride along. The receipt is the standard six-tuple; the edition change
+    /// ride along. The receipt is the standard status map; the edition change
     /// lands in the lock segment as `edition <name> <old> -> <new>`.
     pub(super) fn submit_update(
         &mut self,
@@ -876,7 +894,7 @@ impl<'a> TestRtHost<'a> {
         };
         let edit = match payload {
             UpdatePayload::Source(stem) => {
-                let new_sto = self.compile_update_source(&stem, &by_addr)?;
+                let new_sto = self.compile_update_source(name, &stem, &by_addr)?;
                 match txbuild::build_update_payload(&old_sto, &new_sto, next_rev) {
                     Ok(edit) => edit,
                     Err(e) => {
@@ -912,6 +930,9 @@ impl<'a> TestRtHost<'a> {
     /// both real wire objects.
     fn compile_update_source(
         &mut self,
+        // C9 wire-B (task 10): the contract NAME the update targets — the
+        // recorded-binding reuse key.
+        name: &str,
         stem: &str,
         by_addr: &Address,
     ) -> Result<vm::contract::ContractSto, sys::Error> {
@@ -962,6 +983,14 @@ impl<'a> TestRtHost<'a> {
         // F8.11 × WP10 merge: the update source is never the entry file's
         // named contract block — `None` keeps the legacy single-contract
         // output. `assert_lines` follows the section (WP5 C-2).
+        // C9 wire-B (task 10): the update reuses the target name's recorded
+        // binding table (prepare braces or an earlier runtime deploy) on top
+        // of the section chain — a recorded binding survives the revision.
+        let recorded = self
+            .recorded_bindings
+            .get(name)
+            .cloned()
+            .unwrap_or_default();
         match compile_deploy_source(
             &path,
             by_addr,
@@ -971,23 +1000,19 @@ impl<'a> TestRtHost<'a> {
             None,
             assert_lines,
             self.section.require_as_assert,
+            self.section.guard_level,
             self.section.const_overrides.clone(),
+            recorded,
         ) {
             Ok(sto) => Ok(sto),
             Err(e) => Err(self.fault(&format!("test.update: {e}"))),
         }
     }
 
-    /// The deploy receipt shape: six-tuple + the new address. The address
-    /// stays the last item (`r[6]`).
+    /// The deploy receipt shape (C7): the status map plus the new address
+    /// under the `address` key (the retired positional seventh item, `r[6]`).
     fn pack_deploy_receipt(&self, receipt: &Receipt, addr: Address) -> Value {
-        let base = receipt_value(receipt);
-        let mut items = match tuple_items(&base) {
-            Some(v) => v,
-            None => vec![base],
-        };
-        items.push(Value::Address(addr));
-        pack_tuple(items)
+        deploy_receipt_value(receipt, addr)
     }
 
     /// `test.advance` (§3.4.6 as revised by REFACTOR §1.B.5): push n empty
@@ -1069,6 +1094,13 @@ pub struct TestRtOptions {
     /// Default off (contract artifacts byte-identical); the CLI resolves it
     /// from `--assert-lines` and fitsh.toml `[test] assert_lines`.
     pub assert_lines: bool,
+    /// CHANGES C4 (ruling IV-3): the guard level the deployed artifacts are
+    /// compiled at AND the lock header pins. C7 wired the flag: `fitshc
+    /// test --guard-level` (CLI) > fitsh.toml `[test] guard_level` >
+    /// compiler default L2. Levels are policy — the same source at
+    /// different levels compiles to different artifacts (the corpus-level
+    /// L0–L3 matrix pack lives on that law).
+    pub guard_level: vm::lang::syntax::GuardLevel,
     /// CLI `--require-as-assert` > fitsh.toml `[build] require_as_assert` > false.
     pub require_as_assert: bool,
     /// Live print of log()/reverted receipts (`--verbose`).
@@ -1209,15 +1241,37 @@ pub(super) fn entry_base_id(id: &str) -> &str {
 ///   the path component); with `--const` / `--addr` / state.json entries
 ///   they vary per RUN, so two `--state` (or flag) variants of one source
 ///   must not share a cache entry.
+///
+/// - C9 wire-B (plan task 8): the key SPLITS into the template face and the
+///   instance face. A TEMPLATE key carries `const_overrides == []` and
+///   `placeholder_missing_consts == true` — every binding set of one source
+///   shares that one cached template compile, and the burn wiring applies
+///   each binding set to it (the instance never enters this cache: burning
+///   is a pure byte patch over the template). An INSTANCE face (the
+///   recompile fallback) carries the real `const_overrides` with the flag
+///   off — exactly the pre-split key shape. The flag is what keeps the two
+///   faces from ever crossing: a template compile bakes placeholder consts,
+///   an instance compile bakes real values, and the bytes differ.
 #[derive(PartialEq, Eq, Hash)]
 struct CompileKey {
     path: PathBuf,
     source: u64,
     assert_lines: bool,
     require_as_assert: bool,
+    /// CHANGES C4 / C7: levels are policy — the same source at different
+    /// levels compiles to different artifacts, so two runs on one thread
+    /// (`--guard-level` variants) must never share a cache entry.
+    guard_level: vm::lang::syntax::GuardLevel,
     overrides: Vec<(String, Vec<u8>)>,
     const_overrides: Vec<(String, Vec<u8>)>,
     addr_overrides: Vec<(String, Vec<u8>)>,
+    /// C9 wire-B (plan task 8): the template-compile switch — see the split
+    /// doc above.
+    placeholder_missing_consts: bool,
+    /// fsr/c9d review D3: the placeholder-address face — a sim (template)
+    /// compile bakes placeholder library addresses, a non-sim compile
+    /// resolves them; the bytes differ, so the faces must not share a key.
+    sim_addrlist: bool,
 }
 
 thread_local! {
@@ -1250,6 +1304,7 @@ pub(crate) fn compile_fitsh_tests_cached(
         },
         assert_lines: cfg.assert_lines,
         require_as_assert: cfg.require_as_assert,
+        guard_level: cfg.guard_level,
         overrides: addr_overrides
             .iter()
             .map(|(n, a)| (n.clone(), a.as_bytes().to_vec()))
@@ -1264,6 +1319,8 @@ pub(crate) fn compile_fitsh_tests_cached(
             .iter()
             .map(|(n, a)| (n.clone(), a.as_bytes().to_vec()))
             .collect(),
+        placeholder_missing_consts: cfg.placeholder_missing_consts,
+        sim_addrlist: cfg.sim_addrlist,
     };
     if let Some(hit) = COMPILE_CACHE.with(|c| c.borrow_mut().get(&key).cloned()) {
         return Ok(hit);
@@ -1322,6 +1379,9 @@ pub fn run_test_file(entry: &Path, opts: TestRtOptions) -> FileReport {
         },
         None => "{}".to_string(),
     };
+    // C9 wire-B (plan task 9): the unmatched-binding sweep brackets the file
+    // (begin clears; report runs after the roots, below).
+    testrt_front::binding_sweep_begin();
     // WP3 F3.5 (C-12): the run's flavor follows --debug — deployed contracts
     // carry the debug artifact (debug function halves) there.
     let prepared = match testrt_front::prepare_file_in_flavor(
@@ -1330,6 +1390,10 @@ pub fn run_test_file(entry: &Path, opts: TestRtOptions) -> FileReport {
         opts.debug_mode,
         opts.assert_lines,
         opts.require_as_assert,
+        // CHANGES C4 / C7: the run's guard level — the entry file, every
+        // deployed source and the runtime deploys compile at it; the lock
+        // header below pins the same value.
+        opts.guard_level,
         &opts.cli,
     ) {
         Ok(p) => p,
@@ -1644,6 +1708,27 @@ pub fn run_test_file(entry: &Path, opts: TestRtOptions) -> FileReport {
         }
     }
 
+    // C9 wire-B (plan task 9): the unmatched-binding sweep — every chain
+    // binding name that matched no unit of this file (prepare or runtime)
+    // warns once. Stderr only: the lock pins observable behavior, and a
+    // zero-binding run prints nothing (zero drift for existing corpora).
+    let chain_names: Vec<String> = prepared
+        .sections
+        .iter()
+        .flat_map(|s| s.const_overrides.iter().map(|(n, _)| n.clone()))
+        .collect();
+    for name in testrt_front::binding_sweep_report(&chain_names) {
+        eprintln!(
+            "fitshc: warning: binding '{name}' matched no unit of this run (its value \
+             compiled in nowhere) — check the spelling or remove it"
+        );
+    }
+    // C9 wire-B (plan task 10): the run's burn records ride the lock header.
+    let burn_lines: Vec<String> = testrt_front::burn_records_drain()
+        .iter()
+        .map(|r| r.lock_line())
+        .collect();
+
     // Lock file is flavor-scoped: `<file>.lock` (debug, default) or
     // `<file>.release.lock` (`fitshc test --release`) — the path was computed
     // before the run so early failures could report it.
@@ -1652,6 +1737,8 @@ pub fn run_test_file(entry: &Path, opts: TestRtOptions) -> FileReport {
         params_hash: crate::params_digest(),
         height: prepared.state.height,
         kernels: prepared.kernel_ids.clone(),
+        guard_level: opts.guard_level,
+        burn: burn_lines,
     });
     for o in &all_outcomes {
         current.entries.extend(o.entries.iter().cloned());
@@ -2097,7 +2184,7 @@ pub(super) fn render_reverted_note(
 /// 1. the assert location line (file/line/assert text) or the original error text stays verbatim;
 /// 2. if the root VM carries `ExitObservation`, append the root call path;
 /// 3. if during the test there is a failed-tx receipt carrying `ExitObservation` (e.g. a tx in a positive test unexpectedly reverts
-///    and makes `assert r[0]` fail), append the error and full call path of the most recent failed receipt, in the same shape as the root report.
+///    and makes `assert r["ok"]` fail), append the error and full call path of the most recent failed receipt, in the same shape as the root report.
 pub(super) fn render_root_failure_report(
     raw_err: &str,
     assert_lines: &std::collections::BTreeMap<u32, crate::runner::AssertSite>,

@@ -5,9 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use field::Address;
-use vm::fitshc::call_body::{CallBodyLib, compile_call_body_unit_with_macros, rewrite_asserts};
-use vm::fitshc::state::MacroDef;
+use field::{Address, Encode};
+use vm::fitshc::call_body::{CallBodyLib, compile_call_body_unit_structs, rewrite_asserts};
+use vm::fitshc::compile_body::StructEnv;
 use vm::fitshc::{CompiledCode, compile_unit_body};
 use vm::lang::{SpliceFn, TokenSpan};
 use vm::{IRNode, KwTy, Token, ValueTy};
@@ -35,10 +35,10 @@ pub(super) fn collect_main_refs(tokens: &[Token]) -> Vec<String> {
     let mut out = Vec::new();
     for i in 0..tokens.len() {
         if is_main_open(tokens, i)
-            && let Some(Token::Identifier(name)) = tokens.get(i + 2)
-            && !out.contains(name)
+            && let Some(name) = tokens.get(i + 2).and_then(vm::lang::selector_name_text)
+            && !out.contains(&name)
         {
-            out.push(name.clone());
+            out.push(name);
         }
     }
     out
@@ -48,7 +48,15 @@ pub(super) fn collect_main_refs(tokens: &[Token]) -> Vec<String> {
 fn is_main_open(tokens: &[Token], i: usize) -> bool {
     matches!(&tokens[i], Token::Identifier(w) if w == "main")
         && matches!(tokens.get(i + 1), Some(Token::Keyword(KwTy::Dot)))
-        && matches!(tokens.get(i + 2), Some(Token::Identifier(_)))
+        // §9.13① selector position: a bare keyword (the `test.*` hook
+        // spellings) or a raw identifier names the selector like an
+        // identifier.
+        && matches!(
+            tokens.get(i + 2),
+            Some(Token::Identifier(_))
+                | Some(Token::RawIdentifier(_))
+                | Some(Token::Keyword(_))
+        )
         && matches!(tokens.get(i + 3), Some(Token::Partition('(')))
 }
 
@@ -57,7 +65,14 @@ fn is_main_open(tokens: &[Token], i: usize) -> bool {
 fn is_test_open(tokens: &[Token], i: usize) -> bool {
     matches!(&tokens[i], Token::Identifier(w) if w == "test")
         && matches!(tokens.get(i + 1), Some(Token::Keyword(KwTy::Dot)))
-        && matches!(tokens.get(i + 2), Some(Token::Identifier(_)))
+        // §9.13① selector position: keyword pass-through (test.view /
+        // test.deploy / test.log) and raw identifiers name hooks too.
+        && matches!(
+            tokens.get(i + 2),
+            Some(Token::Identifier(_))
+                | Some(Token::RawIdentifier(_))
+                | Some(Token::Keyword(_))
+        )
         && matches!(tokens.get(i + 3), Some(Token::Partition('(')))
 }
 
@@ -84,8 +99,12 @@ pub(super) fn check_hook_names(
         if !is_test_open(tokens, i) {
             continue;
         }
-        let Some(Token::Identifier(name)) = tokens.get(i + 2) else {
-            continue;
+        // §9.13①: the hook NAME resolves from identifier / raw identifier /
+        // bare keyword alike (the runtime selector already accepts all
+        // three; `submit` is always an identifier here).
+        let name = match tokens.get(i + 2).and_then(vm::lang::selector_name_text) {
+            Some(n) => n,
+            None => continue,
         };
         if crate::testrt::HOOK_NAMES.contains(&name.as_str()) {
             continue;
@@ -361,9 +380,12 @@ pub(super) fn collect_assert_lines<'a>(
 
 /// Resolve a deploy's contract source — the FULL PLAN §deploy-and-world order
 /// (high → low):
-/// 1. explicit `src` in the deploy statement (exact existing spelling
-///    first — the `--deploy Name=path` extras' old law — then the
-///    `{stem}.fitsh` → `{stem}.code` fallback);
+/// 1. explicit `src` in the deploy statement — C6's three spellings (the
+///    `--deploy Name=path` CLI extras ride the same law): a stem (`"c"`
+///    tries `c.fitsh`, then `c.code`), an exact `c.fitsh` source, an exact
+///    `c.code` artifact. Any other extension is a directed error; the old
+///    "exact existing spelling wins, any extension" law (BTP T6) is
+///    retired;
 /// 2. a same-file contract block of the ENTRY file (`entry` + `entry_
 ///    contracts`);
 /// 3. the fitsh.toml `[src]` table (`src_map`);
@@ -378,14 +400,40 @@ fn resolve_deploy_path_rt(
     entry_contracts: &[String],
 ) -> Result<PathBuf, String> {
     if let Some(p) = lib_path {
-        // The stem may carry a relative directory; an absolute stem lands
+        // The name may carry a relative directory; an absolute name lands
         // verbatim through Path::join's replace semantics.
         let base = dir.join(p);
-        // BTP T6: the `--deploy Name=path` extras pass an exact path (the
-        // old call law) — it wins when it exists, any extension included.
-        if base.exists() {
-            return Ok(base);
+        // C6: classify by the LAST component's extension — exactly three
+        // spellings are legal. An empty extension (no dot, or a trailing
+        // dot) is a stem.
+        let ext = base
+            .extension()
+            .map(|e| e.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if ext == "fitsh" || ext == "code" {
+            if base.exists() {
+                return Ok(base);
+            }
+            let kind = if ext == "fitsh" {
+                "source file"
+            } else {
+                "precompiled artifact"
+            };
+            return Err(format!(
+                "line {line}: deploy '{name}': no {kind} '{}'",
+                base.display()
+            ));
         }
+        if !ext.is_empty() {
+            return Err(format!(
+                "line {line}: deploy '{name}': source '{p}' has extension '.{ext}' — \
+                 write a stem ('{{stem}}.fitsh' / '{{stem}}.code' is tried), \
+                 a '.fitsh' source or a '.code' artifact"
+            ));
+        }
+        // Stem: `{stem}.fitsh` (compile from source) first, `{stem}.code`
+        // (load the precompiled artifact) second. Not found: the error
+        // lists every path searched.
         let fitsh = PathBuf::from(format!("{}.fitsh", base.display()));
         if fitsh.exists() {
             return Ok(fitsh);
@@ -395,15 +443,10 @@ fn resolve_deploy_path_rt(
             return Ok(code);
         }
         return Err(format!(
-            "line {line}: deploy '{name}': no '{}', no '{}/{}.fitsh' and no '{}.code'",
-            base.display(),
-            base.parent()
-                .map(|d| d.display().to_string())
-                .unwrap_or_default(),
-            base.file_name()
-                .map(|f| f.to_string_lossy().to_string())
-                .unwrap_or_default(),
-            base.display()
+            "line {line}: deploy '{name}': no '{}' and no '{}' \
+             (a stem tries '{{stem}}.fitsh', then '{{stem}}.code')",
+            fitsh.display(),
+            code.display()
         ));
     }
     // F8.11 (the old track's law, kept at priority 2): a deploy named after
@@ -452,6 +495,7 @@ impl PreludeCtx {
         debug_mode: bool,
         assert_lines: bool,
         require_as_assert: bool,
+        guard_level: vm::lang::syntax::GuardLevel,
         overlay: Overlay,
         dedupe_deploys: bool,
         addr_cli: BTreeMap<String, Address>,
@@ -499,6 +543,7 @@ impl PreludeCtx {
             debug_mode,
             assert_lines,
             require_as_assert,
+            guard_level,
             src_map: toml.src.clone(),
             addr_fallback: toml.addr.clone(),
             addr_cli,
@@ -641,9 +686,14 @@ impl PreludeCtx {
         // `ordered` IS source order and no rotation happens here. (The old
         // `split_off(idx + 1)` + `append` pair was an identity operation,
         // kept from an earlier draft of the slot move; deleting it changes
-        // no behavior.)
+        // no behavior.) Call mode's cross-section dedupe skips the planning
+        // of a name an earlier section already deployed — those steps have
+        // no sink entry of their own, so the check skips them too.
         for step in &rt.steps {
             let StepRt::Deploy(spec) = step;
+            if self.dedupe_deploys && self.planned.contains_key(&spec.name) {
+                continue;
+            }
             ordered
                 .iter()
                 .position(|s| s.name == spec.name)
@@ -683,6 +733,12 @@ impl PreludeCtx {
                 prev.line
             ));
         }
+        // C9 wire-B (plan task 9): the deploy map's brace bindings resolve
+        // to values here — `Account` faces through the name table (the
+        // account must exist), the scalar faces ride unchanged. Slot
+        // matching happens against the template's tables inside the burn
+        // path (an unknown name is the directed error there).
+        let explicit = self.resolve_binding_values(&spec.bindings, spec.line, &spec.name)?;
         self.plan_one(
             spec.name.clone(),
             spec.lib_path.clone(),
@@ -692,8 +748,39 @@ impl PreludeCtx {
             spec.line,
             true,
             0,
+            explicit,
         )?;
         Ok(())
+    }
+
+    /// C9 wire-B (plan task 9): deploy-map / account-instance brace values
+    /// → binding values. `Account(name)` resolves through the name table
+    /// (the same law the lockscript instance map applies); a missing name
+    /// is a directed error at the declaring line.
+    pub(super) fn resolve_binding_values(
+        &self,
+        bindings: &[(String, crate::lockscript::InstanceConst)],
+        line: u32,
+        unit: &str,
+    ) -> Result<Vec<(String, vm::fitshc::ConstOverride)>, String> {
+        let mut out = Vec::new();
+        for (n, b) in bindings {
+            let over = match b {
+                crate::lockscript::InstanceConst::Account(acct) => {
+                    let addr = self.names.addr_of(acct).ok_or_else(|| {
+                        format!("line {line}: deploy '{unit}' binding '{n}': unknown name '{acct}'")
+                    })?;
+                    vm::fitshc::ConstOverride::Address(addr)
+                }
+                crate::lockscript::InstanceConst::Bool(b) => vm::fitshc::ConstOverride::Bool(*b),
+                crate::lockscript::InstanceConst::Int(n) => vm::fitshc::ConstOverride::Int(*n),
+                crate::lockscript::InstanceConst::Address(a) => {
+                    vm::fitshc::ConstOverride::Address(*a)
+                }
+            };
+            out.push((n.clone(), over));
+        }
+        Ok(out)
     }
 
     /// Resolve one unresolved bare-name dependency (`inherit [n]` /
@@ -735,6 +822,7 @@ impl PreludeCtx {
             line,
             false,
             depth.saturating_add(1),
+            Vec::new(),
         )
     }
 
@@ -750,6 +838,9 @@ impl PreludeCtx {
         line: u32,
         explicit: bool,
         depth: u32,
+        // C9 wire-B (plan tasks 8/9): this deploy's brace bindings resolved
+        // to values (empty for implicit dependency plans).
+        braces: Vec<(String, vm::fitshc::ConstOverride)>,
     ) -> Result<Address, String> {
         // Implicit re-request: reuse the cached plan (only user-written
         // duplicate deploys are errors — see `plan_explicit`).
@@ -771,8 +862,9 @@ impl PreludeCtx {
             }
         };
         // F8.11 (the old track's `resolve_deploy_path` law) folded into the
-        // full PLAN §deploy-and-world order: explicit src > same-file contract >
-        // `[src]` > sibling `<name>.fitsh` / `<name>.code`.
+        // full PLAN §deploy-and-world order: explicit src (C6: stem, exact
+        // `.fitsh`, exact `.code`) > same-file contract > `[src]` >
+        // sibling `<name>.fitsh` / `<name>.code`.
         let path = resolve_deploy_path_rt(
             &name,
             lib_path.as_deref(),
@@ -795,6 +887,22 @@ impl PreludeCtx {
         // dependency addresses (and their submission positions) precede
         // this deploy's.
         let (sto, code) = if ext == "code" {
+            // C9 wire-B (plan task 8): a precompiled `.code` source has no
+            // burn logic — bindings on it are a directed failure (the bytes
+            // are fixed; nothing can re-encode them).
+            if !braces.is_empty() {
+                let names: Vec<&String> = braces.iter().map(|(n, _)| n).collect();
+                return Err(format!(
+                    "line {line}: deploy '{name}': a precompiled .code source takes no \
+                     bindings ({}) — burn needs the template source; deploy from the \
+                     .fitsh or drop the braces",
+                    names
+                        .iter()
+                        .map(|n| n.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
             let bytes = std::fs::read(&path)
                 .map_err(|e| format!("line {line}: reading {}: {e}", path.display()))?;
             (vm::contract::ContractSto::default(), Some(bytes))
@@ -808,6 +916,7 @@ impl PreludeCtx {
                 same_file.then_some(name.as_str()),
                 self.assert_lines,
                 self.require_as_assert,
+                braces.clone(),
             )?;
             self.stos.insert(name.clone(), sto.clone());
             (sto, None)
@@ -833,6 +942,10 @@ impl PreludeCtx {
             sto,
             code,
             source_path: (ext != "code").then_some(path),
+            // C9 wire-B (plan task 10): the effective binding table this
+            // unit compiled with (chain + braces) — a later `test.update`
+            // of this name reuses it.
+            bindings: merge_bindings(&self.consts, &braces),
             line,
         };
         self.planned.insert(
@@ -855,6 +968,13 @@ impl PreludeCtx {
     /// unresolved `inherit [n]` / `library [n]` placeholders, every name
     /// resolves through [`Self::resolve_dep`], pass 2 recompiles with the
     /// real addresses.
+    ///
+    /// C9 wire-B (plan task 8): when the unit carries bindings (braces or
+    /// the folded run chain), the burn law runs FIRST — template compile
+    /// (empty chain, placeholder consts) → relocation table → burn; any
+    /// binding the slots decline falls back to the full recompile below,
+    /// with a warning (explicit burn included). No bindings → the plain
+    /// path, byte-identical to the pre-wire-B behavior.
     // P1 exception (clippy::too_many_arguments): fitshc tx-construction / test-front parameter table (toolchain)
     #[allow(clippy::too_many_arguments)]
     fn compile_with_backfill(
@@ -869,16 +989,64 @@ impl PreludeCtx {
         contract: Option<&str>,
         assert_lines: bool,
         require_as_assert: bool,
+        // C9 wire-B: this deploy's brace bindings, resolved to values — the
+        // TOP layer of the binding chain (`self.consts` folds below it).
+        explicit: Vec<(String, vm::fitshc::ConstOverride)>,
     ) -> Result<vm::contract::ContractSto, String> {
         let source = std::fs::read_to_string(path)
             .map_err(|e| format!("line {line}: reading {}: {e}", path.display()))?;
         let toml = self.overlay.toml(path)?;
+        let effective = merge_bindings(&self.consts, &explicit);
+        // The burn law (plan task 8). `Fallback` carries the brace address
+        // bindings (compile-time backfill in this batch) and the task-10
+        // record skeleton (the output hash fills after the real compile).
+        let mut fallback: Option<(
+            Vec<(String, Address)>,
+            Option<crate::burn_wire::BurnRecord>,
+            String,
+        )> = None;
+        if !effective.is_empty() {
+            match self.burn_path(
+                &source,
+                path,
+                &toml,
+                by,
+                line,
+                depth,
+                debug_mode,
+                contract,
+                assert_lines,
+                require_as_assert,
+                &effective,
+                &explicit,
+            )? {
+                BurnPathDecision::Burned(sto) => return Ok(sto),
+                BurnPathDecision::Fallback(addrs, record, reason) => {
+                    let unit_label = contract.map(|s| s.to_string()).unwrap_or_else(|| {
+                        path.file_stem()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string()
+                    });
+                    eprintln!(
+                        "fitshc: warning: deploy '{unit_label}' at line {line}: the bindings \
+                         did not burn — serving a full recompile ({reason})"
+                    );
+                    fallback = Some((addrs, record, reason));
+                }
+            }
+        }
         let cfg = test_cfg(
             &toml,
             debug_mode,
             assert_lines,
             require_as_assert,
-            self.consts.clone(),
+            // CHANGES C4 / C7: the planner's run level (every deploy compile
+            // matches the run; the memoization keys it).
+            self.guard_level,
+            // C9 wire-B: the EFFECTIVE table (chain + braces) — the
+            // recompile bakes the same values the burn would have.
+            effective.clone(),
         )?;
         // BUILD-TEST-PLAN T7 (§10.9): memoized compile — the same source
         // with the same flags and address overrides compiles once.
@@ -898,35 +1066,71 @@ impl PreludeCtx {
             (&tc1.tests_release, &tc1.release.0)
         };
         let unresolved = tests1.unresolved_addrs.clone();
-        let pick = |tests: &vm::fitshc::TopLevelTests,
-                    legacy: &vm::contract::Contract|
-         -> Result<vm::contract::ContractSto, String> {
-            match contract {
-                None => Ok(legacy.clone().into_sto()),
-                Some(want) => tests
-                    .contracts
-                    .iter()
-                    .find(|(n, _)| n == want)
-                    .map(|(_, c)| c.clone().into_sto())
-                    .ok_or_else(|| {
-                        format!(
-                            "line {line}: {}: contract block '{want}' not found",
-                            path.display()
-                        )
-                    }),
-            }
+        // C9 wire-C: the fallback's brace address-slot bindings join the
+        // pass-2 overrides (plan task 9's top layer) and EXEMPT their names
+        // from the dependency resolution — a brace-bound slot never draws an
+        // implicit deploy.
+        let fb_addrs: Vec<(String, Address)> = fallback
+            .as_ref()
+            .map(|(a, _, _)| a.clone())
+            .unwrap_or_default();
+        // D4 ruling: scope the file-wide unresolved list to this unit's
+        // name-only address slots. D2: value-road Address values bind below
+        // any address-specific layer and seed the pass-2 table (a value-bound
+        // name never draws an implicit deploy / fresh counter).
+        let bs1 = if debug_mode {
+            &tc1.burn_debug
+        } else {
+            &tc1.burn_release
         };
-        if unresolved.is_empty() {
-            // GP-B1 T8 ②: this deployed source's kernel artifacts join the
-            // lock-header `kernels` fingerprint (sorted dedup in `self`.
-            // `kernel_ids`; pass 1 and pass 2 compile the same kernels, so
-            // recording the used pass's artifacts is the law).
-            self.kernel_ids
-                .extend(tc1.artifacts.iter().map(|a| a.image_id.clone()));
-            return pick(tests1, out1);
+        let name_only = unit_name_only_slots(bs1, tests1, contract);
+        let in_unit = |n: &str| match &name_only {
+            Some(set) => set.contains(n),
+            None => true,
+        };
+        let unit_unresolved: Vec<(String, String)> =
+            unresolved.into_iter().filter(|(_, n)| in_unit(n)).collect();
+        let value_bound: BTreeSet<String> = effective
+            .iter()
+            .filter(|(n, v)| in_unit(n) && matches!(v, vm::fitshc::ConstOverride::Address(_)))
+            .map(|(n, _)| n.clone())
+            .collect();
+        let mut overrides: Vec<(String, Address)> = Vec::new();
+        // 1) value road (lowest).
+        for (n, v) in effective {
+            if let vm::fitshc::ConstOverride::Address(a) = v
+                && in_unit(&n)
+            {
+                overrides.push((n.clone(), a));
+            }
         }
-        let mut overrides = Vec::new();
-        for (kind, name) in unresolved {
+        // 2) address-specific resolution / implicit deploy.
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for (kind, name) in unit_unresolved {
+            if fb_addrs.iter().any(|(n, _)| n == &name) || !seen.insert(name.clone()) {
+                continue;
+            }
+            if value_bound.contains(&name) {
+                let this_run = self.planned.get(&name).map(|p| p.addr).or_else(|| {
+                    self.runtime_bound
+                        .contains(&name)
+                        .then(|| self.names.contracts.get(&name).copied())
+                        .flatten()
+                });
+                if let Some(addr) = resolve_addr_chain(
+                    &name,
+                    this_run,
+                    &self.addr_cli,
+                    &self.world_forms,
+                    &self.addr_fallback,
+                    &format!("line {line}: "),
+                )
+                .map_err(|e| with_prefix(&path.display().to_string(), e))?
+                {
+                    overrides.push((name, addr));
+                }
+                continue; // no address-specific layer: the value-road seed stays
+            }
             let addr = self.resolve_dep(&name, by, line, depth).map_err(|e| {
                 format!(
                     "line {line}: {}: bare {kind} '{name}' unresolved: {e}",
@@ -934,6 +1138,23 @@ impl PreludeCtx {
                 )
             })?;
             overrides.push((name, addr));
+        }
+        // 3) braces (highest).
+        overrides.extend(fb_addrs.iter().cloned());
+        if overrides.is_empty() {
+            // GP-B1 T8 ②: this deployed source's kernel artifacts join the
+            // lock-header `kernels` fingerprint (sorted dedup in `self`.
+            // `kernel_ids`; pass 1 and pass 2 compile the same kernels, so
+            // recording the used pass's artifacts is the law).
+            self.kernel_ids
+                .extend(tc1.artifacts.iter().map(|a| a.image_id.clone()));
+            let sto = pick_contract(tests1, out1, contract, path, line)?;
+            if let Some((_, Some(mut record), _)) = fallback {
+                record.output_sha256 = crate::burn_wire::sha256_hex(&sto.encode());
+                record.recompiled = true;
+                burn_record_sink(record);
+            }
+            return Ok(sto);
         }
         let tc2 = crate::testrt::compile_fitsh_tests_cached(&source, path, &cfg, &overrides)
             .map_err(|e| {
@@ -944,12 +1165,182 @@ impl PreludeCtx {
             })?;
         self.kernel_ids
             .extend(tc2.artifacts.iter().map(|a| a.image_id.clone()));
-        if debug_mode {
-            pick(&tc2.tests_debug, &tc2.debug.0)
+        let sto = if debug_mode {
+            pick_contract(&tc2.tests_debug, &tc2.debug.0, contract, path, line)?
         } else {
-            pick(&tc2.tests_release, &tc2.release.0)
+            pick_contract(&tc2.tests_release, &tc2.release.0, contract, path, line)?
+        };
+        if let Some((_, Some(mut record), _)) = fallback {
+            record.output_sha256 = crate::burn_wire::sha256_hex(&sto.encode());
+            record.recompiled = true;
+            burn_record_sink(record);
         }
+        Ok(sto)
     }
+
+    /// C9 wire-B (plan task 8): the burn path for one deploy source —
+    /// template compile (empty chain, value-less consts on their burn
+    /// placeholders; the CompileKey template face) → relocation table →
+    /// brace classification (unknown brace name = hard error) →
+    /// [`burn_wire::burn_contract_bindings`]. The decision's doc comments
+    /// carry the per-arm law. Delegates to [`burn_law_flow`] (the one flow
+    /// behind the planner and the runtime hook) with the planner's own
+    /// address-backfill closure ([`Self::resolve_dep`] — idempotent through
+    /// `planned`).
+    // P1 exception (clippy::too_many_arguments): fitshc tx-construction / test-front parameter table (toolchain)
+    #[allow(clippy::too_many_arguments)]
+    fn burn_path(
+        &mut self,
+        source: &str,
+        path: &Path,
+        toml: &crate::fitshcfg::FitshToml,
+        by: &str,
+        line: u32,
+        depth: u32,
+        debug_mode: bool,
+        contract: Option<&str>,
+        assert_lines: bool,
+        require_as_assert: bool,
+        effective: &[(String, vm::fitshc::ConstOverride)],
+        explicit: &[(String, vm::fitshc::ConstOverride)],
+    ) -> Result<BurnPathDecision, String> {
+        let mut cfg_t = test_cfg(
+            toml,
+            debug_mode,
+            assert_lines,
+            require_as_assert,
+            self.guard_level,
+            Vec::new(),
+        )?;
+        cfg_t.placeholder_missing_consts = true;
+        let unit_label = contract.map(|s| s.to_string()).unwrap_or_else(|| {
+            path.file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string()
+        });
+        let mut resolve_unresolved = |unresolved: &[(String, String)],
+                                      value_bound: &BTreeSet<String>|
+         -> Result<Vec<(String, Address)>, String> {
+            let mut overrides: Vec<(String, Address)> = Vec::new();
+            for (kind, name) in unresolved {
+                if value_bound.contains(name) {
+                    // D2: the value road already binds this slot. Only an
+                    // address-specific layer may outrank it; never plan an
+                    // implicit dependency here.
+                    let this_run = self.planned.get(name).map(|p| p.addr).or_else(|| {
+                        self.runtime_bound
+                            .contains(name)
+                            .then(|| self.names.contracts.get(name).copied())
+                            .flatten()
+                    });
+                    if let Some(addr) = resolve_addr_chain(
+                        name,
+                        this_run,
+                        &self.addr_cli,
+                        &self.world_forms,
+                        &self.addr_fallback,
+                        &format!("line {line}: "),
+                    )
+                    .map_err(|e| with_prefix(&path.display().to_string(), e))?
+                    {
+                        overrides.push((name.clone(), addr));
+                    }
+                    continue;
+                }
+                match self.resolve_dep(name, by, line, depth) {
+                    Ok(addr) => overrides.push((name.clone(), addr)),
+                    Err(e) => {
+                        return Err(format!(
+                            "line {line}: {}: bare {kind} '{name}' unresolved: {e}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+            Ok(overrides)
+        };
+        let (decision, kernel_ids) = burn_law_flow(
+            source,
+            path,
+            &cfg_t,
+            debug_mode,
+            contract,
+            effective,
+            explicit,
+            &mut resolve_unresolved,
+            &unit_label,
+            &format!("line {line}: "),
+        )?;
+        self.kernel_ids.extend(kernel_ids);
+        Ok(decision)
+    }
+}
+
+/// The flavor-picked contract of one tests compile (the shared `pick` of
+/// `compile_with_backfill` / `burn_path` / `compile_deploy_source`).
+fn pick_contract(
+    tests: &vm::fitshc::TopLevelTests,
+    legacy: &vm::contract::Contract,
+    contract: Option<&str>,
+    path: &Path,
+    line: u32,
+) -> Result<vm::contract::ContractSto, String> {
+    match contract {
+        None => Ok(legacy.clone().into_sto()),
+        Some(want) => tests
+            .contracts
+            .iter()
+            .find(|(n, _)| n == want)
+            .map(|(_, c)| c.clone().into_sto())
+            .ok_or_else(|| {
+                format!(
+                    "line {line}: {}: contract block '{want}' not found",
+                    path.display()
+                )
+            }),
+    }
+}
+
+/// D4 ruling (2026-12-07): the pass-level unresolved list is file-wide;
+/// a deploy owns only ITS unit's name-only address slots (`library [X]` /
+/// `inherit [X]` without an inline address). Returns `None` when the unit
+/// cannot be identified (keep the historical whole-list behavior then).
+fn unit_name_only_slots(
+    bs: &vm::fitshc::state::BurnSources,
+    tests: &vm::fitshc::TopLevelTests,
+    contract: Option<&str>,
+) -> Option<BTreeSet<String>> {
+    let unit = match contract {
+        Some(want) => tests
+            .contracts
+            .iter()
+            .find(|(n, _)| n == want)
+            .map(|(n, _)| n.clone())?,
+        None => tests.contracts.last().map(|(n, _)| n.clone())?,
+    };
+    Some(
+        bs.unit_libs(&unit)
+            .iter()
+            .chain(bs.unit_inherits(&unit))
+            .filter(|(n, _)| !bs.slot_is_inline(&unit, n))
+            .map(|(n, _)| n.clone())
+            .collect(),
+    )
+}
+
+/// The burn path's decision (C9 wire-B, plan task 8).
+enum BurnPathDecision {
+    /// The bindings burned into the template — the artifact is final.
+    Burned(vm::contract::ContractSto),
+    /// The full recompile serves the artifact. `addrs` joins the pass-2
+    /// overrides (brace address-slot bindings); the record's output hash
+    /// fills after the real compile (`reason` carries the warning text).
+    Fallback(
+        Vec<(String, Address)>,
+        Option<crate::burn_wire::BurnRecord>,
+        String,
+    ),
 }
 
 // ---------------------------------------------------------------------------
@@ -1101,6 +1492,82 @@ pub(crate) struct BackfillScope<'a> {
     pub world_forms: &'a HashMap<String, crate::teststate::WorldAddrForm>,
 }
 
+// ---------------------------------------------------------------------------
+// C9 wire-B (plan tasks 9/10): the file-level binding sweep + the burn
+// record sink. Every burn-law compile records (a) the chain binding names
+// that matched a slot of its unit and (b) each burn / recompile-fallback
+// record. The driver brackets a file (or a build) with
+// `binding_sweep_begin` … `binding_sweep_report` and warns for chain names
+// that matched no unit anywhere ("warn when a name matches no unit in this build"); the
+// burn records land in the lock header / build.json. Thread-locals because
+// files run serially per thread.
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static BINDING_HITS: std::cell::RefCell<BTreeSet<String>> =
+        std::cell::RefCell::new(BTreeSet::new());
+    static BURN_RECORDS: std::cell::RefCell<Vec<crate::burn_wire::BurnRecord>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+/// Clear the sweep state (the driver calls this before preparing a file /
+/// starting a build loop).
+pub fn binding_sweep_begin() {
+    BINDING_HITS.with(|h| h.borrow_mut().clear());
+    BURN_RECORDS.with(|r| r.borrow_mut().clear());
+}
+
+/// Record one chain binding name that matched a slot (the burn law calls
+/// this through the scratch-set fold).
+pub(crate) fn binding_hit(name: &str) {
+    BINDING_HITS.with(|h| {
+        h.borrow_mut().insert(name.to_string());
+    });
+}
+
+/// Fold a burn-law scratch hit set into the sweep (one call per compile).
+pub(crate) fn binding_hits_fold(scratch: &BTreeSet<String>) {
+    BINDING_HITS.with(|h| {
+        h.borrow_mut().extend(scratch.iter().cloned());
+    });
+}
+
+/// The unmatched chain names (the driver renders one warning per name).
+pub fn binding_sweep_report(chain_names: &[String]) -> Vec<String> {
+    BINDING_HITS.with(|h| {
+        let hits = h.borrow();
+        chain_names
+            .iter()
+            .filter(|n| !hits.contains(*n))
+            .cloned()
+            .collect()
+    })
+}
+
+/// Sink one plan-task-10 burn record (burned or recompile-fallback).
+pub(crate) fn burn_record_sink(record: crate::burn_wire::BurnRecord) {
+    BURN_RECORDS.with(|r| r.borrow_mut().push(record));
+}
+
+/// Drain the accumulated burn records (the lock header / report face).
+pub fn burn_records_drain() -> Vec<crate::burn_wire::BurnRecord> {
+    BURN_RECORDS.with(|r| std::mem::take(&mut *r.borrow_mut()))
+}
+
+/// Fold the binding layers low → high (chain first, explicit wins) — the
+/// effective table one unit compiles with (plan task 9 priority: braces >
+/// the folded fitsh.toml < state.json < CLI chain > the source defaults).
+pub(crate) fn merge_bindings(
+    chain: &[(String, vm::fitshc::ConstOverride)],
+    explicit: &[(String, vm::fitshc::ConstOverride)],
+) -> Vec<(String, vm::fitshc::ConstOverride)> {
+    let mut merged: BTreeMap<String, vm::fitshc::ConstOverride> = chain.iter().cloned().collect();
+    for (n, v) in explicit {
+        merged.insert(n.clone(), v.clone());
+    }
+    merged.into_iter().collect()
+}
+
 /// Compile one deploy source through the pass-2 bare-name backfill (the
 /// frozen track's runtime law, DEF-TESTRT-1, unified with PLAN §value): pass 1
 /// collects the unresolved `inherit [n]` / `library [n]` placeholders, every
@@ -1110,6 +1577,13 @@ pub(crate) struct BackfillScope<'a> {
 /// resolved by none of those rungs gets a deterministic fresh-counter address
 /// from the deployer's nonce counters — the deploy transaction then surfaces
 /// the chain's link-check failure exactly like the unplanned-dependency shape.
+///
+/// C9 wire-B (plan tasks 8/10): `recorded` is the TOP binding layer (the
+/// bindings recorded for this unit's earlier prepare-phase deploy — a
+/// `test.update` reuses them; a fresh `test.deploy` passes none). Bindings
+/// present → the burn law first (template compile → table → burn), any miss
+/// falls back to the recompile below with a warning; the plan-task-10 record
+/// sinks either way.
 // P1 exception (clippy::too_many_arguments): fitshc tx-construction / test-front parameter table (toolchain)
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_deploy_source(
@@ -1124,19 +1598,121 @@ pub(crate) fn compile_deploy_source(
     // WP5 (C-2): contract assert/abort source-line receipts (default off).
     assert_lines: bool,
     require_as_assert: bool,
+    // CHANGES C4 / C7: the run's guard level — the runtime deploy compiles
+    // at the same level the prepare-phase compiles and the lock header
+    // pinned.
+    guard_level: vm::lang::syntax::GuardLevel,
     // PLAN §value: the EFFECTIVE const override chain (merged levels 2–4) —
     // the same list the prepare-phase compiles ran with.
     const_overrides: Vec<(String, vm::fitshc::ConstOverride)>,
+    // C9 wire-B: the recorded bindings reused on top of the chain (task 10).
+    recorded: Vec<(String, vm::fitshc::ConstOverride)>,
 ) -> Result<vm::contract::ContractSto, String> {
     let source =
         std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     let toml = debug_toml(path)?;
+    let effective = merge_bindings(&const_overrides, &recorded);
+    // The burn law (plan task 8): template passes with the chain emptied
+    // and value-less consts on their burn placeholders.
+    let mut fallback: Option<crate::burn_wire::BurnRecord> = None;
+    let mut fb_addrs: Vec<(String, Address)> = Vec::new();
+    if !effective.is_empty() {
+        let mut cfg_t = test_cfg(
+            &toml,
+            debug_mode,
+            assert_lines,
+            require_as_assert,
+            guard_level,
+            Vec::new(),
+        )?;
+        cfg_t.placeholder_missing_consts = true;
+        let mut resolve_unresolved = |unresolved: &[(String, String)],
+                                      value_bound: &BTreeSet<String>|
+         -> Result<Vec<(String, Address)>, String> {
+            let mut overrides: Vec<(String, Address)> = Vec::new();
+            for (_kind, name) in unresolved {
+                if let Some((_, existing)) = overrides.iter().find(|(n, _)| n == name) {
+                    overrides.push((name.clone(), *existing));
+                    continue;
+                }
+                let this_run = scope.runtime_deploys.get(name).copied().or_else(|| {
+                    scope
+                        .prelude_bound
+                        .contains(name)
+                        .then(|| scope.names.contracts.get(name).copied())
+                        .flatten()
+                });
+                if value_bound.contains(name) {
+                    // D2: the value road already binds this slot. Only an
+                    // address-specific layer may outrank it; never draw a
+                    // fresh-counter address here.
+                    if let Some(addr) = resolve_addr_chain(
+                        name,
+                        this_run,
+                        scope.addr_cli,
+                        scope.world_forms,
+                        &toml.addr,
+                        "",
+                    )
+                    .map_err(|e| with_prefix(&path.display().to_string(), e))?
+                    {
+                        overrides.push((name.clone(), addr));
+                    }
+                    continue;
+                }
+                let addr = match resolve_addr_chain(
+                    name,
+                    this_run,
+                    scope.addr_cli,
+                    scope.world_forms,
+                    &toml.addr,
+                    "",
+                )
+                .map_err(|e| with_prefix(&path.display().to_string(), e))?
+                {
+                    Some(a) => a,
+                    None => counters.next_deploy_addr(by_addr),
+                };
+                overrides.push((name.clone(), addr));
+            }
+            Ok(overrides)
+        };
+        let unit_label = contract.map(|s| s.to_string()).unwrap_or_else(|| {
+            path.file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string()
+        });
+        match burn_law_flow(
+            &source,
+            path,
+            &cfg_t,
+            debug_mode,
+            contract,
+            &effective,
+            &recorded,
+            &mut resolve_unresolved,
+            &unit_label,
+            "",
+        )? {
+            (BurnPathDecision::Burned(sto), _) => return Ok(sto),
+            (BurnPathDecision::Fallback(addrs, record, reason), _) => {
+                eprintln!(
+                    "fitshc: warning: runtime deploy '{unit_label}': the bindings did not \
+                     burn — serving a full recompile ({reason})"
+                );
+                fb_addrs = addrs;
+                fallback = record;
+            }
+        }
+    }
     let cfg = test_cfg(
         &toml,
         debug_mode,
         assert_lines,
         require_as_assert,
-        const_overrides,
+        guard_level,
+        effective.clone(),
     )?;
     // BUILD-TEST-PLAN T7 (§10.9): memoized compile — the runtime deploy
     // hook and the prepare-phase planners share one result per (source,
@@ -1150,27 +1726,46 @@ pub(crate) fn compile_deploy_source(
     } else {
         (&tc1.tests_release, &tc1.release.0)
     };
-    let pick = |tests: &vm::fitshc::TopLevelTests,
-                legacy: &vm::contract::Contract|
-     -> Result<vm::contract::ContractSto, String> {
-        match contract {
-            None => Ok(legacy.clone().into_sto()),
-            Some(want) => tests
-                .contracts
-                .iter()
-                .find(|(n, _)| n == want)
-                .map(|(_, c)| c.clone().into_sto())
-                .ok_or_else(|| format!("{}: contract block '{want}' not found", path.display())),
-        }
-    };
     let unresolved = tests1.unresolved_addrs.clone();
-    if unresolved.is_empty() {
-        return pick(tests1, out1);
-    }
+    // D4 ruling: this unit owns only its own name-only address slots.
+    // D2 ruling: value-road Address values bind their slot below any
+    // address-specific layer; they seed the pass-2 table so the fallback
+    // never re-simulates a placeholder for a value-bound name.
+    let bs1 = if debug_mode {
+        &tc1.burn_debug
+    } else {
+        &tc1.burn_release
+    };
+    let name_only = unit_name_only_slots(bs1, tests1, contract);
+    let in_unit = |n: &str| match &name_only {
+        Some(set) => set.contains(n),
+        None => true,
+    };
+    let unit_unresolved: Vec<(String, String)> =
+        unresolved.into_iter().filter(|(_, n)| in_unit(n)).collect();
+    let value_bound: BTreeSet<String> = effective
+        .iter()
+        .filter(|(n, v)| in_unit(n) && matches!(v, vm::fitshc::ConstOverride::Address(_)))
+        .map(|(n, _)| n.clone())
+        .collect();
+    // C9 wire-C: the fallback's recorded/brace address-slot bindings exempt
+    // their names from the chain resolution (a brace-bound slot never draws
+    // a fresh-counter address) and stay the top layer of the pass-2 table.
     let mut overrides: Vec<(String, Address)> = Vec::new();
-    for (_kind, name) in unresolved {
-        if let Some((_, existing)) = overrides.iter().find(|(n, _)| n == &name) {
-            overrides.push((name, *existing));
+    // 1) value road (lowest): `[const]`/state/`--const` Address values.
+    for (n, v) in &effective {
+        if let vm::fitshc::ConstOverride::Address(a) = v
+            && in_unit(n)
+        {
+            overrides.push((n.clone(), *a));
+        }
+    }
+    // 2) address-specific resolution (this-run > CLI --addr > state anchor >
+    // [addr]); a value-bound name takes only an address-specific hit, never
+    // a fresh-counter address.
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (_kind, name) in unit_unresolved {
+        if fb_addrs.iter().any(|(n, _)| n == &name) || !seen.insert(name.clone()) {
             continue;
         }
         let this_run = scope.runtime_deploys.get(&name).copied().or_else(|| {
@@ -1180,7 +1775,7 @@ pub(crate) fn compile_deploy_source(
                 .then(|| scope.names.contracts.get(&name).copied())
                 .flatten()
         });
-        let addr = match resolve_addr_chain(
+        let resolved = resolve_addr_chain(
             &name,
             this_run,
             scope.addr_cli,
@@ -1188,19 +1783,199 @@ pub(crate) fn compile_deploy_source(
             &toml.addr,
             "",
         )
-        .map_err(|e| with_prefix(&path.display().to_string(), e))?
-        {
+        .map_err(|e| with_prefix(&path.display().to_string(), e))?;
+        if value_bound.contains(&name) {
+            if let Some(addr) = resolved {
+                overrides.push((name, addr));
+            }
+            continue; // no address-specific layer: the value-road seed stays
+        }
+        let addr = match resolved {
             Some(a) => a,
             None => counters.next_deploy_addr(by_addr),
         };
         overrides.push((name, addr));
     }
+    // 3) braces (highest).
+    overrides.extend(fb_addrs.iter().cloned());
+    if overrides.is_empty() {
+        let sto = pick_contract(tests1, out1, contract, path, 0)?;
+        if let Some(mut record) = fallback {
+            record.output_sha256 = crate::burn_wire::sha256_hex(&sto.encode());
+            record.recompiled = true;
+            burn_record_sink(record);
+        }
+        return Ok(sto);
+    }
     let tc2 = crate::testrt::compile_fitsh_tests_cached(&source, path, &cfg, &overrides)
         .map_err(|e| with_prefix(&path.display().to_string(), e))?;
-    if debug_mode {
-        pick(&tc2.tests_debug, &tc2.debug.0)
+    let sto = if debug_mode {
+        pick_contract(&tc2.tests_debug, &tc2.debug.0, contract, path, 0)?
     } else {
-        pick(&tc2.tests_release, &tc2.release.0)
+        pick_contract(&tc2.tests_release, &tc2.release.0, contract, path, 0)?
+    };
+    if let Some(mut record) = fallback {
+        record.output_sha256 = crate::burn_wire::sha256_hex(&sto.encode());
+        record.recompiled = true;
+        burn_record_sink(record);
+    }
+    Ok(sto)
+}
+
+/// The shared burn-law flow (C9 wire-B/C): the template compiles ONCE (the
+/// given TEMPLATE config: empty chain + placeholder consts + placeholder
+/// addresses for bare names) → flavor-picked template sto + relocation
+/// table → brace classification → [`burn_wire::burn_contract_bindings`]
+/// with the VALUE bindings and the ADDRESS bindings (plan task 11: the
+/// unresolved bare names resolve through the caller's address law —
+/// `resolve_dep` in the planner, [`resolve_addr_chain`] + counters at the
+/// runtime hook — and burn into the template's library/inherit tables; the
+/// wire-B pass-2 recompile that backfilled them is retired). Any burn miss
+/// falls back to the full recompile, which keeps its own pass-2 (plan task
+/// 8's "non-burnable falls back to the recompile" law — the retained
+/// second-compile face).
+fn burn_law_flow(
+    source: &str,
+    path: &Path,
+    cfg_t: &crate::BuildConfig,
+    debug_mode: bool,
+    contract: Option<&str>,
+    effective: &[(String, vm::fitshc::ConstOverride)],
+    explicit: &[(String, vm::fitshc::ConstOverride)],
+    // Second argument: names already covered by a value-road Address
+    // binding (D2 ruling). The closure must only let an address-specific
+    // layer win over them — never an implicit deploy / fresh counter.
+    resolve_unresolved: &mut dyn FnMut(
+        &[(String, String)],
+        &BTreeSet<String>,
+    ) -> Result<Vec<(String, Address)>, String>,
+    unit_label: &str,
+    // Error prefix of the calling lane ("line N: " in the planner, empty at
+    // the runtime hook — `with_prefix` labels those errors by path).
+    err_prefix: &str,
+) -> Result<(BurnPathDecision, Vec<String>), String> {
+    let tc1 = crate::testrt::compile_fitsh_tests_cached(source, path, cfg_t, &[]).map_err(|e| {
+        format!(
+            "{err_prefix}{}",
+            with_prefix(&path.display().to_string(), e)
+        )
+    })?;
+    let (tests1, out1, burn1) = if debug_mode {
+        (&tc1.tests_debug, &tc1.debug.0, &tc1.burn_debug)
+    } else {
+        (&tc1.tests_release, &tc1.release.0, &tc1.burn_release)
+    };
+    // C9 wire-C (plan task 11): the template keeps PLACEHOLDER addresses for
+    // its bare names; the resolved table burns in below (one compile, no
+    // pass-2 on the burned path). The braces classify FIRST (a bound name is
+    // exempt from the chain resolution — an address slot takes its brace
+    // value, never an implicit dependency deploy), then only the names no
+    // brace covers resolve through the caller's address law (implicit
+    // dependency deploys must plan before this deploy's address draws).
+    let sto_t = pick_contract(tests1, out1, contract, path, 0)?;
+    // C9 unit bucketing: the table describes THIS contract only. `contract`
+    // names it when the caller picked one; the legacy face (None) implies a
+    // single-contract file, so the file's only contract is the unit.
+    let unit_name = match contract {
+        Some(c) => c.to_string(),
+        None => tests1
+            .contracts
+            .last()
+            .map(|(n, _)| n.clone())
+            .ok_or_else(|| format!("{}: no contract to burn", path.display()))?,
+    };
+    let bs_t = burn1.clone();
+    let kernel_ids = tc1.artifacts.iter().map(|a| a.image_id.clone()).collect();
+    let rel = crate::burn_wire::build_burn_relocation(&unit_name, &sto_t, &bs_t, &bs_t.unclaimed)
+        .map_err(|e| format!("{err_prefix}{}: burn relocation table: {e}", path.display()))?;
+    // The unbound-placeholder gate (plan task 12's law preserved): a
+    // value-less const no binding covers compiles to its placeholder — a
+    // burned artifact would bake it. The real compile answers the directed
+    // "no override provides one" error instead.
+    let unbound: Vec<&String> = bs_t
+        .placeholder_consts
+        .iter()
+        .filter(|n| !effective.iter().any(|(bn, _)| bn == *n))
+        .collect();
+    if !unbound.is_empty() {
+        let names = unbound
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Ok((
+            BurnPathDecision::Fallback(
+                Vec::new(),
+                None,
+                format!(
+                    "value-less const(s) [{names}] carry no binding — the unit must take \
+                     real values, not the template placeholders"
+                ),
+            ),
+            kernel_ids,
+        ));
+    }
+    let (exp_values, exp_addrs) =
+        crate::burn_wire::classify_explicit_bindings(&rel, explicit, unit_label)
+            .map_err(|e| format!("{err_prefix}deploy '{unit_label}': {e}"))?;
+    let unresolved = tests1.unresolved_addrs.clone();
+    let brace_bound: BTreeSet<&str> = exp_addrs.iter().map(|(n, _)| n.as_str()).collect();
+    // D4 ruling (2026-12-07): the unresolved list is file-wide; this deploy
+    // owns only ITS unit's name-only address slots. Another block's bare
+    // names are not this unit's dependencies.
+    let name_only: BTreeSet<&str> = rel
+        .template
+        .addrs
+        .iter()
+        .filter(|a| a.default_addr.is_none())
+        .map(|a| a.name.as_str())
+        .collect();
+    // D2 ruling: a value-road Address binding covers its slot; only an
+    // address-specific layer (this-run / CLI --addr / state anchor /
+    // [addr]) may outrank it. The closure treats these names as
+    // lookup-only (no implicit deploy, no fresh counter).
+    let value_bound: BTreeSet<String> = effective
+        .iter()
+        .filter(|(n, v)| {
+            name_only.contains(n.as_str()) && matches!(v, vm::fitshc::ConstOverride::Address(_))
+        })
+        .map(|(n, _)| n.clone())
+        .collect();
+    let need: Vec<(String, String)> = unresolved
+        .into_iter()
+        .filter(|(_, n)| name_only.contains(n.as_str()) && !brace_bound.contains(n.as_str()))
+        .collect();
+    let chain_addrs = (resolve_unresolved)(&need, &value_bound)?;
+    let mut scratch = BTreeSet::new();
+    let outcome = crate::burn_wire::burn_contract_bindings(
+        unit_label,
+        &sto_t,
+        &rel,
+        &exp_values,
+        &exp_addrs,
+        effective,
+        &chain_addrs,
+        &mut scratch,
+    );
+    binding_hits_fold(&scratch);
+    match outcome {
+        crate::burn_wire::BurnOutcome::Burned { artifact, record } => {
+            if let Some(mut r) = record {
+                r.source_sha256 = crate::burn_wire::sha256_hex(source.as_bytes());
+                burn_record_sink(r);
+            }
+            Ok((BurnPathDecision::Burned(artifact), kernel_ids))
+        }
+        crate::burn_wire::BurnOutcome::Recompile { reason, mut record } => {
+            record.source_sha256 = crate::burn_wire::sha256_hex(source.as_bytes());
+            Ok((
+                BurnPathDecision::Fallback(exp_addrs, Some(record), reason),
+                kernel_ids,
+            ))
+        }
+        crate::burn_wire::BurnOutcome::Invalid { reason } => Err(format!(
+            "{err_prefix}deploy '{unit_label}': invalid binding: {reason}"
+        )),
     }
 }
 
@@ -1299,18 +2074,18 @@ pub(super) fn compile_maincall_template(
     consts: &[(String, Box<dyn IRNode>)],
     file: &str,
     unit: Vec<SpliceFn>,
-    macros: &[MacroDef],
+    structs: &StructEnv,
 ) -> Result<Vec<u8>, String> {
     let at = |e: sys::Error| format!("{file}:{}: main-call '{}': {e}", f.line, f.name);
     if f.params.is_empty() {
-        return compile_call_body_unit_with_macros(
+        return compile_call_body_unit_structs(
             &f.body_tokens,
             &f.body_spans,
             libs,
             consts,
             Some(file),
             unit,
-            macros,
+            structs,
         )
         .map_err(at);
     }
@@ -1327,10 +2102,15 @@ pub(super) fn compile_maincall_template(
         &lib_pairs,
         consts,
         false,
-        macros,
+        // C7: the segment's macros expanded at parse (compose.rs's role scan
+        // saw the expanded bodies) — the compile paths carry no macro table.
+        &[],
         Some(file),
         &Default::default(),
         unit,
+        // M2-core: the section's struct table feeds here (slice 5 wiring;
+        // empty keeps the pre-struct bytes).
+        structs,
     ) {
         Ok((_, CompiledCode::Bytecode(codes), _)) => Ok(codes),
         Ok((_, CompiledCode::IrCode(_), _)) => Err(at(sys::Error::normal(
@@ -1466,18 +2246,21 @@ mod b2_deploy_order_tests {
         Address::from(b)
     }
 
-    /// Explicit `src` beats everything; its exact existing spelling wins
-    /// before the `{stem}.fitsh` / `{stem}.code` fallback.
+    /// Explicit `src` beats everything (C6: through the three legal
+    /// spellings — the old "exact existing spelling wins, any extension"
+    /// law is retired, so a `.txt` spelling is a directed error even when
+    /// the file exists).
     #[test]
     fn explicit_src_wins_over_same_file_src_table_and_siblings() {
         let dir = tmp("order1");
-        let exact = write(&dir, "C.txt", "x");
+        let _exact_txt = write(&dir, "C.txt", "x");
         let stem_fitsh = write(&dir, "C.fitsh", "x");
         let entry = write(&dir, "entry.test.fitsh", "x");
         let mut src_map = BTreeMap::new();
         src_map.insert("C".to_string(), stem_fitsh.clone());
-        // 1. the exact existing spelling of the explicit src (any extension).
-        let got = resolve_deploy_path_rt(
+        // 1. C6: a non-.fitsh/.code extension is a directed error — even
+        //    when that exact file exists (the retired exact-path law).
+        let err = resolve_deploy_path_rt(
             "C",
             Some("C.txt"),
             &dir,
@@ -1486,8 +2269,11 @@ mod b2_deploy_order_tests {
             Some(&entry),
             &["C".to_string()],
         )
-        .unwrap();
-        assert_eq!(got, exact);
+        .unwrap_err();
+        assert!(
+            err.contains("line 1") && err.contains("'.txt'") && err.contains("stem"),
+            "{err}"
+        );
         // 2. the explicit stem falls to `{stem}.fitsh` — still above the
         //    same-file contract and the `[src]` table.
         let got = resolve_deploy_path_rt(
@@ -1501,6 +2287,104 @@ mod b2_deploy_order_tests {
         )
         .unwrap();
         assert_eq!(got, stem_fitsh);
+    }
+
+    /// C6: the three legal `src` spellings and the directed not-found
+    /// errors — an exact `.fitsh` compiles from source, an exact `.code`
+    /// loads the artifact, a stem tries `{stem}.fitsh` then `{stem}.code`;
+    /// a missing exact spelling names its single path, a missing stem
+    /// lists both searched paths.
+    #[test]
+    fn src_three_spellings_and_directed_not_found_errors() {
+        let dir = tmp("order1b");
+        let stem_fitsh = write(&dir, "S.fitsh", "x");
+        let stem_code = write(&dir, "S.code", "x");
+        let entry = write(&dir, "entry.test.fitsh", "x");
+        // Exact `.fitsh` spelling: the source file, verbatim.
+        let got = resolve_deploy_path_rt(
+            "S",
+            Some("S.fitsh"),
+            &dir,
+            1,
+            &BTreeMap::new(),
+            Some(&entry),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(got, stem_fitsh);
+        // Exact `.code` spelling: the artifact, verbatim (even though the
+        // sibling `.fitsh` exists — no fallback inside an exact spelling).
+        let got = resolve_deploy_path_rt(
+            "S",
+            Some("S.code"),
+            &dir,
+            1,
+            &BTreeMap::new(),
+            Some(&entry),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(got, stem_code);
+        // Stem: `.fitsh` wins while both spellings exist.
+        let got =
+            resolve_deploy_path_rt("S", Some("S"), &dir, 1, &BTreeMap::new(), Some(&entry), &[])
+                .unwrap();
+        assert_eq!(got, stem_fitsh);
+        // Stem with only the artifact left: falls to `.code`.
+        std::fs::remove_file(&stem_fitsh).unwrap();
+        let got =
+            resolve_deploy_path_rt("S", Some("S"), &dir, 1, &BTreeMap::new(), Some(&entry), &[])
+                .unwrap();
+        assert_eq!(got, stem_code);
+        // Missing exact `.fitsh`: the error names the single searched path.
+        let err = resolve_deploy_path_rt(
+            "S",
+            Some("Missing.fitsh"),
+            &dir,
+            2,
+            &BTreeMap::new(),
+            Some(&entry),
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("line 2")
+                && err.contains("no source file")
+                && err.contains("Missing.fitsh"),
+            "{err}"
+        );
+        // Missing exact `.code`: named as the precompiled artifact.
+        let err = resolve_deploy_path_rt(
+            "S",
+            Some("Missing.code"),
+            &dir,
+            3,
+            &BTreeMap::new(),
+            Some(&entry),
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("line 3")
+                && err.contains("no precompiled artifact")
+                && err.contains("Missing.code"),
+            "{err}"
+        );
+        // Missing stem: the error lists BOTH searched paths.
+        let err = resolve_deploy_path_rt(
+            "S",
+            Some("Nope"),
+            &dir,
+            4,
+            &BTreeMap::new(),
+            Some(&entry),
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("line 4") && err.contains("Nope.fitsh") && err.contains("Nope.code"),
+            "{err}"
+        );
     }
 
     /// Same-file contract block (priority 2) outranks the `[src]` table (3)
@@ -1623,6 +2507,7 @@ mod b2_deploy_order_tests {
             false,
             false,
             false,
+            vm::lang::syntax::GuardLevel::L2,
             Overlay::Debug,
             false,
             BTreeMap::from([("X".to_string(), cli_addr)]),

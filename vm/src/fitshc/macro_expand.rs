@@ -1,6 +1,6 @@
 use super::state::MacroDef;
 use crate::rt::Token::*;
-use crate::rt::{Token, TokenSpan};
+use crate::rt::{KwTy, Token, TokenSpan};
 use std::collections::HashSet;
 use sys::{Ret, errf};
 
@@ -16,7 +16,7 @@ const MAX_EXPANSIONS: usize = 256;
 const MAX_EXPANSION_DEPTH: usize = 32;
 
 #[allow(dead_code)]
-pub(super) fn expand_macros(
+pub fn expand_macros(
     tokens: Vec<Token>,
     macros: &[MacroDef],
     reserved_names: &[String],
@@ -27,7 +27,15 @@ pub(super) fn expand_macros(
 /// P2-D03 T1: expansion with the parallel span table. Expanded (substituted)
 /// tokens inherit the invocation site's span; untouched tokens keep theirs.
 /// The token output is byte-identical to [`expand_macros`].
-pub(super) fn expand_macros_with_spans(
+///
+/// CHANGES C7: public — the test domain expands at the SEGMENT level now
+/// (the frontend expands every section function body once, before the role
+/// scan, with the reserved-name set taken over the whole section); the
+/// contract domain keeps expanding inside [`super::compile_body::
+/// compile_body_with_macros`]. `reserved_names` are the names hygiene
+/// renames must avoid ON TOP of the identifiers already present in `tokens`
+/// and in the macro bodies.
+pub fn expand_macros_with_spans(
     tokens: Vec<Token>,
     spans: &[TokenSpan],
     macros: &[MacroDef],
@@ -36,16 +44,13 @@ pub(super) fn expand_macros_with_spans(
     let mut tokens = tokens;
     let mut occupied = HashSet::new();
     occupied.extend(reserved_names.iter().cloned());
-    for token in &tokens {
-        if let Identifier(name) = token {
-            occupied.insert(name.clone());
-        }
-    }
-    for def in macros {
-        for token in &def.body {
-            if let Identifier(name) = token {
-                occupied.insert(name.clone());
-            }
+    // §7.3.1: a raw identifier occupies its NAME TEXT like a plain one.
+    for token in tokens
+        .iter()
+        .chain(macros.iter().flat_map(|d| d.body.iter()))
+    {
+        if let Some(name) = token.ident_text() {
+            occupied.insert(name.to_string());
         }
     }
     let mut spans = spans.to_vec();
@@ -79,7 +84,7 @@ pub(super) fn expand_macros_with_spans(
             }
             if args
                 .iter()
-                .any(|arg| !matches!(arg.as_slice(), [Identifier(_)]))
+                .any(|arg| !matches!(arg.as_slice(), [Identifier(_)] | [RawIdentifier(_)]))
             {
                 return Err(sys::Error::fault(format!(
                     "{pre}macro '{name}' arguments must be variable names"
@@ -134,12 +139,16 @@ pub(super) fn expand_macros_with_spans(
 type MacroInvocation = (String, Vec<Vec<Token>>, usize);
 
 fn invocation(tokens: &[Token], idx: usize) -> Ret<Option<MacroInvocation>> {
-    if !matches!(tokens.get(idx), Some(Identifier(word)) if word == "macro") {
+    // §7.3: `macro` is a hard keyword; the dispatch position never accepts a
+    // RawIdentifier (§7.3.1). The NAME after it is an identifier position —
+    // plain or raw (``macro `release`(x)`` names the macro `release`).
+    if !matches!(tokens.get(idx), Some(Keyword(KwTy::Macro))) {
         return Ok(None);
     }
-    let Some(Identifier(name)) = tokens.get(idx + 1) else {
+    let Some(name) = tokens.get(idx + 1).and_then(|t| t.ident_text()) else {
         return Ok(None);
     };
+    let name = name.to_string();
     if !matches!(tokens.get(idx + 2), Some(Partition('('))) {
         return Ok(None);
     }
@@ -186,10 +195,10 @@ fn hygienize_locals(tokens: &mut [Token], expansion_id: usize, occupied: &mut Ha
                     | crate::rt::KwTy::Const
                     | crate::rt::KwTy::Bind
             )
-        ) && let Identifier(name) = &tokens[idx + 1]
+        ) && let Some(name) = tokens[idx + 1].ident_text()
             && !name.starts_with('$')
         {
-            private.push(name.clone());
+            private.push(name.to_string());
         }
     }
     let mut renames = Vec::<(String, String)>::new();
@@ -212,18 +221,21 @@ fn hygienize_locals(tokens: &mut [Token], expansion_id: usize, occupied: &mut Ha
         };
         renames.push((name, generated));
     }
-    let mut previous_is_dot = false;
-    for token in tokens.iter_mut() {
-        if previous_is_dot {
-            previous_is_dot = matches!(token, Keyword(crate::rt::KwTy::Dot));
+    // R5 (plan §8.6 item 5): the same keep-position law the splice renamer
+    // uses — selectors/field names after `.`, constructor and struct
+    // declaration field names, and type-position identifiers never rename;
+    // everything else that binds or references a variable does (§7.3.1: a
+    // raw reference renames to the fresh plain name).
+    let keep = crate::lang::syntax::splice::hygienic_keep_positions(tokens);
+    for (i, token) in tokens.iter_mut().enumerate() {
+        if keep.contains(&i) {
             continue;
         }
-        if let Identifier(name) = token
+        if let Some(name) = token.ident_text()
             && let Some((_, generated)) = renames.iter().find(|(original, _)| original == name)
         {
-            *name = generated.clone();
+            *token = Identifier(generated.clone());
         }
-        previous_is_dot = matches!(token, Keyword(crate::rt::KwTy::Dot));
     }
 }
 
@@ -255,7 +267,7 @@ mod tests {
     /// Invocation-shape helper: `macro name(args..)` as a token vector.
     fn call(name: &str, args: &[&str]) -> Vec<Token> {
         let mut t = vec![
-            Identifier("macro".into()),
+            Keyword(crate::rt::KwTy::Macro),
             Identifier(name.to_string()),
             Partition('('),
         ];
@@ -298,7 +310,7 @@ mod tests {
         let (out, _) = expand_macros_with_spans(call("a", &["x"]), &[], &macros, &[]).unwrap();
         assert!(
             !out.iter()
-                .any(|t| matches!(t, Identifier(w) if w == "macro")),
+                .any(|t| matches!(t, Keyword(crate::rt::KwTy::Macro))),
             "the chained call must be fully expanded: {out:?}"
         );
         assert!(

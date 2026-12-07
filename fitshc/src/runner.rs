@@ -3,7 +3,7 @@
 //! The old step-DSL test execution retired with FIX WP1; the new track
 //! (`testrt.rs`) drives `SimExec` directly. BTP T6 removed the old call/gas
 //! prelude builder (`build_prelude` / `execute_deploy` / `apply_*` /
-//! `TestCtx` / `RunNames` / `resolve_deploy_path` / `match_expect_revert`)
+//! `TestCtx` / `RunNames` / `resolve_deploy_path` / the receipt-matcher pair)
 //! — `call`/`gas` now share the test frontend's planner and executor
 //! (`testrt_front::prepare_call_prelude` / `execute_prelude`). What
 //! survives here:

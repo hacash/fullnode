@@ -15,6 +15,16 @@
 // P1 audit keep: variant names are verbatim opcode mnemonic-table text (consensus wire naming); not renamed.
 #[allow(non_camel_case_types)]
 #[derive(Default, PartialEq, Debug, Clone, Copy)]
+// C9 burn-infrastructure registration (plan C9 task 7): jump emission, literal
+// encoding, backend optimization, constant degradation, and the ContractSto
+// layout all feed the burn relocation tables. ANY change to one of them must
+// re-run the C9 shape-invariant tests and the differential (burn == full
+// recompile) tests — concretely: `fitshc-tests/tests/c9_gates.rs` (corpus
+// wide, fsr-ft lane) and in-tree `vm::fitshc::burn_tests` /
+// `vm::fitshc::c9_wire_tests` — and must keep `rt::bytecode_class` (the
+// wildcard-free opcode classifier — a new variant fails to compile there
+// until classified) and `asm_decode::jump_dest_of` in agreement on
+// displacement geometry.
 pub enum Bytecode {
     // row 0: protocol-family window. Within it the opcode equals the action KIND's
     // high (family) byte: 0x00 action, 0x06 view, 0x07 env.

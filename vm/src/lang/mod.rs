@@ -29,6 +29,8 @@ pub use syntax::{SpliceFn, Syntax};
 #[cfg(feature = "syntax")]
 include! {"const_literal.rs"}
 #[cfg(feature = "syntax")]
+include! {"const_expr.rs"}
+#[cfg(feature = "syntax")]
 include! {"tokenizer.rs"}
 include! {"formater.rs"}
 #[cfg(all(test, feature = "syntax"))]
@@ -169,6 +171,7 @@ pub fn token_desc(t: &Token) -> String {
         Token::Operator(o) => format!("'{}'", o.symbol()),
         Token::Partition(c) => format!("'{}'", c),
         Token::Identifier(s) => format!("'{}'", s),
+        Token::RawIdentifier(s) => format!("'`{}`'", s),
         Token::Integer(n) => format!("'{}'", n),
         Token::IntegerWithSuffix(n, k) => format!("'{}{}'", n, kw_desc(*k)),
         Token::Character(c) => format!("'{}'", *c as char),
@@ -194,6 +197,9 @@ pub fn token_text(t: &Token) -> String {
         Token::Operator(o) => o.symbol().to_string(),
         Token::Partition(c) => c.to_string(),
         Token::Identifier(s) => s.clone(),
+        // The raw identifier renders back WITH its escape so rendered
+        // declarations re-parse to the same token (§7.3.1).
+        Token::RawIdentifier(s) => format!("`{}`", s),
         Token::Integer(n) => n.to_string(),
         Token::IntegerWithSuffix(n, k) => format!("{}{}", n, kw_desc(*k)),
         Token::Character(c) => (*c as char).to_string(),
@@ -202,11 +208,36 @@ pub fn token_text(t: &Token) -> String {
     }
 }
 
-/// Source spelling of a keyword for error messages. Symbol-shaped keywords
-/// are table-driven; word-shaped ones derive from the Debug name (compound
-/// words lose the underscore: `CallExt` → `callext`, `Self_` → `self`).
+/// The NAME TEXT a selector position (after `.` / `:` / `::`) resolves to
+/// (§9.13①): an identifier or raw identifier answers its text; a bare
+/// keyword answers its source spelling (the `test.view` / `test.deploy` /
+/// `test.log` hook pass-through). Static scans use this so their
+/// registration matches the runtime selector bytes exactly.
 #[cfg(feature = "syntax")]
-fn kw_desc(k: KwTy) -> String {
+pub fn selector_name_text(t: &Token) -> Option<String> {
+    match t {
+        Token::Keyword(k) => Some(kw_source_spelling(*k)),
+        other => other.ident_text().map(|s| s.to_string()),
+    }
+}
+
+/// The source-safe spelling of an identifier NAME (§7.3.1): a name that
+/// spells a reserved keyword is rendered as `` `name` `` so decompiled /
+/// formatted output is legal source again (K7); any other name passes
+/// through unchanged. Used by the decompiler and `fitshc fmt`.
+pub fn escape_ident_name(name: &str) -> String {
+    if KwTy::build(name).is_ok() {
+        format!("`{}`", name)
+    } else {
+        name.to_string()
+    }
+}
+
+/// Source spelling of a keyword. Symbol-shaped keywords are table-driven;
+/// word-shaped ones derive from the Debug name (compound words lose the
+/// underscore: `CallExt` → `callext`, `Self_` → `self`).
+#[cfg(feature = "syntax")]
+pub fn kw_source_spelling(k: KwTy) -> String {
     let s = match k {
         KwTy::Arrow => "->",
         KwTy::DColon => "::",
@@ -225,6 +256,14 @@ fn kw_desc(k: KwTy) -> String {
         }
     };
     s.to_string()
+}
+
+/// Source spelling of a keyword for error messages. Symbol-shaped keywords
+/// are table-driven; word-shaped ones derive from the Debug name (compound
+/// words lose the underscore: `CallExt` → `callext`, `Self_` → `self`).
+#[cfg(feature = "syntax")]
+fn kw_desc(k: KwTy) -> String {
+    kw_source_spelling(k)
 }
 
 #[cfg(feature = "syntax")]

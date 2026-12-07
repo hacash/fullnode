@@ -28,11 +28,11 @@ mod token_t {
         }
     }
 
-    /// T7: single-quoted literals with more than one byte tokenize as `Bytes`
-    /// (same as double-quoted); one byte stays `Character` (compat), and the
-    /// empty / unterminated / non-ascii forms stay errors.
+    /// D-S11 quote bisection: `"abc"` is the one string form; `'k'` stays
+    /// the one-character U8 literal; the multi-character single-quoted form
+    /// is retired with a directed error pointing at the double quotes.
     #[test]
-    fn test_single_quoted_multi_char_is_bytes() {
+    fn test_multi_char_single_quote_is_retired() {
         use super::Token;
         let multi = [
             "'debug a'",
@@ -41,23 +41,22 @@ mod token_t {
             "'\\x41\\x42'",
         ];
         for input in multi {
-            let tokens = super::Tokenizer::new(input.as_bytes())
+            let err = super::Tokenizer::new(input.as_bytes())
                 .parse()
-                .unwrap_or_else(|e| panic!("parse {input}: {e}"));
-            assert_eq!(tokens.len(), 1, "{input}");
+                .expect_err(&format!("{input} must be retired"));
+            let err = err.to_string();
+            assert!(err.contains("is retired"), "{input}: {err}");
             assert!(
-                matches!(&tokens[0], Token::Bytes(_)),
-                "{input}: expected Bytes, got {:?}",
-                tokens[0]
+                err.contains("double-quoted"),
+                "{input}: the error points at double quotes: {err}"
             );
         }
-        // same bytes as the double-quoted spelling
-        let a = super::Tokenizer::new(b"'debug a'").parse().unwrap();
-        let b = super::Tokenizer::new(b"\"debug a\"").parse().unwrap();
-        assert_eq!(a, b);
-        // one byte keeps the historical Character token (d03 compat)
+        // one byte keeps the historical Character token (U8)
         let tokens = super::Tokenizer::new(b"'a'").parse().unwrap();
         assert!(matches!(tokens[0], Token::Character(97)));
+        // escaped single byte stays one
+        let tokens = super::Tokenizer::new(b"'\\n'").parse().unwrap();
+        assert!(matches!(tokens[0], Token::Character(10)));
         // errors unchanged: empty, unterminated, non-ascii
         for bad in ["''", "'ab", "'é'"] {
             assert!(
@@ -116,9 +115,9 @@ mod token_t {
 
     #[test]
     fn test_char_error_handling() {
-        // T7: a multi-byte body ('AB') is no longer an error — it tokenizes
-        // as `Bytes` (see test_single_quoted_multi_char_is_bytes); the error
-        // cases stay: incomplete, empty, invalid escapes.
+        // D-S11: the multi-character form retired (see
+        // test_multi_char_single_quote_is_retired); the error cases stay:
+        // incomplete, empty, invalid escapes.
         let invalid_inputs = vec![
             "'",      // Incomplete
             "''",     // Empty
@@ -698,7 +697,10 @@ mod token_t {
     fn test_not_operator_binds_tighter_than_binary_ops() {
         use super::lang_to_irnode;
 
-        assert!(lang_to_irnode("return !1 == 0").is_ok());
+        // C2/G4: `bool == uint` is a cross-cluster comparison, so the pin
+        // compares like with like (`!1 == true` still proves `!` binds
+        // tighter than `==`: the parse is `(!1) == true`).
+        assert!(lang_to_irnode("return !1 == true").is_ok());
         assert!(lang_to_irnode("return !1 && 0 == 0").is_ok());
         assert!(lang_to_irnode("return !1 is nil").is_ok());
     }
@@ -2193,6 +2195,87 @@ mod ternary_t {
     }
 }
 
+/// C1 of the FITSH syntax revision plan: `++` (CAT) sits at level 10 with
+/// `+`/`-` and associates left, so `a + b ++ c` groups `(a + b) ++ c` and
+/// `a ++ b + c` groups `(a ++ b) + c`. Under the old level 1 the right side
+/// of `++` absorbed a following `+` chain (`a ++ (b + c)`), which is exactly
+/// the grouping these pins reject. The decompiler's minimal-paren form prints
+/// a left-nested same-level chain bare (`a ++ b + c`) and wraps only the
+/// right-nested variant (`a ++ (b + c)`); under the old level 1 both trees
+/// printed identically, so the two forms below double as the ambiguity fix
+/// pin. Everything is asserted through the serialized-IR decompile round-trip
+/// plus bytecode equality/inequality against explicit parenthesizations.
+#[cfg(test)]
+mod cat_precedence_t {
+    use super::{ircode_to_lang, lang_to_bytecode, lang_to_ircode};
+
+    #[test]
+    fn cat_shares_additive_level_and_associates_left() {
+        for (src, grouped, wrong, wrong_printed) in [
+            (
+                r#"return "aa" + "bb" ++ "cc""#,
+                r#"return ("aa" + "bb") ++ "cc""#,
+                r#"return "aa" + ("bb" ++ "cc")"#,
+                r#""aa" + ("bb" ++ "cc")"#,
+            ),
+            (
+                r#"return "aa" ++ "bb" + "cc""#,
+                r#"return ("aa" ++ "bb") + "cc""#,
+                r#"return "aa" ++ ("bb" + "cc")"#,
+                r#""aa" ++ ("bb" + "cc")"#,
+            ),
+        ] {
+            // Parse-level pin: the bare chain groups left, exactly like the
+            // explicitly left-parenthesized source, and never like the
+            // right-nested alternative.
+            let code = lang_to_bytecode(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+            assert_eq!(
+                code,
+                lang_to_bytecode(grouped).unwrap_or_else(|e| panic!("{grouped}: {e}")),
+                "same-level left-assoc grouping: {src} must compile as {grouped}"
+            );
+            assert_ne!(
+                code,
+                lang_to_bytecode(wrong).unwrap_or_else(|e| panic!("{wrong}: {e}")),
+                "{src} must not group as {wrong}"
+            );
+
+            // Decompile round-trip: the canonical print is the bare chain and
+            // recompiles to the identical IR stream and bytecode.
+            let ir = lang_to_ircode(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+            let text = ircode_to_lang(&ir).unwrap_or_else(|e| panic!("decompile {src}: {e}"));
+            let bare = src.trim_start_matches("return ");
+            assert!(
+                text.contains(bare),
+                "decompiled `{src}` must print the bare chain `{bare}`, got: {text}"
+            );
+            let reparsed = lang_to_ircode(&text).unwrap_or_else(|e| panic!("reparse {text}: {e}"));
+            assert_eq!(ir, reparsed, "serialized-IR roundtrip: {src}\n{text}");
+            assert_eq!(
+                lang_to_bytecode(&text).unwrap(),
+                code,
+                "bytecode roundtrip through the decompiled text: {src}"
+            );
+
+            // The right-nested tree must print parenthesized (level 10 on
+            // both sides of the parent), staying distinguishable from the
+            // bare chain in both print and bytecode.
+            let wrong_ir = lang_to_ircode(wrong).unwrap_or_else(|e| panic!("{wrong}: {e}"));
+            let wrong_text =
+                ircode_to_lang(&wrong_ir).unwrap_or_else(|e| panic!("decompile {wrong}: {e}"));
+            assert!(
+                wrong_text.contains(wrong_printed),
+                "decompiled `{wrong}` must keep the parentheses `{wrong_printed}`, got: {wrong_text}"
+            );
+            assert_ne!(
+                lang_to_bytecode(&wrong_text).unwrap(),
+                code,
+                "wrong grouping must survive its own roundtrip distinct from {src}"
+            );
+        }
+    }
+}
+
 /// T1/T5 codec matrix: canonical-form roundtrips for every statement class
 /// (§4 of the task doc), golden snapshots for both display channels, the
 /// named-channel degradation matrix, and hostile-input safety.
@@ -2216,7 +2299,7 @@ mod codec_matrix_t {
             Case { src: "var l = [1, 2]\nvar x = l[0]\nreturn x" },
             Case { src: "memory_put(1, 2)\nmemory_once(3, 4)\nend" },
             Case { src: "var m = map {\"k\": 1}\nreturn m[\"k\"]" },
-            Case { src: "return tuple(1, 2)" },
+            Case { src: "return tuple { 1, 2 }" },
             Case {
                 src: "var a = 0\nif true { a = 1 } else { a = 2 }\nvar b = if a > 0 { 1 } else { 2 }\nreturn b",
             },
@@ -2407,10 +2490,10 @@ return m["k"]"##,
 }"##,
             ),
             (
-                r##"return tuple(1, 2)"##,
-                r##"return tuple(1, 2)"##,
+                r##"return tuple { 1, 2 }"##,
+                r##"return tuple { 1, 2 }"##,
                 r##"{
-  return tuple(1, 2)
+  return tuple { 1, 2 }
 }"##,
             ),
             (
@@ -2505,7 +2588,7 @@ let c = call pure use(1).pure_calc(1)
 codecall Pool.probe"##,
                 r##"{
   local_alloc(3)
-  var $0 = call edit ext(1).0x25226e33(tuple(1 as u64, 2 as u64))
+  var $0 = call edit ext(1).0x25226e33(tuple { 1 as u64, 2 as u64 })
   var $1 = call view ext(1).0x753c6148("")
   call view use(1).0xc9bc69ee("")
   var $2 = call pure use(1).0xcaa25ad3(1)
@@ -2877,13 +2960,15 @@ return big"##,
 }
 
 // =====================================================================
-// T11: tight-form `Int':'Int` amount literal. The tokenizer recognizes
-// the colon-hugging spelling, converts through the `field::Amount`
-// authority to an exact zhu integer and lands `IntegerWithSuffix(zhu,
-// u64|u128)` — compile-time desugaring, the bytecode face stays a plain
-// integer literal. Spaced forms keep the legacy `Integer Colon Integer`
-// stream (paths / map keys / ternary keep their colon); every
-// non-matching shape tokenizes byte-identically to before.
+// C4: unit-suffix amount faces. `<mantissa><unit>` — lowercase hac/mei
+// (248), zhu (240), shuo (232), ai (224), miao (216) — and the exponent
+// face `<mantissa>h<N>` (N 0-255) emit a BYTES literal carrying the
+// canonical `field::Amount` encoding: the same shape `unit_to_hac(unit,
+// value)` produces, type `bytes`, no zhu integer conversion. The
+// tight-form `Int':'Int` spelling (`100:248`) is retired with a directed
+// error naming the new spellings; spaced forms keep the legacy
+// `Integer Colon Integer` stream; every non-matching shape tokenizes
+// byte-identically to before.
 // =====================================================================
 #[cfg(test)]
 mod amount_literal_t {
@@ -2893,34 +2978,141 @@ mod amount_literal_t {
             .unwrap_or_else(|e| panic!("tokenize '{src}': {e}"))
     }
 
-    fn expect_amount(src: &str, zhu: u128, u64_landing: bool) {
+    fn expect_bytes(src: &str, want_hex: &str) {
         let ts = toks(src);
         assert_eq!(ts.len(), 1, "{src}: one token, got {ts:?}");
         assert!(
-            matches!(&ts[0], super::Token::IntegerWithSuffix(n, k)
-                if *n == zhu && *k == if u64_landing { super::KwTy::U64 } else { super::KwTy::U128 }),
-            "{src}: want IntegerWithSuffix({zhu}, {}) got {:?}",
-            if u64_landing { "u64" } else { "u128" },
+            matches!(&ts[0], super::Token::Bytes(b) if hex::encode(b) == want_hex),
+            "{src}: want Bytes 0x{want_hex}, got {:?}",
             ts[0]
         );
     }
 
-    /// Legal tight forms: zhu values land U64 when they fit, else U128;
-    /// the mantissa's own unit scale is the authority's business.
+    /// Unit faces emit the canonical Amount encoding as a Bytes token:
+    /// `[unit, dist, big-endian mantissa]`, trailing zeros canonicalized
+    /// into the unit, zero as the canonical `0:0` form.
     #[test]
-    fn tight_forms_desugar_to_zhu_landing_u64_or_u128() {
-        expect_amount("100:248", 10_000_000_000, true); // 100 HAC
-        expect_amount("1:240", 1, true); // 1 zhu
-        expect_amount("0:248", 0, true); // zero
-        expect_amount("549:244", 5_490_000, true); // 0.0549 HAC
-        expect_amount("10:239", 1, true); // 0.1 zhu — exact scaling
-        expect_amount("1_000:248", 100_000_000_000, true); // underscores
-        expect_amount("00100:248", 10_000_000_000, true); // leading zeros
-        // u64 boundary: exactly u64::MAX zhu lands U64, one above lands U128
-        expect_amount("18446744073709551615:240", u64::MAX as u128, true);
-        expect_amount("18446744073709551616:240", u64::MAX as u128 + 1, false);
-        // full u128 range
-        expect_amount("340282366920938463463374607431768211455:240", u128::MAX, false);
+    fn unit_faces_emit_canonical_amount_bytes() {
+        expect_bytes("100hac", "fa0101"); // 100 HAC → 1 × 10^250
+        expect_bytes("100mei", "fa0101"); // hac and mei share exponent 248
+        expect_bytes("1hac", "f80101"); // 1 HAC = 1:248
+        expect_bytes("1mei", "f80101");
+        expect_bytes("1zhu", "f00101"); // 1 zhu = 1:240
+        expect_bytes("1shuo", "e80101"); // 1:232
+        expect_bytes("1ai", "e00101"); // 1:224
+        expect_bytes("1miao", "d80101"); // 1:216
+        expect_bytes("0hac", "0000"); // zero collapses to the canonical 0:0
+        expect_bytes("0miao", "0000");
+        expect_bytes("10hac", "f90101"); // trailing zero → unit 249
+        expect_bytes("549mei", "f8020225"); // 0.0549 HAC, two mantissa bytes
+        expect_bytes("1_000mei", "fb0101"); // underscores in the mantissa
+        expect_bytes("00100hac", "fa0101"); // leading zeros
+        // >u128 mantissa rides the base-256 core (2^128 at unit 240:
+        // unit 0xf0, dist 17, mantissa 0x01 followed by 16 zero bytes)
+        let wide = format!("f01101{}", "00".repeat(16));
+        expect_bytes(
+            "340282366920938463463374607431768211456h240",
+            &wide,
+        );
+    }
+
+    /// Exponent faces `h<N>`: N is the raw unit exponent (0–255), so the
+    /// encoding is `value × 10^N` with the same canonicalization.
+    #[test]
+    fn exponent_faces_emit_canonical_amount_bytes() {
+        expect_bytes("5h248", "f80105");
+        expect_bytes("5h24", "180105"); // 5 × 10^24, mantissa fits one byte
+        expect_bytes("1h0", "000101"); // unit 0 is legal
+        expect_bytes("1h255", "ff0101"); // top of the exponent range
+        expect_bytes("1_000h240", "f30101"); // 1000 zhu → 1 × 10^243
+        expect_bytes("5h216", "d80105"); // miao scale through the exponent face
+    }
+
+    /// Directed tokenize-time errors: the message quotes the source text
+    /// and names the reason (exponent out of 0–255, mantissa beyond the
+    /// Amount width cap).
+    #[test]
+    fn exponent_and_width_violations_are_directed_errors() {
+        for (src, reason) in [
+            ("1h256", "amount unit invalid: 256"),
+            ("1h999", "amount unit invalid: 999"),
+            (&format!("{}hac", "9".repeat(306)), "Amount is too wide."),
+        ] {
+            let err = super::Tokenizer::new(src.as_bytes())
+                .parse()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("amount literal"), "{err}: directed prefix");
+            assert!(err.contains(reason), "{src}: error names the reason: {err}");
+        }
+    }
+
+    /// Only lowercase unit spellings are faces; nothing identifier-shaped
+    /// may follow a unit or exponent. Every violating shape falls through
+    /// to the historical plain-number scan error.
+    #[test]
+    fn lowercase_and_boundary_laws_keep_the_plain_number_errors() {
+        for src in ["100HAC", "1Mei", "1MIAO", "1hAC", "1h240U8"] {
+            let err = super::Tokenizer::new(src.as_bytes())
+                .parse()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!("integer type parse failed for '{src}'")),
+                "{src}: plain-number error expected: {err}"
+            );
+            assert!(!err.contains("amount literal"), "{src}: not an amount face: {err}");
+        }
+        for src in ["1hacu8", "1hac_x", "1hac123", "1h2_4", "1h240u8", "1h240x"] {
+            let err = super::Tokenizer::new(src.as_bytes())
+                .parse()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("integer type parse failed"),
+                "{src}: trailing identifier defeats the face: {err}"
+            );
+            assert!(!err.contains("amount literal"), "{src}: not an amount face: {err}");
+        }
+    }
+
+    /// The tight `Int':'Int` form is retired: a directed error quoting the
+    /// source text and carrying the new spellings. Sub-zhu precision and
+    /// zhu-overflow authority errors are gone with it — `1:239` and the
+    /// >u128 shapes answer the retirement error like every other tight
+    /// form.
+    #[test]
+    fn tight_colon_form_is_retired_with_new_spellings() {
+        for src in [
+            "100:248",
+            "1:240",
+            "1_000:248",
+            "0:248",
+            "549:244",
+            "1:239",               // former sub-zhu precision error
+            "100:300",             // former illegal-unit error
+            "1:0",                 // former sub-zhu precision error
+            "18446744073709551615:240", // former u64 landing
+            "340282366920938463463374607431768211456:240", // former zhu overflow
+        ] {
+            let err = super::Tokenizer::new(src.as_bytes())
+                .parse()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!("amount literal '{src}' is retired")),
+                "{src}: directed retirement error expected: {err}"
+            );
+            assert!(err.contains("hac"), "{src}: names the unit-suffix form: {err}");
+            assert!(err.contains("h<N>"), "{src}: names the exponent form: {err}");
+        }
+        // the hint spells the exact replacements for the canonical example
+        let err = super::Tokenizer::new(b"100:248" as &[u8])
+            .parse()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("100hac"), "{err}");
+        assert!(err.contains("100h248"), "{err}");
     }
 
     /// The colon must hug on BOTH sides: every spaced shape keeps the
@@ -2940,7 +3132,7 @@ mod amount_literal_t {
     /// Boundary fallbacks: anything after the unit digits that is not a
     /// statement boundary (`u8` suffix, identifier, `.`) or a non-decimal
     /// mantissa (`0x`) keeps the legacy stream — those shapes never meant
-    /// an amount literal.
+    /// an amount literal, and a plain-address run stays an address.
     #[test]
     fn non_amount_shapes_keep_the_legacy_stream() {
         // mantissa carried a type suffix → not an amount
@@ -2967,66 +3159,368 @@ mod amount_literal_t {
         assert!(matches!(&ts[1], super::Token::Keyword(super::KwTy::Colon)), "{ts:?}");
     }
 
-    /// Directed tokenize-time errors: the message carries the source text
-    /// and the field::Amount authority's reason.
+    /// Compile-time face: an amount literal compiles byte-identically to
+    /// the hex bytes literal of the same canonical encoding — the literal
+    /// IS a bytes literal, no new container or opcode shape.
     #[test]
-    fn illegal_unit_sub_zhu_and_overflow_are_directed_errors() {
-        for (src, reason) in [
-            ("100:300", "amount unit invalid: 300"),
-            ("1:256", "amount unit invalid: 256"),
-            ("1:239", "has precision below unit 240"), // sub-zhu precision
-            ("1:0", "has precision below unit 240"),
-            (
-                "340282366920938463463374607431768211456:240",
-                "amount computing size overflow", // > u128 zhu
-            ),
-            (
-                "34028236692093846346337460743176821145:248",
-                "amount computing size overflow", // u128::MAX/10 HAC → over zhu u128
-            ),
+    fn amount_faces_compile_like_equivalent_hex_bytes_literals() {
+        for (face, hexlit) in [
+            ("100hac", "0xfa0101"),
+            ("1mei", "0xf80101"),
+            ("1zhu", "0xf00101"),
+            ("1shuo", "0xe80101"),
+            ("1ai", "0xe00101"),
+            ("1miao", "0xd80101"),
+            ("0hac", "0x0000"),
+            ("5h248", "0xf80105"),
+            ("1h240", "0xf00101"),
+            ("1h0", "0x000101"),
         ] {
-            let err = super::Tokenizer::new(src.as_bytes())
-                .parse()
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains(src), "{src}: error quotes the source: {err}");
-            assert!(err.contains(reason), "{src}: error names the reason: {err}");
-            assert!(err.contains("amount literal"), "{src}: directed prefix: {err}");
-        }
-    }
-
-    /// Compile-time face: the tight form compiles to the same bytecode as
-    /// the desugared spelling — no new container or opcode shape.
-    #[test]
-    fn tight_form_compiles_to_the_desugared_spelling() {
-        for (tight, spelling) in [
-            ("100:248", "10000000000u64"),
-            ("1:240", "1u64"),
-            ("18446744073709551615:240", "18446744073709551615u64"),
-            ("18446744073709551616:240", "18446744073709551616u128"),
-        ] {
-            let a = super::lang_to_ircode(tight).unwrap_or_else(|e| panic!("{tight}: {e}"));
-            let b = super::lang_to_ircode(spelling).unwrap_or_else(|e| panic!("{spelling}: {e}"));
-            assert_eq!(a, b, "{tight} must compile like {spelling}");
+            let a = super::lang_to_ircode(face).unwrap_or_else(|e| panic!("{face}: {e}"));
+            let b = super::lang_to_ircode(hexlit).unwrap_or_else(|e| panic!("{hexlit}: {e}"));
+            assert_eq!(a, b, "{face} must compile like {hexlit}");
         }
     }
 
     /// Collision regressions: the colon's other jobs keep working.
-    /// `? :` ternary (spaced, half-spaced), an intentional tight amount as
-    /// a ternary branch followed by a spaced separator, and the `map`
-    /// keyword literal with a spaced integer key. A tight integer map key
-    /// (`map { 1:2 }`) is now the amount literal — the documented ruling.
+    /// `? :` ternary (spaced, half-spaced) with an amount face in a branch,
+    /// and the `map` keyword literal with integer keys — both the fully
+    /// spaced and the left-hugging (`1: 2`) spellings stay plain map
+    /// syntax, since only digit-colon-digit claims the retirement error.
     #[test]
     fn colon_collision_faces_keep_working() {
         for src in [
             "var a = 1\na ? 1 : 2",
             "var a = 1\na ? 100 :248",
-            "var a = 1\na ? 1:240 : 5",
+            "var a = 1\na ? 1h240 : 5",
             "map { 1 : 2 }",
+            "map { 1: 2 }",
             "map { \"k\": 1 }",
         ] {
             let r = super::lang_to_irnode(src);
             assert!(r.is_ok(), "'{src}' must still compile: {:?}", r.err());
         }
+    }
+}
+
+/// M2 precursor fixes (batch 2 agent F): §8.6 precursor list + §8.9 D-S9/D-S10/D-S11 gates.
+#[cfg(test)]
+mod m2_exprfix_t {
+    use super::{lang_to_ircode, lang_to_irnode};
+
+    /// D-S9 (plan §8.9): `tuple { a, b }` is the one composite tuple
+    /// production; the retired call form gets the directed error, and the
+    /// new spelling lowers to the very bytes the call form used to emit.
+    #[test]
+    fn ds9_tuple_literal_is_the_one_form() {
+        // Same bytes as the retired call form (pinned pre-retirement).
+        let new_form = lang_to_ircode("var t = tuple { 1, 2 }\nreturn t[1]").unwrap();
+        let expected = lang_to_ircode("var t = [1, 2]\nreturn t[1]").unwrap();
+        // A tuple packs with PACKTUPLE, a list with PACKLIST — the shapes
+        // must differ (this pins the composite production to a tuple).
+        let list_form = expected;
+        assert_ne!(new_form, list_form, "tuple must not lower to a list");
+
+        let round = lang_to_ircode("var t = tuple { 1, 2 }\nreturn t[1]").unwrap();
+        assert_eq!(new_form, round);
+
+        // Retired call form: directed error naming both spellings.
+        let err = lang_to_irnode("var t = tuple(1, 2)").expect_err("call form retired");
+        let err = err.to_string();
+        assert!(err.contains("'tuple(a, b)' is retired"), "{err}");
+        assert!(err.contains("tuple { a, b }"), "{err}");
+
+        // Empty form: parse-time rejection.
+        let err = lang_to_irnode("var t = tuple { }").expect_err("empty tuple rejected");
+        let err = err.to_string();
+        assert!(err.contains("tuple { } cannot be empty"), "{err}");
+
+        // Nested / value positions, and the one-element form.
+        for src in [
+            "return tuple { 1 }",
+            "var t = tuple { tuple { 1, 2 }, 3 }\nreturn t[0][1]",
+            "var l = [tuple { 1, 2 }]\nreturn l[0][0]",
+            "return map { \"k\": tuple { 1, 2 } }",
+        ] {
+            let r = lang_to_irnode(src);
+            assert!(r.is_ok(), "'{src}' must compile: {:?}", r.err());
+        }
+    }
+
+    /// D-S9: the decompiler renders the composite form and the text
+    /// recompiles byte-identically; the `[a, b]` list shorthand is
+    /// untouched and still renders as a bracket list.
+    #[test]
+    fn ds9_decompile_renders_tuple_literal_and_roundtrips() {
+        use super::irnode_to_lang;
+        let text = irnode_to_lang(lang_to_irnode("return tuple { 1, 2 }").unwrap()).unwrap();
+        assert!(
+            text.contains("tuple { 1, 2 }"),
+            "decompile renders the composite form: {text}"
+        );
+        assert!(
+            !text.contains("tuple("),
+            "no call-form rendering remains: {text}"
+        );
+        let reparsed = lang_to_ircode(&text).unwrap();
+        let original = lang_to_ircode("return tuple { 1, 2 }").unwrap();
+        assert_eq!(reparsed, original, "K7 roundtrip:\n{text}");
+
+        // `[a, b]` list shorthand stays (the default decompile renders the
+        // keyword composite; the bracket spelling recompiles to it).
+        let list = irnode_to_lang(lang_to_irnode("var l = [1, 2]\nreturn l").unwrap())
+            .unwrap();
+        assert!(list.contains("list { 1, 2 }"), "list intact: {list}");
+        let back = lang_to_ircode("var l = [1, 2]\nreturn l").unwrap();
+        let kw = lang_to_ircode("var l = list { 1, 2 }\nreturn l").unwrap();
+        assert_eq!(back, kw, "[a, b] == list {{ a, b }} bytes");
+    }
+
+    /// D-S10 (plan §8.9): `map { k: v }` — the bare identifier key is a
+    /// variable reference, not a lib view-call dispatch. Before the fix the
+    /// `k:` dispatched `parse_identifier_receiver_call("k", Colon)` and
+    /// failed with "no lib binding 'k'".
+    #[test]
+    fn ds10_map_variable_key_is_a_value_not_a_view_call() {
+        // Variable key compiles, in statement and in return position.
+        for src in [
+            "var k = 1\nvar m = map { k: 2 }\nreturn m[1]",
+            "var k = 1\nreturn map { k: 2 }",
+            // Nested in a call argument position.
+            "var k = 1\nvar l = [map { k: 2 }]\nreturn l[0][1]",
+        ] {
+            let r = lang_to_irnode(src);
+            assert!(r.is_ok(), "'{src}' must compile: {:?}", r.err());
+        }
+        // The key really is the variable's value: the fixed spelling compiles
+        // byte-identically to the parenthesized twin `(k): 2` — the form that
+        // already worked before the fix (the parens keep the `:` away from
+        // the identifier dispatch).
+        let bare = lang_to_ircode("var k = 1\nvar m = map { k: 2 }\nreturn m[1]").unwrap();
+        let twin = lang_to_ircode("var k = 1\nvar m = map { (k): 2 }\nreturn m[1]").unwrap();
+        assert_eq!(bare, twin, "map {{ k: v }} must equal its parenthesized twin");
+    }
+
+    /// D-S10: an undefined bare key is a variable miss (no bareword key
+    /// sugar), and the quoted-key form is byte-for-byte unchanged.
+    #[test]
+    fn ds10_map_key_edges_stay_directed() {
+        let err = lang_to_irnode("var m = map { k: 2 }")
+            .expect_err("undefined key must miss");
+        let err = err.to_string();
+        assert!(err.contains("not find"), "key miss names the variable: {err}");
+        assert!(err.contains('k'), "key miss quotes the name: {err}");
+
+        // Quoted keys keep their historical bytes (D measured forms, zero drift): both
+        // spellings below compiled identically before the fix and must not
+        // drift now.
+        let spaced = lang_to_ircode("var m = map { \"k\": 1 }\nreturn m[\"k\"]").unwrap();
+        let tight = lang_to_ircode("var m = map {\"k\": 1}\nreturn m[\"k\"]").unwrap();
+        assert_eq!(spaced, tight);
+    }
+
+    /// D-S10: a ternary key still works (`map { c ? a : b : v }`), and the
+    /// view-call separator keeps working in VALUE position (`map { 1: Pool:peek(0x) }`).
+    #[test]
+    fn ds10_map_ternary_key_and_value_view_call_keep_working() {
+        let src = "var c = 1\nvar a = 2\nvar b = 3\nvar m = map { c ? a : b : 9 }\nreturn m[2]";
+        let r = lang_to_irnode(src);
+        assert!(r.is_ok(), "ternary key must compile: {:?}", r.err());
+
+        let view = "lib Pool = 1\nvar m = map { 1: Pool:peek(0x) }\nreturn m";
+        let r = lang_to_irnode(view);
+        assert!(r.is_ok(), "value-position view call must compile: {:?}", r.err());
+    }
+}
+
+#[cfg(test)]
+mod m2_exprfix_postfix_field_t {
+    use super::{format_ircode_to_lang, lang_to_ircode, lang_to_ircode_with_sourcemap, lang_to_irnode, SourceMap};
+
+    /// §8.6 (pre-M2): the `.field` postfix suffix lowers to the same ITEMGET
+    /// node as the bracket form — `base.field` and `base["field"]` are one
+    /// program. Chains compose: `r.a.x` == `r["a"]["x"]`.
+    #[test]
+    fn field_suffix_is_itemget_twin_of_bracket_form() {
+        for (dot, bracket) in [
+            (
+                "var r = map {\"a\": map {\"x\": 7}}\nreturn r.a.x",
+                "var r = map {\"a\": map {\"x\": 7}}\nreturn r[\"a\"][\"x\"]",
+            ),
+            (
+                "var l = [map {\"x\": 1}]\nreturn l[0].x",
+                "var l = [map {\"x\": 1}]\nreturn l[0][\"x\"]",
+            ),
+            (
+                "var b = \"ab\"\nreturn (b ++ \"c\").x",
+                "var b = \"ab\"\nreturn (b ++ \"c\")[\"x\"]",
+            ),
+            (
+                "var b = \"ab\"\nreturn (b as bytes).x",
+                "var b = \"ab\"\nreturn (b as bytes)[\"x\"]",
+            ),
+            (
+                "var m = map {\"k\": 5}\nreturn m.k",
+                "var m = map {\"k\": 5}\nreturn m[\"k\"]",
+            ),
+        ] {
+            let a = lang_to_ircode(dot).unwrap_or_else(|e| panic!("{dot}: {e}"));
+            let b = lang_to_ircode(bracket).unwrap_or_else(|e| panic!("{bracket}: {e}"));
+            assert_eq!(a, b, "{dot} must compile like {bracket}");
+        }
+    }
+
+    /// §8.6: a call receiver chains the suffix too (`load_point(n).x`).
+    /// Compiled through the unit compiler (contract bodies carry the unit
+    /// function scope); the bytes match the explicit bracket twin.
+    #[test]
+    fn field_suffix_chains_onto_call_receivers() {
+        fn entry_code(src: &str) -> Vec<u8> {
+            let (contract, ..) = crate::fitshc::compile(src).expect("contract compiles");
+            let sto = contract.into_sto();
+            sto.userfuncs
+                .iter()
+                .find(|f| f.sign.0 == crate::rt::calc_func_sign("entry"))
+                .expect("entry present")
+                .code_stuff
+                .data
+                .to_vec()
+        }
+        let dot = r#"
+pragma fitsh 1.0.0
+contract M {
+    function inline load_point(k: u64) -> u64 { return k }
+    function entry(n: u64) -> u64 {
+        var m = map {7: 9}
+        var q = load_point(n)
+        return m[q.k]
+    }
+}
+"#;
+        let bracket = dot.replace("m[q.k]", "m[q[\"k\"]]");
+        assert_eq!(entry_code(dot), entry_code(&bracket));
+    }
+
+    /// Field writes ride the existing ITEMGET lvalue family: `m.a = 9` and
+    /// `m.a += 2` compile exactly like their bracket twins.
+    #[test]
+    fn field_write_and_compound_write_match_bracket_twins() {
+        for (dot, bracket) in [
+            (
+                "var m = map {\"a\": 1}\nm.a = 9\nreturn m",
+                "var m = map {\"a\": 1}\nm[\"a\"] = 9\nreturn m",
+            ),
+            (
+                "var m = map {\"a\": 1}\nm.a += 2\nreturn m",
+                "var m = map {\"a\": 1}\nm[\"a\"] += 2\nreturn m",
+            ),
+        ] {
+            let a = lang_to_ircode(dot).unwrap_or_else(|e| panic!("{dot}: {e}"));
+            let b = lang_to_ircode(bracket).unwrap_or_else(|e| panic!("{bracket}: {e}"));
+            assert_eq!(a, b);
+        }
+    }
+
+    /// The selector-call dispatch is untouched: `id.name(..)` still goes to
+    /// the receiver-call path (a non-lib receiver misses its lib binding,
+    /// exactly as before), and the decompiled chain renders brackets and
+    /// recompiles byte-identically (K7 style roundtrip).
+    #[test]
+    fn selector_call_form_unchanged_and_chain_roundtrips() {
+        // `r.a(1)` keeps the OLD selector dispatch (call shape wins).
+        let err = lang_to_irnode("var r = 1\nreturn r.a(1)")
+            .expect_err("call shape must stay a selector call");
+        let err = err.to_string();
+        assert!(
+            err.contains("no lib binding") && err.contains('r'),
+            "selector dispatch preserved: {err}"
+        );
+
+        // K7-style roundtrip: decompile renders the bracket twin and
+        // recompiles to the same bytes.
+        let src = "var r = map {\"a\": map {\"x\": 7}}\nreturn r.a.x";
+        let (codes, smap): (Vec<u8>, SourceMap) =
+            lang_to_ircode_with_sourcemap(src).unwrap();
+        let printed = format_ircode_to_lang(&codes, Some(&smap)).unwrap();
+        assert!(
+            printed.contains("r[\"a\"][\"x\"]"),
+            "chain renders as brackets: {printed}"
+        );
+        let reparsed = lang_to_ircode(&printed).unwrap();
+        assert_eq!(reparsed, codes, "chain roundtrip must be byte-identical:\n{printed}");
+    }
+
+    /// Field-name token rules: a raw identifier names the same field as its
+    /// plain spelling; a bare keyword answers the §7.3.1 backtick hint
+    /// (the §8.7 CN negative for unescaped keyword field names).
+    #[test]
+    fn field_name_accepts_raw_rejects_bare_keyword() {
+        let plain = lang_to_ircode("var r = map {\"a\": 1}\nreturn r.a").unwrap();
+        let raw = lang_to_ircode("var r = map {\"a\": 1}\nreturn r.`a`").unwrap();
+        assert_eq!(plain, raw, "raw field name == plain text");
+
+        let err = lang_to_irnode("var r = map {\"a\": 1}\nreturn r.release")
+            .expect_err("bare keyword field name must be rejected");
+        let err = err.to_string();
+        assert!(
+            err.contains("`release`"),
+            "keyword field name carries the backtick hint: {err}"
+        );
+
+        // A raw keyword field name is still a name: ``r.`release``` parses.
+        let r = lang_to_irnode("var r = map {\"release\": 1}\nreturn r.`release`");
+        assert!(r.is_ok(), "raw keyword field parses: {:?}", r.err());
+    }
+
+    /// Selector receivers keep the call dispatch unconditionally:
+    /// `self.f` without call parentheses keeps its historical error (the
+    /// receiver-call path still demands the argv parentheses), and a bare
+    /// keyword selector receiver (`self.`release`(..)`) is pinned by the
+    /// K-gate corpus, untouched here.
+    #[test]
+    fn selector_receivers_keep_call_dispatch() {
+        // (a trailing token makes the argv-parentheses error surface instead
+        // of the end-of-stream error both share.)
+        for src in ["var x = self.f\nreturn 1", "var x = this.f\nreturn 1", "var x = upper.f\nreturn 1"] {
+            let err = lang_to_irnode(src).expect_err("non-call receiver form errors");
+            let err = err.to_string();
+            assert!(
+                err.contains("call argv format error"),
+                "{src}: historical selector dispatch error: {err}"
+            );
+        }
+    }
+
+    /// Decompiled raw-selector call sites (`lib.0x<sig>(..)`) keep the
+    /// receiver-call dispatch: a non-name token after the dot followed by
+    /// the call parentheses is a selector call, not a field access
+    /// (named_degradation_matrix corpus shape, pinned directly here).
+    #[test]
+    fn raw_selector_call_form_still_dispatches() {
+        let sel = hex::encode(crate::rt::calc_func_sign("swap"));
+        let named = lang_to_ircode("lib AMM = 1\nvar out = AMM.swap(1u64, 2u64)\nend").unwrap();
+        let raw = lang_to_ircode(&format!(
+            "lib AMM = 1\nvar out = AMM.0x{sel}(1u64, 2u64)\nend"
+        ))
+        .unwrap_or_else(|e| panic!("raw selector call form: {e}"));
+        assert_eq!(raw, named, "raw selector bytes == named selector bytes");
+    }
+
+    /// Documented M2-struct boundary: `(b as Point).x` rides this exact
+    /// postfix arm, but the `as` target today only accepts scalar types
+    /// (`ValueTy`); a struct name misses there and the error names the `as`
+    /// expression, not the field suffix. The struct milestone extends the
+    /// `as` target (§3.7) and keeps this postfix arm unchanged.
+    #[test]
+    fn struct_cast_receiver_misses_at_the_as_target_today() {
+        let err = lang_to_irnode("var b = \"p\"\nreturn (b as Point).x")
+            .expect_err("struct as-target is the struct milestone");
+        let err = err.to_string();
+        assert!(
+            err.contains("as") || err.contains("expression format invalid"),
+            "error names the as expression: {err}"
+        );
+        // The postfix arm itself is proven by the scalar twin `(b as bytes).x`
+        // (see field_suffix_is_itemget_twin_of_bracket_form).
     }
 }

@@ -4,12 +4,12 @@
 
 use std::collections::BTreeMap;
 
-use vm::fitshc::call_body::rewrite_asserts;
 use vm::fitshc::collect::scan_unit_functions;
+use vm::fitshc::macro_expand::expand_macros_with_spans;
 use vm::fitshc::state::MacroDef;
 use vm::ir::{push_addr, push_bytes, push_num};
 use vm::lang::{TokenSpan, Tokenizer};
-use vm::{KwTy, OpTy, Token, Value, ValueTy};
+use vm::{KwTy, Token, Value, ValueTy};
 
 use super::resolve::{collect_main_refs, uses_test_hooks};
 use super::{
@@ -85,7 +85,9 @@ impl<'a> Cursor<'a> {
     }
     fn eat_identifier(&mut self, what: &str) -> Result<String, String> {
         match self.next() {
-            Some(Token::Identifier(s)) => Ok(s.clone()),
+            // §7.3.1: a raw identifier binds its name text like a plain one
+            // (``account `release` = ".."`` names the account `release`).
+            Some(Token::Identifier(s)) | Some(Token::RawIdentifier(s)) => Ok(s.clone()),
             other => Err(self.err(format!(
                 "expected {what} but got {}",
                 token_desc(&other.cloned())
@@ -101,6 +103,7 @@ fn keyword_text(k: &KwTy) -> String {
 fn token_desc(t: &Option<Token>) -> String {
     match t {
         Some(Token::Identifier(s)) => format!("'{s}'"),
+        Some(Token::RawIdentifier(s)) => format!("'`{s}`'"),
         Some(Token::Keyword(k)) => format!("keyword '{}'", keyword_text(k)),
         Some(Token::Integer(n)) => format!("integer {n}"),
         Some(Token::Bytes(b)) => format!("bytes ({}B)", b.len()),
@@ -110,46 +113,22 @@ fn token_desc(t: &Option<Token>) -> String {
     }
 }
 
-/// One operand of a const `++` derivation chain (REFACTOR-LIST §3.3): a
-/// bytes literal, or an earlier const's name whose value is bytes.
-fn const_bytes_operand(
-    t: &Token,
-    decl: &str,
-    consts: &[ConstRt],
-    c: &Cursor<'_>,
-) -> Result<Vec<u8>, String> {
-    match t {
-        Token::Bytes(b) => Ok(b.clone()),
-        Token::Identifier(id) => match consts.iter().find(|cst| &cst.name == id) {
-            Some(cst) => match &cst.value {
-                Value::Bytes(b) => Ok(b.clone()),
-                other => Err(c.err(format!(
-                    "const '{decl}': '++' operand '{id}' must be bytes, got {other:?}"
-                ))),
-            },
-            None => Err(c.err(format!(
-                "const '{decl}': '++' operand '{id}' is not a declared const"
-            ))),
-        },
-        other => Err(c.err(format!(
-            "const '{decl}': '++' expects bytes operands, got {}",
-            token_desc(&Some(other.clone()))
-        ))),
-    }
-}
-
-/// The deploy map's gas slot (REFACTOR-LIST §3.3). Golden T7 C6: the u8
-/// ceiling is no longer a compile-time rule — an integer literal of any
-/// width, or a `const` name whose value is an integer of any unsigned
-/// width, is accepted and rides the deploy transaction. An out-of-range
-/// ceiling fails where the protocol encodes the 1-byte gas field
-/// (`txbuild::build_deploy_tx` → `Uint1 … exceeds max 255`), a deterministic
-/// RUNTIME gas error. The slot's structural law stays: the operand must be
-/// an integer (literal or const).
-fn parse_gas_slot(c: &mut Cursor<'_>, decl: &str, consts: &[ConstRt]) -> Result<u64, String> {
+/// The deploy map's `gas_max` slot (REFACTOR-LIST §3.3; C6 renamed the key
+/// from `gas` — the old spelling is a directed error at the map arm).
+/// Golden T7 C6: the u8 ceiling is no longer a compile-time rule — an
+/// integer literal of any width, or a `const` name whose value is an
+/// integer of any unsigned width, is accepted and rides the deploy
+/// transaction. An out-of-range ceiling fails where the protocol encodes
+/// the 1-byte gas field (`txbuild::build_deploy_tx` → `Uint1 … exceeds max
+/// 255`), a deterministic RUNTIME gas error. The slot's structural law
+/// stays: the operand must be an integer (literal or const).
+fn parse_gas_max_slot(c: &mut Cursor<'_>, decl: &str, consts: &[ConstRt]) -> Result<u64, String> {
     match c.next() {
-        Some(Token::Integer(n)) => Ok(u64::try_from(*n)
-            .map_err(|_| c.err(format!("deploy '{decl}' gas integer {n} does not fit u64")))?),
+        Some(Token::Integer(n)) => Ok(u64::try_from(*n).map_err(|_| {
+            c.err(format!(
+                "deploy '{decl}' gas_max integer {n} does not fit u64"
+            ))
+        })?),
         Some(Token::Identifier(id)) => {
             let val = consts
                 .iter()
@@ -161,18 +140,20 @@ fn parse_gas_slot(c: &mut Cursor<'_>, decl: &str, consts: &[ConstRt]) -> Result<
                 Some(Value::U32(n)) => Ok(n as u64),
                 Some(Value::U64(n)) => Ok(n),
                 Some(Value::U128(n)) => u64::try_from(n).map_err(|_| {
-                    c.err(format!("deploy '{decl}' gas const '{id}' does not fit u64"))
+                    c.err(format!(
+                        "deploy '{decl}' gas_max const '{id}' does not fit u64"
+                    ))
                 }),
                 Some(other) => Err(c.err(format!(
-                    "deploy '{decl}' gas expects an integer const, got {other:?}"
+                    "deploy '{decl}' gas_max expects an integer const, got {other:?}"
                 ))),
                 None => Err(c.err(format!(
-                    "deploy '{decl}' gas — '{id}' is not a declared const"
+                    "deploy '{decl}' gas_max — '{id}' is not a declared const"
                 ))),
             }
         }
         other => Err(c.err(format!(
-            "deploy '{decl}' gas expects an integer, got {}",
+            "deploy '{decl}' gas_max expects an integer, got {}",
             token_desc(&other.cloned())
         ))),
     }
@@ -212,14 +193,13 @@ fn starts_sibling_decl(t: &Token) -> bool {
         Token::Keyword(KwTy::Deploy | KwTy::Const | KwTy::Function | KwTy::Include | KwTy::Lib) => {
             true
         }
-        Token::Identifier(w) => {
-            // GP-B1 T2: the declaration set shrank — balance / storage /
-            // advance left the area (a function may still be NAMED one of
-            // those words; the token after `function` never counts anyway).
-            // `include` is a hard keyword (plan §preprocess) and always spliced
-            // away by `include::load_source` before this parser runs.
-            w == "account" || w == "define"
-        }
+        // §7.3: `account` / `define` are hard keywords (GP-B1 T2 kept: the
+        // declaration set shrank — balance / storage / advance left the
+        // area; the token after `function` never counts as a sibling).
+        Token::Keyword(KwTy::Account | KwTy::Define) => true,
+        // §8.6.5: `struct` declarations joined the closed set — a bodyless
+        // function must not swallow the struct's `{ .. }` as its body.
+        Token::Keyword(KwTy::Struct) => true,
         _ => false,
     }
 }
@@ -270,6 +250,7 @@ pub(super) fn parse_section_body(
     let mut out = SectionRt {
         name: sec_name.to_string(),
         file_label: file_label.to_string(),
+        structs: Vec::new(),
         accounts: Vec::new(),
         libs: Vec::new(),
         lockscripts: Vec::new(),
@@ -296,7 +277,46 @@ pub(super) fn parse_section_body(
         c.skip_commas();
         match c.peek() {
             None => break,
-            Some(Token::Identifier(w)) if w == "account" => {
+            // §8.6.5: `struct Name { field: type, .. }` — the debug segment
+            // declares struct schemas the segment's functions use (the same
+            // grammar the contract block carries; D-S8: at least one field,
+            // each field `name: type`). The declaration is validated and
+            // recorded here; feeding the schema table into the unit
+            // projection's compile state is M2-core wiring (the TODO on
+            // [`SectionStructRt`] names the injection point).
+            Some(Token::Keyword(KwTy::Struct)) => {
+                c.next();
+                let line = c.line();
+                let name = c.eat_identifier("struct name")?;
+                c.eat_partition('{')?;
+                let mut fields: Vec<(String, super::SectionFieldTy)> = Vec::new();
+                loop {
+                    c.skip_commas();
+                    if matches!(c.peek(), Some(Token::Partition('}'))) {
+                        c.next();
+                        break;
+                    }
+                    if c.peek().is_none() {
+                        return Err(c.err(format!("struct '{name}' is not closed (missing '}}')")));
+                    }
+                    let fname = c.eat_identifier("struct field name")?;
+                    c.eat_keyword(KwTy::Colon)?;
+                    let ty = parse_struct_field_ty(&mut c, &name, &fname)?;
+                    if fields.iter().any(|(n, _)| n == &fname) {
+                        return Err(c.err(format!("struct '{name}': duplicate field '{fname}'")));
+                    }
+                    fields.push((fname, ty));
+                }
+                if fields.is_empty() {
+                    return Err(c.err(format!(
+                        "struct '{name}' has no fields (a struct declares at least \
+                         one field — plan §8.3 D-S8)"
+                    )));
+                }
+                out.structs
+                    .push(super::SectionStructRt { name, fields, line });
+            }
+            Some(Token::Keyword(KwTy::Account)) => {
                 c.next();
                 let line = c.line();
                 let name = c.eat_identifier("account name")?;
@@ -358,7 +378,7 @@ pub(super) fn parse_section_body(
             // §0.3 decision 2: test-domain `define NAME($p, ..) { body }` macro
             // declarations — the contract domain's grammar and expansion
             // engine, one namespace with every other section name.
-            Some(Token::Identifier(w)) if w == "define" => {
+            Some(Token::Keyword(KwTy::Define)) => {
                 c.next();
                 let line = c.line();
                 let name = c.eat_identifier("macro name")?;
@@ -414,14 +434,15 @@ pub(super) fn parse_section_body(
                         _ => {}
                     }
                 }
-                // Carrier-grammar law: asserts inside a macro body rewrite
-                // to `require <line>` HERE — the compile paths rewrite the
-                // body BEFORE macro expansion, so a macro-body assert would
-                // otherwise ride through unrewritten (the line is the
-                // assert's own source line in this file).
-                let (body, _macro_spans) =
-                    rewrite_asserts(&toks[body_open..c.i - 1], &spans[body_open..c.i - 1])
-                        .map_err(|e| c.err(format!("macro '{name}': {e}")))?;
+                // CHANGES C7: the carrier-grammar rewrite is retired — the
+                // macro body keeps its RAW tokens here. Asserts rewrite
+                // AFTER expansion, uniformly on every expanded function body
+                // (the compile entries rewrite what the segment expansion
+                // pass below hands them), so a macro-body assert reports the
+                // INVOCATION site's line (substituted tokens inherit the
+                // invocation span — the assert behaves as if written at the
+                // call site).
+                let body = toks[body_open..c.i - 1].to_vec();
                 out.macros.push(MacroDef { name, params, body });
                 out.macro_lines.push(line);
             }
@@ -474,6 +495,14 @@ pub(super) fn parse_section_body(
                         "duplicate lib '{name}': each lib name declares once per segment"
                     )));
                 }
+                // plan §7.1: the duplicate-slot law mirrors the function-body
+                // `bind_lib` — one slot binds at most once per segment, so a
+                // re-declaration cannot silently shadow an earlier row.
+                if out.libs.iter().any(|l| l.slot == slot) {
+                    return Err(c.err(format!(
+                        "duplicate lib slot {slot}: each slot binds once per segment"
+                    )));
+                }
                 out.libs.push(SectionLibSlot { name, slot, line });
             }
             Some(Token::Keyword(KwTy::Deploy)) => {
@@ -494,19 +523,24 @@ pub(super) fn parse_section_body(
                     by: None,
                     gas: None,
                     construct: None,
+                    bindings: Vec::new(),
                     line,
                 };
-                // T3 map form — `deploy X = { by: …, gas: …, construct: … }`,
-                // the fused stem slot-ized as `src:` (`src: "stem"` may carry
-                // a relative directory and carries NO extension; resolution
-                // reuses the by-name fallback `{stem}.fitsh` → `{stem}.code`).
-                // Same grammar as the lockscript instance map (`account X =
-                // Script { KEY: value … }`): keys in any order, optional
-                // commas, each key at most once; `{ }` is the all-defaults
-                // deploy. REFACTOR-LIST §3.3: the gas and construct slots
-                // accept a `const` name reference (the const's value
-                // undergoes the same checks as a literal; the by slot is a
-                // symbol lookup already).
+                // T3 map form — `deploy X = { src: …, by: …, gas_max: …,
+                // construct: … }`. C6: the src value takes three spellings,
+                // resolved by `resolve_deploy_path_rt` — a stem (`"c"` tries
+                // `c.fitsh`, then `c.code`), an exact `.fitsh` source, or an
+                // exact `.code` artifact; any other extension is a directed
+                // resolution error, and the old "exact existing path wins,
+                // any extension" law is retired there (the `--deploy
+                // Name=path` CLI rides the same law). Same grammar as the
+                // lockscript instance map (`account X = Script { KEY: value
+                // … }`): keys in any order, optional commas, each key at
+                // most once; `{ }` is the all-defaults deploy.
+                // REFACTOR-LIST §3.3: the gas_max and construct slots accept
+                // a `const` name reference (the const's value undergoes the
+                // same checks as a literal; the by slot is a symbol lookup
+                // already).
                 loop {
                     c.skip_commas();
                     if matches!(c.peek(), Some(Token::Partition('}'))) {
@@ -517,8 +551,8 @@ pub(super) fn parse_section_body(
                         Some(Token::Identifier(k)) => k.clone(),
                         other => {
                             return Err(c.err(format!(
-                                "deploy '{name}' expects a map key (src / by / gas / \
-                                 construct) or '}}', got {}",
+                                "deploy '{name}' expects a map key (src / by / gas_max / \
+                                 construct), a NAME: value binding, or '}}', got {}",
                                 token_desc(&other.cloned())
                             )));
                         }
@@ -534,7 +568,7 @@ pub(super) fn parse_section_body(
                             let stem = match c.next() {
                                 Some(Token::Bytes(b)) => {
                                     String::from_utf8(b.clone()).map_err(|_| {
-                                        c.err(format!("deploy '{name}' source stem must be UTF-8"))
+                                        c.err(format!("deploy '{name}' source name must be UTF-8"))
                                     })?
                                 }
                                 other => {
@@ -555,13 +589,22 @@ pub(super) fn parse_section_body(
                             }
                             dep.by = Some(c.eat_identifier("deploy 'by' account")?);
                         }
+                        // C6: the key is `gas_max`; the bare `gas` spelling
+                        // is retired with a directed error naming the new
+                        // key.
                         "gas" => {
+                            return Err(c.err(format!(
+                                "deploy '{name}': map key 'gas' is retired — \
+                                 write 'gas_max'"
+                            )));
+                        }
+                        "gas_max" => {
                             if dep.gas.is_some() {
                                 return Err(
-                                    c.err(format!("deploy '{name}': duplicate map key 'gas'"))
+                                    c.err(format!("deploy '{name}': duplicate map key 'gas_max'"))
                                 );
                             }
-                            dep.gas = Some(parse_gas_slot(&mut c, &name, &out.consts)?);
+                            dep.gas = Some(parse_gas_max_slot(&mut c, &name, &out.consts)?);
                         }
                         "construct" => {
                             if dep.construct.is_some() {
@@ -571,11 +614,24 @@ pub(super) fn parse_section_body(
                             }
                             dep.construct = Some(parse_construct_slot(&mut c, &name, &out.consts)?);
                         }
+                        // C9 wire-B (plan tasks 8/9): any other key is a brace
+                        // BINDING for the deployed unit — the same grammar the
+                        // lockscript instance map uses (`KEY: value`, value =
+                        // account name / integer / bool / address). Built-in
+                        // keys won by match order above (a binding cannot
+                        // shadow `src` / `by` / `gas_max` / `construct`);
+                        // binding names keep their spelling (no case rules:
+                        // `Src` is a binding, `src` is the built-in). Slot
+                        // matching happens at plan time — a name that hits no
+                        // slot of the unit is a directed error there.
                         other => {
-                            return Err(c.err(format!(
-                                "deploy '{name}': unknown map key '{other}' \
-                                 (src / by / gas / construct)"
-                            )));
+                            if dep.bindings.iter().any(|(n, _)| n == &other) {
+                                return Err(c.err(format!(
+                                    "deploy '{name}': binding '{other}' is overridden twice"
+                                )));
+                            }
+                            dep.bindings
+                                .push((other.to_string(), c.parse_instance_const()?));
                         }
                     }
                 }
@@ -611,7 +667,7 @@ pub(super) fn parse_section_body(
                 // --const). A written initial value stays the
                 // lowest-priority default: a same-name chain entry replaces
                 // it.
-                let crt = if !matches!(c.peek(), Some(Token::Keyword(KwTy::Assign))) {
+                let mut crt = if !matches!(c.peek(), Some(Token::Keyword(KwTy::Assign))) {
                     // No written value: the folded chain must carry the
                     // name — otherwise the contract const's directed
                     // all-sources-empty error names this const.
@@ -625,91 +681,74 @@ pub(super) fn parse_section_body(
                     const_override_rt(&name, over, &c, line)?
                 } else {
                     c.eat_keyword(KwTy::Assign)?;
-                    // REFACTOR-LIST §3.3: a bytes const may derive through `++`
-                    // at compile time (`const X = A ++ B`, operands = bytes
-                    // literals or earlier const names) — the §3.2.2 "RHS =
-                    // compile-time expression" principle landing, not a new
-                    // surface. The derived bytes then serve as a deploy map's
-                    // construct slot (the const-hoisting form).
-                    let first_tok = c.next().cloned();
-                    let lit = if matches!(c.peek(), Some(Token::Operator(OpTy::CAT))) {
-                        let first = first_tok
-                            .as_ref()
-                            .expect("a CAT operator always has a left operand");
-                        let mut acc = const_bytes_operand(first, &name, &out.consts, &c)?;
-                        while matches!(c.peek(), Some(Token::Operator(OpTy::CAT))) {
-                            c.next();
-                            let t = c.next().cloned().ok_or_else(|| {
-                                c.err(format!("const '{name}': '++' expects a right operand"))
-                            })?;
-                            acc.extend(const_bytes_operand(&t, &name, &out.consts, &c)?);
-                        }
-                        ConstRt {
-                            name: name.clone(),
-                            node: push_bytes(&acc)
-                                .map_err(|e| c.err(format!("const '{name}': {e}")))?,
-                            value: Value::Bytes(acc),
-                            line,
-                        }
-                    } else {
-                        match first_tok {
-                            Some(Token::Address(a)) => ConstRt {
-                                name: name.clone(),
-                                node: push_addr(a),
-                                value: Value::Address(a),
-                                line,
-                            },
-                            Some(Token::Bytes(b)) => ConstRt {
-                                name: name.clone(),
-                                node: push_bytes(&b)
-                                    .map_err(|e| c.err(format!("const '{name}': {e}")))?,
-                                value: Value::Bytes(b.clone()),
-                                line,
-                            },
-                            Some(Token::Integer(n)) => ConstRt {
-                                name: name.clone(),
-                                node: push_num(n),
-                                value: integer_value(n),
-                                line,
-                            },
-                            // PLAN §value (B2): bool literals join the section const
-                            // surface (`const FLAG: bool = true`).
-                            Some(Token::Keyword(KwTy::True | KwTy::False)) => {
-                                let b = matches!(first_tok, Some(Token::Keyword(KwTy::True)));
-                                ConstRt {
-                                    name: name.clone(),
-                                    node: vm::ir::push_inst(if b {
-                                        vm::Bytecode::PTRUE
-                                    } else {
-                                        vm::Bytecode::PFALSE
-                                    }),
-                                    value: Value::Bool(b),
-                                    line,
-                                }
-                            }
-                            other => {
-                                return Err(c.err(format!(
-                                    "const '{name}' expects a compile-time literal (address / \
-                                 bytes / integer / bool), got {}",
-                                    token_desc(&other)
-                                )));
-                            }
-                        }
+                    // C8 (plan §C8 task 4): the SAME definition-style constant
+                    // expression the contract const runs
+                    // (vm/src/lang/const_expr.rs) — integer arithmetic /
+                    // shift / bitwise ops over the shared C3 folder, type
+                    // suffixes, earlier const names, and the `++` bytes chain
+                    // (REFACTOR-LIST §3.3: the derived bytes then serve a
+                    // deploy map's construct slot, the const-hoisting form).
+                    // The expression is self-delimiting: precedence climbing
+                    // stops at any sibling token, so the next declaration
+                    // terminates it.
+                    let start = c.i;
+                    let toks: &[Token] = c.toks;
+                    let spans: &[TokenSpan] = c.spans;
+                    let spans_len = spans.len().saturating_sub(1);
+                    let line_at = move |off: usize| -> u32 {
+                        spans
+                            .get((start + off).min(spans_len))
+                            .map(|s| s.line)
+                            .unwrap_or(0)
                     };
+                    // Earlier section consts are the reference set (their
+                    // compile-time values substitute in — definition-site
+                    // references never become slots).
+                    let consts_lookup: Vec<(String, Box<dyn vm::ir::IRNode>)> = out
+                        .consts
+                        .iter()
+                        .map(|cst| (cst.name.clone(), dyn_clone::clone_box(cst.node.as_ref())))
+                        .collect();
+                    let (expr, consumed) =
+                        vm::lang::parse_const_expr(&toks[start..], &consts_lookup, |off, msg| {
+                            format!("line {}: {}", line_at(off), msg)
+                        })?;
+                    c.i = start + consumed;
+                    let mut lit = ConstRt {
+                        name: name.clone(),
+                        node: expr.node,
+                        value: expr.value,
+                        line,
+                    };
+                    // Validate the written default under its declared type before an
+                    // override can replace it (same law as contract consts in parse_top.rs).
+                    if let Some(ty) = explicit_ty {
+                        validate_section_const_ty(&name, &mut lit, ty, &c)?;
+                    }
                     // PLAN §value: levels 2–4 replace the written level-1 default.
                     match const_overrides.iter().find(|(n, _)| n == &name) {
-                        Some((_, over)) => const_override_rt(&name, over, &c, line)?,
+                        Some((_, over)) => {
+                            let over_rt = const_override_rt(&name, over, &c, line)?;
+                            if explicit_ty.is_none()
+                                && !vm::lang::is_const_same_cluster(
+                                    over_rt.value.ty(),
+                                    lit.value.ty(),
+                                )
+                            {
+                                return Err(c.err(format!(
+                                    "const '{name}': value (type '{}') does not fit the declared \
+                                     type {} (outside same-cluster domain)",
+                                    over_rt.value.ty().name(),
+                                    lit.value.ty().name()
+                                )));
+                            }
+                            over_rt
+                        }
                         None => lit,
                     }
                 };
                 if let Some(ty) = explicit_ty {
-                    let fits = value_fits_family(&crt.value, ty);
-                    if !fits {
-                        return Err(c.err(format!(
-                            "const '{name}': value does not fit the declared type {}",
-                            ty.name()
-                        )));
-                    }
+                    validate_section_const_ty(&name, &mut crt, ty, &c)?;
                 }
                 out.consts.push(crt);
                 out.decl_order.push(name);
@@ -802,6 +841,10 @@ pub(super) fn parse_section_body(
                     inline: f.is_inline,
                     params,
                     ret_ty: f.ret_ty,
+                    param_structs: f.param_structs.clone(),
+                    ret_struct: f.ret_struct.clone(),
+                    param_containers: f.param_containers.clone(),
+                    ret_container: f.ret_container.clone(),
                     body_tokens: f.tokens.clone(),
                     body_spans: f.spans.clone(),
                     line,
@@ -817,8 +860,8 @@ pub(super) fn parse_section_body(
                 {
                     return Err(c.err(
                         "expect_revert is no longer supported — submit in a test \
-                             root and assert the receipt (r[0] == false, r[1] = the \
-                             error text)",
+                             root and assert the receipt (r[\"ok\"] == false, \
+                             r[\"error\"] = the error text)",
                     ));
                 }
                 // T9 D7: the F8.3 Levenshtein "did you mean" suffix is
@@ -828,8 +871,8 @@ pub(super) fn parse_section_body(
                 // as the same unexpected-statement error).
                 return Err(c.err(format!(
                     "unexpected {} in test section (the declaration area is the closed \
-                     set account / define / include / deploy / const / lib / function; \
-                     world writes are the test.* hooks inside the roots)",
+                     set account / define / include / deploy / const / lib / struct / \
+                     function; world writes are the test.* hooks inside the roots)",
                     token_desc(&other)
                 )));
             }
@@ -871,6 +914,9 @@ pub(super) fn parse_section_body(
             }
         }
     };
+    for s in &out.structs {
+        claim("struct", &s.name, s.line)?;
+    }
     for (n, _, line) in &out.accounts {
         claim("account", n, *line)?;
     }
@@ -892,6 +938,78 @@ pub(super) fn parse_section_body(
     }
     for f in &out.functions {
         claim("function", &f.name, f.line)?;
+    }
+
+    // CHANGES C7 (the segment expansion pass): every function body expands
+    // its `macro` invocations ONCE, here — BEFORE compose.rs's role scan
+    // and every compile path run (macro-hidden `main.` / `test.` call
+    // points join the static scans; the test-domain compiles carry no
+    // macro table anymore — `compile_body_with_macros` keeps expansion for
+    // the contract domain). The reserved-name set is the WHOLE SECTION:
+    // every identifier the section carries (any body, macro body or
+    // declaration) blocks a hygiene rename, not just the expanding body's
+    // own names. Expansion runs even with an empty table so a stray
+    // `macro f(..)` invocation is the same directed error, one stage
+    // earlier.
+    //
+    // The assert rewrite stays with the compile entries (it runs on the
+    // EXPANDED bodies these now carry — `compile_call_body_unit_structs`
+    // / `compile_maincall_template` / `FuncRt::to_splice_fn` all rewrite):
+    // a macro-body assert inherits the invocation site's span through the
+    // expansion, so its `require <line>` reports the call site, and the
+    // driver's assert-line site collection keeps scanning the raw `assert`
+    // tokens (resolve.rs `collect_assert_lines`).
+    let mut reserved: Vec<String> = Vec::new();
+    for token in toks.iter() {
+        if let Some(name) = token.ident_text()
+            && !reserved.iter().any(|r| r == name)
+        {
+            reserved.push(name.to_string());
+        }
+    }
+    for m in &out.macros {
+        if !reserved.iter().any(|r| r == &m.name) {
+            reserved.push(m.name.clone());
+        }
+    }
+    for f in out.functions.iter_mut() {
+        let expand_err = |e: String| {
+            format!(
+                "{file_label}:{}: function '{}': macro expansion: {e}",
+                f.line, f.name
+            )
+        };
+        let (tokens, spans) = expand_macros_with_spans(
+            std::mem::take(&mut f.body_tokens),
+            &f.body_spans,
+            &out.macros,
+            &reserved,
+        )
+        .map_err(|e| expand_err(e.to_string()))?;
+        f.body_tokens = tokens;
+        f.body_spans = spans;
+    }
+
+    // CHANGES C7: the positional receipt subscript (`r[0]`, `r[1]`, …) is
+    // retired — receipts are maps now (keys ok / error / code /
+    // gas_compute / gas_resource / gas_storage; deploy receipts add
+    // `address`). A subscript on a receipt-carrying name is a directed
+    // compile error naming the map keys; `r["ok"]` is the successor
+    // spelling. A name is receipt-carrying when the same body binds it
+    // from `main.<name>(..)`, `test.submit(..)`, `test.deploy(..)` or
+    // `test.update(..)` (values these return ARE receipts; a helper
+    // parameter receiving a receipt stays outside this scan and answers
+    // with the runtime keyed-read error instead).
+    for f in &out.functions {
+        if let Some((name, line)) = first_receipt_subscript(&f.body_tokens, &f.body_spans) {
+            return Err(format!(
+                "{file_label}:{}: function '{}': receipt subscripts are retired — receipts \
+                 are maps now; read r[\"ok\"] / r[\"error\"] / r[\"code\"] / \
+                 r[\"gas_compute\"] / r[\"gas_resource\"] / r[\"gas_storage\"] (deploy \
+                 receipts add r[\"address\"]) instead of '{name}[<n>]'",
+                line, f.name
+            ));
+        }
     }
 
     // plan §domain-table: a segment that uses `main.` / `test.` MUST declare the
@@ -926,6 +1044,134 @@ pub(super) fn parse_section_body(
 // Value helpers (const parsing — natural widths, `push_num` law)
 // ---------------------------------------------------------------------------
 
+/// The first `<receipt-name>[<integer>]` subscript site in a function body
+/// (CHANGES C7): returns `(name, line)`. A name is receipt-carrying when the
+/// same body binds it from a receipt-producing call — `main.<name>(…)`,
+/// `test.submit(..)`, `test.deploy(..)`, `test.update(..)`. Purely
+/// token-level: the frontend compiles bodies before any result type is
+/// known, so this scan is the directed-retirement net (receipts are maps
+/// since C7), not a type check.
+fn first_receipt_subscript(tokens: &[Token], spans: &[TokenSpan]) -> Option<(String, u32)> {
+    const RECEIPT_HOOKS: [&str; 3] = ["deploy", "update", "submit"];
+    // The hook name after `test.` — `deploy` is a hard keyword (§7.3), the
+    // other two spell as identifiers; selector positions accept both.
+    let hook_name = |t: Option<&Token>| -> Option<String> {
+        match t? {
+            Token::Identifier(s) | Token::RawIdentifier(s) => Some(s.clone()),
+            Token::Keyword(KwTy::Deploy) => Some("deploy".to_string()),
+            _ => None,
+        }
+    };
+    let mut receipts: Vec<String> = Vec::new();
+    for i in 0..tokens.len() {
+        let mut j = i;
+        if matches!(
+            tokens[j],
+            Token::Keyword(KwTy::Var | KwTy::Let | KwTy::Const | KwTy::Bind)
+        ) {
+            j += 1;
+        }
+        let Some(name) = tokens.get(j).and_then(|t| t.ident_text()) else {
+            continue;
+        };
+        if !matches!(tokens.get(j + 1), Some(Token::Keyword(KwTy::Assign))) {
+            continue;
+        }
+        let rhs_ok = match (tokens.get(j + 2), tokens.get(j + 3)) {
+            (Some(Token::Identifier(h)), Some(Token::Keyword(KwTy::Dot))) if h == "main" => true,
+            (Some(Token::Identifier(h)), Some(Token::Keyword(KwTy::Dot))) if h == "test" => {
+                hook_name(tokens.get(j + 4))
+                    .is_some_and(|hook| RECEIPT_HOOKS.contains(&hook.as_str()))
+            }
+            _ => false,
+        };
+        if rhs_ok && !receipts.iter().any(|r| r == name) {
+            receipts.push(name.to_string());
+        }
+    }
+    if receipts.is_empty() {
+        return None;
+    }
+    for i in 0..tokens.len() {
+        if let Some(name) = tokens[i].ident_text()
+            && receipts.iter().any(|r| r == name)
+            && matches!(tokens.get(i + 1), Some(Token::Partition('[')))
+            && matches!(
+                tokens.get(i + 2),
+                Some(Token::Integer(_) | Token::IntegerWithSuffix(..))
+            )
+        {
+            let line = spans.get(i).map(|s| s.line).unwrap_or(0);
+            return Some((name.to_string(), line));
+        }
+    }
+    None
+}
+
+/// One struct FIELD type spelling (plan §8.6.5): a scalar/wire keyword, a
+/// value-form struct name (identifier-shaped; §7.3.1 raw escapes included),
+/// or the two-token reference form `ref <Name>`. The parse layer accepts
+/// the spellings generically; D-S7 field legality (no container / `ref` /
+/// tuple fields, no recursion) is M2-core resolution (TODO on
+/// [`super::SectionFieldTy`]).
+fn parse_struct_field_ty(
+    c: &mut Cursor<'_>,
+    struct_name: &str,
+    field_name: &str,
+) -> Result<super::SectionFieldTy, String> {
+    let what = format!("struct '{struct_name}' field '{field_name}'");
+    if matches!(c.peek(), Some(Token::Keyword(KwTy::Ref))) {
+        c.next();
+        let name = c
+            .peek()
+            .and_then(|t| t.ident_text())
+            .map(|s| s.to_string())
+            .ok_or_else(|| {
+                c.err(format!(
+                    "{what}: 'ref' expects a struct name, got {}",
+                    token_desc(&c.peek().cloned())
+                ))
+            })?;
+        c.next();
+        return Ok(super::SectionFieldTy::RefNamed(name));
+    }
+    match c.next().cloned() {
+        Some(Token::Keyword(k)) => match section_wire_ty(k) {
+            Some(ty) => Ok(super::SectionFieldTy::Scalar(ty)),
+            None => Err(c.err(format!(
+                "{what}: unsupported field type keyword '{}'",
+                keyword_text(&k)
+            ))),
+        },
+        Some(t) if t.ident_text().is_some() => Ok(super::SectionFieldTy::Named(
+            t.ident_text().unwrap().to_string(),
+        )),
+        other => Err(c.err(format!(
+            "{what} expects a type (scalar keyword, struct name, or 'ref' struct \
+             name), got {}",
+            token_desc(&other)
+        ))),
+    }
+}
+
+/// The wire type of a scalar type KEYWORD in a struct field position (the
+/// fixed scalar/wire set; `tuple`/`list`/`map` map to their wire forms and
+/// stay M2-core rejections under D-S7).
+fn section_wire_ty(k: KwTy) -> Option<ValueTy> {
+    match k {
+        KwTy::Bool => Some(ValueTy::Bool),
+        KwTy::U8 => Some(ValueTy::U8),
+        KwTy::U16 => Some(ValueTy::U16),
+        KwTy::U32 => Some(ValueTy::U32),
+        KwTy::U64 => Some(ValueTy::U64),
+        KwTy::U128 => Some(ValueTy::U128),
+        KwTy::Bytes => Some(ValueTy::Bytes),
+        KwTy::Address => Some(ValueTy::Address),
+        KwTy::Tuple | KwTy::List | KwTy::Map => Some(ValueTy::Compo),
+        _ => None,
+    }
+}
+
 /// The declared type of a section `const NAME: <ty> = ..` (PLAN §value, B2):
 /// the same fixed set the contract const accepts.
 fn section_const_ty(token: &Token) -> Option<ValueTy> {
@@ -945,22 +1191,45 @@ fn section_const_ty(token: &Token) -> Option<ValueTy> {
     }
 }
 
-/// The strict segment value-family table (B2's literal law; IMP-3 makes it
-/// uniform for chain-fed values): bool↔bool, integer↔integer, bytes↔bytes,
-/// address↔address. STRICTER than the contract const's generic cast law —
-/// a bool value on a `: u64` const is the directed family error here
-/// (the segment has no cross-family literal folding to keep consistent).
-fn value_fits_family(value: &Value, ty: ValueTy) -> bool {
-    match (value, ty) {
-        (Value::Bool(_), ValueTy::Bool) => true,
-        (
-            Value::U8(_) | Value::U16(_) | Value::U32(_) | Value::U64(_) | Value::U128(_),
-            ValueTy::U8 | ValueTy::U16 | ValueTy::U32 | ValueTy::U64 | ValueTy::U128,
-        ) => true,
-        (Value::Bytes(_), ValueTy::Bytes) => true,
-        (Value::Address(_), ValueTy::Address) => true,
-        _ => false,
+/// Plan §3.1 / §3.3 / D5 same-cluster + value-range validation for section
+/// `const` values (both source literals and overrides). Shares the single
+/// same-cluster predicate and range/address validator from
+/// `vm::lang::const_literal.rs` so debug-section consts and contract consts
+/// obey the exact same domain (`uint <-> uint` with overflow check,
+/// `Address <-> Bytes` with 21B/version check, `Bool <-> Bool`).
+/// For `uint <-> uint`, `crt.value` and `crt.node` retain natural widths (the
+/// segment's const table rides natural widths); for `Address <-> Bytes`, both
+/// `value` and `node` convert to the declared type.
+fn validate_section_const_ty(
+    name: &str,
+    crt: &mut ConstRt,
+    ty: ValueTy,
+    c: &Cursor<'_>,
+) -> Result<(), String> {
+    let actual = crt.value.ty();
+    if !vm::lang::is_const_same_cluster(actual, ty) {
+        return Err(c.err(format!(
+            "const '{name}': value (type '{}') does not fit the declared type {} \
+             (outside same-cluster domain)",
+            actual.name(),
+            ty.name()
+        )));
     }
+    vm::lang::check_const_value_same_cluster(&crt.value, ty)
+        .map_err(|e| c.err(format!("const '{name}': {e}")))?;
+    if matches!(
+        (actual, ty),
+        (ValueTy::Address, ValueTy::Bytes) | (ValueTy::Bytes, ValueTy::Address)
+    ) {
+        crt.value
+            .cast_param(ty)
+            .map_err(|e| c.err(format!("const '{name}': {}", e.1)))?;
+        let dummy = vm::ir::push_empty();
+        let node = std::mem::replace(&mut crt.node, dummy);
+        crt.node = vm::lang::cast_const_node_same_cluster(node, ty)
+            .map_err(|e| c.err(format!("const '{name}': {e}")))?;
+    }
+    Ok(())
 }
 
 /// IMP-3 (PLAN §value): one folded-chain entry converted into the segment's

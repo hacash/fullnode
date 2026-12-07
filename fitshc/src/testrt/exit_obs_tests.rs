@@ -29,7 +29,7 @@ use crate::testrt_front;
 use crate::txbuild;
 
 use super::backend::{codegen_nodes, run_root, value_ir_nodes};
-use super::dispatch::tuple_items;
+use super::dispatch::receipt_map_items;
 use super::fault::GuardConfig;
 
 use super::*;
@@ -80,8 +80,8 @@ debug obs {
     lib test = 254
     account alice = "obs-alice"
     account bob = "obs-bob"
-    deploy Inner = { by: alice, gas: 99 }
-    deploy Hooked = { by: alice, gas: 99 }
+    deploy Inner = { by: alice, gas_max: 99 }
+    deploy Hooked = { by: alice, gas_max: 99 }
 
     function direct_require(n: u64) {
         require 404, n > 100
@@ -109,13 +109,13 @@ debug obs {
     function driver() {
         test.by(alice); test.gas(99)
         var r = main.direct_require(0)
-        assert r[0] == false
+        assert r["ok"] == false
         var r2 = main.cross_throw(0)
-        assert r2[0] == false
+        assert r2["ok"] == false
         var r3 = main.cross_ok(0)
-        assert r3[0]
+        assert r3["ok"]
         var r4 = main.cross_hook_permit(2)
-        assert r4[0] == false
+        assert r4["ok"] == false
     }
 }
 "#;
@@ -342,7 +342,7 @@ fn precheck_failure_receipt(
 
 /// The trap face of a require value: `require 404` compiles to its natural
 /// width, so the structured value is `U16` while the legacy text parse (the
-/// old r[2]) rendered `U64` — the DSL `==` compares numerically, so both
+/// old text parse) rendered `U64` — the DSL `==` compares numerically, so both
 /// spellings are equivalent (plan §6 O4 differential).
 fn require_trap(trap: &vm::diag::TrapObservation, depth: u32, code: u16, n: u64) {
     assert_eq!(trap.kind, TrapKind::Require, "trap kind");
@@ -582,7 +582,7 @@ fn root_success_reads_nothing() {
     let rv = host
         .dispatch_main(&calc_func_sign("cross_ok"), Value::U64(0))
         .expect("control submit");
-    let items = tuple_items(&rv).expect("receipt tuple");
+    let items = receipt_map_items(&rv).expect("receipt map");
     assert_eq!(items[0], Value::Bool(true));
     assert!(
         host.take_root_exit_obs().is_none(),
@@ -604,12 +604,12 @@ fn history_pairs_the_observation_with_the_receipt_value() {
     let rv = host
         .dispatch_main(&calc_func_sign("direct_require"), Value::U64(0))
         .expect("dispatch");
-    let items = tuple_items(&rv).expect("receipt tuple");
+    let items = receipt_map_items(&rv).expect("receipt map");
     assert_eq!(items[0], Value::Bool(false));
     assert_eq!(
         items[2],
         Value::U16(404),
-        "r[2]: the structural feed (native trap width since O4)"
+        "code: the structural feed (native trap width since O4)"
     );
 
     let rec = host
@@ -621,8 +621,8 @@ fn history_pairs_the_observation_with_the_receipt_value() {
     let obs = rec.obs.as_ref().expect("the failed receipt's record");
     let trap = obs.trap.as_ref().expect("trap");
     require_trap(trap, 0, 150, 404);
-    // O4 note: r[2] moved to the structural feed in this commit — the
-    // six-tuple's third item is now the trap value at its native width
+    // O4 note: the code value moved to the structural feed in this commit —
+    // the map's `code` value is the trap value at its native width
     // (U16, was the text parse's U64). DSL-numeric equality unchanged;
     // pinned in fail_hooks.
 
@@ -630,7 +630,7 @@ fn history_pairs_the_observation_with_the_receipt_value() {
     let rv_ok = host
         .dispatch_main(&calc_func_sign("cross_ok"), Value::U64(0))
         .expect("dispatch");
-    let items_ok = tuple_items(&rv_ok).expect("receipt tuple");
+    let items_ok = receipt_map_items(&rv_ok).expect("receipt map");
     let rec_ok = host
         .receipt_history
         .iter()

@@ -12,6 +12,8 @@
 //! kernel manifests are written next to the contract. Nodes and consensus
 //! never build kernels — only this CLI does.
 
+pub mod burn_gates;
+pub mod burn_wire;
 pub mod callplan;
 pub mod deploy;
 pub mod driver;
@@ -43,6 +45,9 @@ pub mod testdata;
 
 #[cfg(test)]
 mod include_props_tests;
+
+#[cfg(test)]
+mod burn_wire_tests;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -96,6 +101,11 @@ pub struct BuildConfig {
     /// Rewrite `assert`/`abort` to `require <source line>`. Default follows
     /// flavor (on in debug, off in release) unless the CLI overrides it.
     pub assert_lines: bool,
+    /// CHANGES C4: runtime guard level (plan §2.4 — levels are policy).
+    /// `--guard-level <0-3|L0-L3>`; compiler default L2 (boundary
+    /// hardening). Recorded in build.json `flags.guard_level` and the test
+    /// lock header ("a flag that changes `.code` bytes must be recorded").
+    pub guard_level: vm::lang::syntax::GuardLevel,
     /// Size switch: compile `require <code>, cond` as `assert cond`.
     /// CLI `--require-as-assert` > fitsh.toml `[build] require_as_assert` > false.
     pub require_as_assert: bool,
@@ -105,6 +115,23 @@ pub struct BuildConfig {
     pub addr_overrides: Vec<(String, field::Address)>,
     /// Const name → fixed-length scalar overrides (`[const]`, lockscript instantiation).
     pub const_overrides: Vec<(String, vm::fitshc::ConstOverride)>,
+    /// C9 wire-B (plan task 8): TEMPLATE-compile switch. A value-less typed
+    /// const bakes its burn placeholder face instead of failing on the
+    /// missing override. Only the burn wiring's template passes arm this
+    /// (with `const_overrides` empty); every user-facing entry keeps it off,
+    /// so `fitshc build`'s "unbound value-less const is an error" behavior
+    /// is unchanged. The test-track compile cache keys this flag — a
+    /// template entry never serves a binding-carrying compile (the
+    /// CompileKey template/instance split).
+    pub placeholder_missing_consts: bool,
+    /// fsr/c9d review D3: the build lane's TEMPLATE pass arms this together
+    /// with `placeholder_missing_consts` — bare `library [<name>]` /
+    /// `inherit [<name>]` compile against their deterministic placeholder
+    /// addresses (the burn rewrites the slots from the binding chain), while
+    /// the flavor selection, the kernel scan and the tests-only file law
+    /// stay exactly the plain build's. Every other entry keeps it off: the
+    /// strict build still fails an unresolvable name at compile time.
+    pub sim_addrlist: bool,
     /// `[src] Name = path` — header / deploy lookup when the name is not the stem.
     pub src_map: BTreeMap<String, PathBuf>,
     /// `[header] paths` plus `--header-path`. Searched after `[src]`.
@@ -126,10 +153,13 @@ impl Default for BuildConfig {
             rustc_pin: None,
             header_check: false,
             assert_lines: false,
+            guard_level: vm::lang::syntax::GuardLevel::L2,
             require_as_assert: false,
             debug_flavor: false,
             addr_overrides: Vec::new(),
             const_overrides: Vec::new(),
+            placeholder_missing_consts: false,
+            sim_addrlist: false,
             src_map: BTreeMap::new(),
             header_paths: Vec::new(),
         }
@@ -364,6 +394,42 @@ pub fn compile_fitsh_with_calcs(
     )
 }
 
+/// C9 wire-A (plan task 2): [`compile_fitsh_with_calcs`] plus the flavor
+/// compile itself — the burn relocation sources ride
+/// `fc.burn_sources_debug` / `fc.burn_sources_release`, so the caller can
+/// build the relocation table for the exact artifact it ships
+/// (`vm::fitshc::compiler::build_burn_relocation` on the same pass's
+/// `ContractSto`). The five leading tuple elements are identical to
+/// [`compile_fitsh_with_calcs`].
+pub fn compile_fitsh_with_calcs_flavor(
+    source: &str,
+    fitsh_path: &Path,
+    cfg: &BuildConfig,
+) -> Result<
+    (
+        (
+            FitshCompileOutput,
+            Vec<KernelArtifact>,
+            Vec<String>,
+            Vec<(String, String)>,
+            vm::fitshc::TopLevelTests,
+        ),
+        Option<vm::fitshc::FlavorCompile>,
+    ),
+    String,
+> {
+    compile_fitsh_calcs_inner(source, fitsh_path, cfg, None).map(
+        |(out, fc, artifacts, warnings, func_sources)| {
+            let tests = match &fc {
+                Some(f) if cfg.debug_flavor => f.tests_debug.clone(),
+                Some(f) => f.tests_release.clone(),
+                None => Default::default(),
+            };
+            ((out, artifacts, warnings, func_sources, tests), fc)
+        },
+    )
+}
+
 /// T6 tests-mode compile: same kernel resolution, but the final pass runs
 /// through the T7 flavor entry — tests-only files are allowed, `library [<name>]`
 /// / `inherit [<name>]` without addresses compile against `addr_overrides`
@@ -386,6 +452,13 @@ pub struct TestsCompile {
     pub debug_only_funcs: Vec<(String, String)>,
     pub artifacts: Vec<KernelArtifact>,
     pub warnings: Vec<String>,
+    /// C9 wire-B (plan task 8): relocation sources of BOTH flavor passes —
+    /// the burn wiring builds the table for the exact artifact it ships
+    /// (the same flavor pick as `debug` / `release`), through
+    /// `vm::fitshc::compiler::build_burn_relocation` /
+    /// `build_lockscript_burn_plan`.
+    pub burn_debug: vm::fitshc::state::BurnSources,
+    pub burn_release: vm::fitshc::state::BurnSources,
 }
 
 pub fn compile_fitsh_tests_with_calcs(
@@ -405,6 +478,8 @@ pub fn compile_fitsh_tests_with_calcs(
                 release: out,
                 artifacts,
                 warnings,
+                burn_debug: fc.burn_sources_debug,
+                burn_release: fc.burn_sources_release,
             }
         },
     )
@@ -413,7 +488,7 @@ pub fn compile_fitsh_tests_with_calcs(
 /// `addr_overrides == Some(..)` selects the T6 tests entry (tests-only files
 /// allowed, sim addrlist, debug sections collected back); `None` keeps the
 /// plain strict compile of `fitshc build`.
-fn compile_fitsh_calcs_inner(
+pub(crate) fn compile_fitsh_calcs_inner(
     source: &str,
     fitsh_path: &Path,
     cfg: &BuildConfig,
@@ -575,6 +650,16 @@ fn compile_fitsh_calcs_inner(
                 // `// fitshc:` comment block (same schema as rust kernels);
                 // errors keep the function name for pointing at the source.
                 let meta = crate::meta::fitsh_body_meta(fitsh_path, source, &req.name)?;
+                // C3-R2: the kernel body's struct table, built from the same
+                // flavor-stripped stream the compiler sees, under the real
+                // D-S20 scope law (file table + the owning block's table).
+                // Mainline passed no struct table into the pre-lowering.
+                let kernel_structs = vm::fitshc::parse_top::kernel_struct_env_for_kernel(
+                    &scan_tokens,
+                    &req.name,
+                    cfg.guard_level,
+                )
+                .map_err(|e| e.to_string())?;
                 let bytes = vm::fitshc::compile_rv64im_body_kernel_at(
                     &req.name,
                     req.body.clone().unwrap_or_default(),
@@ -586,6 +671,7 @@ fn compile_fitsh_calcs_inner(
                     &meta,
                     cap,
                     Some(&fitsh_path.display().to_string()),
+                    &kernel_structs,
                 )
                 .map_err(|e| e.to_string())?;
                 let c = vm::fitshc::kernel::decode_container(&bytes).map_err(|e| e.to_string())?;
@@ -642,7 +728,7 @@ fn compile_fitsh_calcs_inner(
     }
     let bound: Vec<(String, field::Address)> = bound.into_iter().collect();
     let tests_mode = addr_overrides.is_some();
-    let fc = vm::fitshc::compile_with_rv64im_flavor_loaded(
+    let fc = vm::fitshc::compile_with_rv64im_flavor_loaded_template(
         Some(&fitsh_path.display().to_string()),
         source,
         vm::fitshc::LoadedCompile {
@@ -662,10 +748,18 @@ fn compile_fitsh_calcs_inner(
         &external_bodies,
         &external_headers,
         tests_mode,
+        // fsr/c9d review D3: the build lane's template pass opens ONLY the
+        // placeholder-address face (sim) — the tests-only file law, the
+        // flavor selection and the kernel scan stay the plain build's.
+        tests_mode || cfg.sim_addrlist,
         &bound,
         cfg.assert_lines,
+        cfg.guard_level,
         cfg.require_as_assert,
         &cfg.const_overrides,
+        // C9 wire-B (plan task 8): the template-compile switch rides the
+        // config; user-facing entries keep it off (the flag's doc).
+        cfg.placeholder_missing_consts,
     )
     .map_err(|e| e.to_string())?;
     let compile_warnings = fc.warnings.clone();
@@ -814,6 +908,7 @@ pub fn single_body_kernel(
     fitsh_path: &Path,
     source: &str,
     cap: &SpaceCap,
+    guard_level: vm::lang::syntax::GuardLevel,
 ) -> Result<(String, Vec<u8>), String> {
     let requests = vm::fitshc::collect_calc_requests(source).map_err(|e| e.to_string())?;
     let bodies: Vec<_> = requests.iter().filter(|r| r.body.is_some()).collect();
@@ -837,6 +932,15 @@ pub fn single_body_kernel(
     }
     let req = bodies[0];
     let meta = crate::meta::fitsh_body_meta(fitsh_path, source, &req.name)?;
+    // C3-R2: build the kernel struct table from the file's own tokens (this
+    // entry tokenizes locally — no LoadedSource scope), under the real D-S20
+    // scope law.
+    let (kernel_tokens, _) = vm::lang::Tokenizer::new(source.as_bytes())
+        .parse_with_spans()
+        .map_err(|e| e.to_string())?;
+    let kernel_structs =
+        vm::fitshc::parse_top::kernel_struct_env_for_kernel(&kernel_tokens, &req.name, guard_level)
+            .map_err(|e| e.to_string())?;
     let bytes = vm::fitshc::compile_rv64im_body_kernel_at(
         &req.name,
         req.body.clone().unwrap_or_default(),
@@ -848,6 +952,7 @@ pub fn single_body_kernel(
         &meta,
         cap,
         Some(&fitsh_path.display().to_string()),
+        &kernel_structs,
     )
     .map_err(|e| e.to_string())?;
     Ok((req.name.clone(), bytes))

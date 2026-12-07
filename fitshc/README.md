@@ -243,10 +243,16 @@ compiled bytes never depend on headers). Golden T7 C2: the whole feature is
 OPT-IN — `--header-check` enables it (default off); a wrong-name call builds
 and fails at runtime with the deterministic `CallNotExternal` error.
 
-Addresses do not belong in FitSH source. Bind inherit/library names in
-`fitsh.toml` `[addr]` or with `--addr Name=addr`. `fitshc build` fails if a
-name has no address. Tests still compile with placeholders and backfill from
-deploys; `[addr]` is only a fallback for names nobody deployed.
+Address slots (`library [L]` / `inherit [P]` entries) can be written inline
+in source as the slot's default: `library [SigLib: <contract address>]`,
+`inherit [Base: <contract address>]` — freely mixed with name-only entries.
+An inline address must be a contract-type address, and one address list must
+not bind the same address twice (an inline address and a name resolving to
+the same address collide too). Name-only entries are bound in `fitsh.toml`
+`[addr]` or with `--addr Name=addr`; an override binding the same name wins
+over the inline default. `fitshc build` fails if a name has no address (the
+error names the inline spelling). Tests still compile with placeholders and
+backfill from deploys; `[addr]` is only a fallback for names nobody deployed.
 
 `include "path"` is a compile-time splice (depth 0, or inside a
 `contract`/`lockscript` block). Included files drop a leading `pragma fitsh`.
@@ -269,52 +275,61 @@ the name. `[const]` overlays source consts (address or integer).
 Overlay scalars and map entries replace the base; list values (`entries`,
 `[test] files`) append unique items. CLI flags still win over both files.
 
-## Amount literals (`num:unit`)
+## Amount literals (`Nhac` / `h<N>`)
 
-`100:248` writes 100 HAC as an amount literal. The colon must hug on both
-sides (`100 : 248` is NOT an amount literal — see the collision rules
-below). The form is legal everywhere an expression or an amount slot
-appears: function bodies (hook calls included — `test.set_hac(bob,
-100:248)`) and `const` values. (GP-B1 T2 retired the test-section
-`balance … hac` / `balance … asset` declaration lines.)
+An amount literal is a decimal mantissa carrying a lowercase unit suffix
+or an exponent face. Unit spellings: `hac`/`mei` = exponent 248 (whole
+HAC; the two names share the exponent), `zhu` = 240, `shuo` = 232,
+`ai` = 224, `miao` = 216. The exponent face `h<N>` writes N (0–255)
+directly: `100hac` = `100mei` = `100h248` = 100 HAC, `1zhu` = `1h240` =
+1 zhu (`value:unit` = `value × 10^(unit−248)` HAC). Only lowercase is
+accepted, the mantissa must be a plain decimal integer (underscores
+allowed between digits, leading zeros fine), and nothing identifier-
+shaped may follow the unit or the exponent — `100HAC`, `1hacu8`,
+`1hac_x`, `1h240u8` are not amount literals (they answer the historical
+plain-number scan error).
+
+The literal IS a bytes literal: it compiles to the canonical
+`field::Amount` encoding — the same shape `unit_to_hac(unit, value)`
+produces (`unit`, `dist`, big-endian mantissa; trailing zeros
+canonicalized into the unit, zero as `0:0`) — with type `bytes`.
+`100hac` is `0xfa0101` and `1zhu` is `0xf00101`; an amount literal and
+the equal hex bytes literal compile byte-identically. There is no zhu
+integer conversion. Directed compile errors:
+
+- an exponent outside 0–255 (`1h256`) — directed error naming the
+  literal and the reason;
+- a mantissa beyond Amount's representable range (a >127-byte mantissa) —
+  directed error.
+
+The tight `value:unit` spelling (`100:248`) is retired: decimal digits
+followed by a hugging colon and more digits answer a directed compile
+error that names the new spellings (`100hac`, `100h248`).
 
 In the test runtime the amount slots (`test.set_hac` / `test.set_asset` /
-`test.fee` / `test.attach_transfer*`) take the desugared zhu integer
-directly — an integer in an amount slot counts zhu, the exact constructor
-`zhu_to_hac` wraps, so the literal spelling and the native call are
-value-identical (same setting-line text, same receipts). The read hooks
-keep returning lossless Amount bytes, so equality assertions wrap the
-read with `hac_to_zhu`: `assert hac_to_zhu(test.balance_hac(bob)) ==
-100:248`. Sat counters (`test.set_sat` / `test.balance_sat` /
-`test.attach_transfer_sat*`) are a plain sat-integer counter — a
-different scale than an amount slot — and stay bare integers.
+`test.fee` / `test.attach_transfer*`) take the literal's Amount bytes
+directly, or a bare unsigned integer counting zhu (the exact constructor
+`zhu_to_hac` wraps), so `test.set_hac(bob, 100hac)` and
+`test.set_hac(bob, 10000000000)` land value-identically (same
+setting-line text, same receipts). The read hooks keep returning lossless
+Amount bytes, so equality assertions wrap the read with `hac_to_zhu`:
+`assert hac_to_zhu(test.balance_hac(bob)) == 10000000000`. Sat counters
+(`test.set_sat` / `test.balance_sat` / `test.attach_transfer_sat*`) are a
+plain sat-integer counter — a different scale than an amount slot — and
+stay bare integers.
 
-There is no new runtime shape: the literal is compile-time desugared
-through the `field::Amount` authority into an exact zhu integer and lands
-as a plain `u64`/`u128` literal (`100:248` → `10000000000u64`,
-`18446744073709551616:240` → `…u128`). Two spellings of the same amount
-compile to byte-identical code. The unit is the fin exponent
-(`value:unit` = `value × 10^(unit−248)` HAC; 1 HAC = `1:248`, 1 zhu =
-`1:240`), and the zhu conversion must be exact:
+Colon rules (a tight digit-colon-digit is the retired amount spelling;
+every other colon keeps its old job):
 
-- illegal unit (`100:300`) — directed compile error naming the literal and
-  the reason;
-- sub-zhu precision (`1:239` = 0.1 zhu) — directed error, never a silent
-  truncation to 0;
-- a zhu value above `u128::MAX` — directed overflow error.
-
-Colon collision rules (tight colon after a plain decimal number is claimed
-by the amount literal; every other colon keeps its old job):
-
-- `100 : 248` (spaced) — plain `100`, then a path/annotation colon; in a
-  function body this is the historical `unsupported token ':'` error, in
-  declaration slots it stays the legacy spaced amount spelling.
+- `100 : 248` and `100: 248` (space after the digits) — plain `100`, then
+  a path/annotation colon; in map keys and ternaries this is exactly the
+  normal syntax.
 - `A::b` / `Lib:f()` / `n: u64` — identifier-led colons are unaffected.
 - ternary `x > 1 ? 100 : 248` — the separator is spaced (or half-spaced:
-  `? 100 :248` still parses as ternary); an intentional amount inside a
-  branch works (`? 1:240 : 5`).
-- `map { 1 : 2 }` — integer map keys must keep the colon spaced; the tight
-  `map { 1:2 }` is now the amount literal.
+  `? 100 :248` still parses as ternary); an amount face inside a branch
+  works (`? 1h240 : 5`).
+- `map { 1 : 2 }` and `map { 1: 2 }` — integer map keys keep the colon
+  spaced on the right; the tight `map { 1:2 }` hits the retirement error.
 
 ## Subcommands
 
@@ -336,9 +351,9 @@ fitshc test contract.test.fitsh [--state s.json] [--bless] [--locked] [--json]
 #   (--state prelude format: fitshc/schema/state.schema.json)
 
 # one function call in local simulation; `gas` is the same with gas buckets
-fitshc call contract.fitsh transfer --args 'bob, 100:248'
-fitshc gas contract.fitsh transfer --args 'bob, 100:248'
-#   ... [--state s.json] [--deploy Name=file] [--gas-max 0..=99] [--unbounded]
+fitshc call contract.fitsh transfer --args 'bob, 100hac'
+fitshc gas contract.fitsh transfer --args 'bob, 100hac'
+#   ... [--state s.json] [--deploy Name=path] [--gas-max 0..=99] [--unbounded]
 #   ... [--message 0x..] [--blob 0x..]
 
 # read-only gas-bucket aggregation over test lock files (never runs a test)
@@ -364,6 +379,49 @@ fitshc show contract.code --as abi
 # format a source (stable, comment-preserving; --check exits 1 when dirty)
 fitshc fmt contract.fitsh --check
 ```
+
+### The test-track `deploy` map and `--deploy`
+
+A debug section's prelude deploys with a map — `deploy Name = { src: …,
+by: …, gas_max: …, construct: … }` — keys in any order, each at most
+once; `{ }` is the all-defaults deploy. The slots:
+
+- `src` — the contract source (C6's three spellings, resolved against the
+  entry file's directory; relative subdirectories ride along):
+  - a **stem** (`src: "c"`) tries `c.fitsh` (compile from source), then
+    `c.code` (load the precompiled artifact);
+  - `src: "c.fitsh"` — that exact source file, compiled;
+  - `src: "c.code"` — that exact artifact, loaded without a transaction.
+  Any other extension is a directed error (write the stem so the
+  `.fitsh`/`.code` resolution can apply); when nothing is found the
+  error lists every path searched. The bare-name fallbacks (a same-file
+  contract block, the fitsh.toml `[src]` table, the sibling
+  `<Name>.fitsh`/`<Name>.code`) apply only when `src` is absent.
+- `by` — the deployer account name.
+- `gas_max` — the transaction gas ceiling: an integer literal of any
+  width, or a `const` name holding one. The 1-byte wire field fails at
+  tx encode time (a deterministic RUNTIME gas error) when out of range.
+  (C6 renamed the key from `gas` — the bare `gas` spelling is a directed
+  error pointing at `gas_max`.)
+- `construct` — bytes literal, or a bytes `const` name.
+
+Any OTHER key is a brace **binding** for the deployed unit (C9: the same
+`KEY: value` grammar the lockscript instance map uses — an account name,
+an integer, `true`/`false`, or an address). Bindings ride the burn
+priority chain (braces > the run's CLI/state/toml layers > the source
+defaults): when every binding hits a burnable slot of the unit the
+artifact is the compiled template with the values burned in — byte for
+byte identical to a full recompile with the same bindings; anything the
+slots decline (unknown name, non-burnable slot, out-of-range value) falls
+back to a full recompile with a warning. A brace name with no slot in the
+unit is a directed error; a precompiled `.code` source takes no bindings.
+The built-in keys above always win — a binding cannot shadow `src` / `by`
+/ `gas_max` / `construct`.
+
+`fitshc call` / `fitshc gas` take extra deploys as `--deploy Name=path`
+and apply the SAME law: `path` is a stem (tries `path.fitsh`, then
+`path.code`), an exact `.fitsh` source, or an exact `.code` artifact —
+the retired "exact path exists wins, any extension" spelling is gone.
 
 Flags:
 
@@ -434,9 +492,9 @@ machine-readably.
 `fitshc fmt <file.fitsh|file.fi>` rebuilds the source from a
 comment-preserving token scan: spacing follows the signature renderer —
 `,` `)` `]` `:` `.` `::` attach left; `.` `::` also glue right (`a.b`,
-`Lib::f`) and `:` glues right only between plain decimal numbers
-(`100:248` amount:asset — annotation colons like `n: u64` keep their
-space); `(` `[` hug word-ish tokens and nest after an opening bracket
+`Lib::f`); colons keep one space on the right (annotation colons like
+`n: u64`; the amount literal is a single word face — `100hac` — so there
+is no digit-colon rule); `(` `[` hug word-ish tokens and nest after an opening bracket
 (`signers([a])`, `((x))`), except that `[` keeps its space after the
 `inherit` / `library` keywords (`inherit [A, B]`); the unary prefix `!`
 glues right (`!r[0]`); other operators keep one space on each side.

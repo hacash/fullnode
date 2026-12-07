@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use field::{Address, Amount};
-use vm::fitshc::call_body::compile_call_body_unit_with_macros;
+use vm::fitshc::call_body::compile_call_body_unit_structs;
 use vm::ir::push_addr;
 use vm::lang::SpliceFn;
 use vm::{IRNode, Value, calc_func_sign};
@@ -44,6 +44,8 @@ pub(super) fn prepare_prelude(
     entry_contracts: &[String],
     assert_lines: bool,
     require_as_assert: bool,
+    // CHANGES C4 / C7: the run's guard level (deploys plan at it too).
+    guard_level: vm::lang::syntax::GuardLevel,
     // PLAN §value levels 3+4: CLI --addr / merged const chain (see
     // prepare_file_in_flavor — the layers are folded by the caller).
     addr_cli: BTreeMap<String, Address>,
@@ -56,6 +58,7 @@ pub(super) fn prepare_prelude(
         debug_mode,
         assert_lines,
         require_as_assert,
+        guard_level,
         Overlay::Debug,
         false,
         addr_cli,
@@ -80,6 +83,9 @@ fn prepare_section(
     // assert/abort source-line receipts (`--assert-lines`).
     assert_lines: bool,
     require_as_assert: bool,
+    // CHANGES C4 / C7: the run's guard level — rides the section so the
+    // runtime `test.deploy` / `test.update` compiles match the run.
+    guard_level: vm::lang::syntax::GuardLevel,
     // PLAN §value levels 3+4 (folded by the caller).
     addr_cli: BTreeMap<String, Address>,
     const_overrides: Vec<(String, vm::fitshc::ConstOverride)>,
@@ -96,6 +102,7 @@ fn prepare_section(
         entry_contracts,
         assert_lines,
         require_as_assert,
+        guard_level,
         addr_cli,
         const_overrides.clone(),
     )?;
@@ -305,9 +312,27 @@ fn prepare_section(
         // main-call unit is the natural `no lib binding` compile error.
         let (libs, contracts) = maincall_libs(&names, &own)
             .map_err(|e| blind_use_hint(with_prefix(&file, e), world_names))?;
-        let codes =
-            compile_maincall_template(f, &libs, &consts, &file, maincall_unit.clone(), &rt.macros)
-                .map_err(|e| blind_use_hint(with_prefix(&file, e), world_names))?;
+        // M2-core: the section's struct table rides this template's compile
+        // state (schemas + this signature's L1 shapes).
+        let structs = rt
+            .struct_env_for(
+                &f.param_structs,
+                &f.ret_struct,
+                &f.param_containers,
+                &f.ret_container,
+            )
+            .map_err(|e| blind_use_hint(with_prefix(&file, e), world_names))?;
+        let codes = compile_maincall_template(
+            f,
+            &libs,
+            &consts,
+            &file,
+            maincall_unit.clone(),
+            // C7: no macro table — the segment's macros expanded at parse
+            // (the role scan above saw the expanded bodies).
+            &structs,
+        )
+        .map_err(|e| blind_use_hint(with_prefix(&file, e), world_names))?;
         maincalls.insert(
             f.name.clone(),
             MaincallTemplate {
@@ -331,14 +356,31 @@ fn prepare_section(
         // slot bindings (declared by the segment's lib rows); link and
         // account rows stay address values.
         let libs = root_libs(&rt);
-        let codes = compile_call_body_unit_with_macros(
+        // M2-core: the section's struct table rides this root's compile
+        // state (schemas + this signature's L1 shapes).
+        let structs = rt
+            .struct_env_for(
+                &f.param_structs,
+                &f.ret_struct,
+                &f.param_containers,
+                &f.ret_container,
+            )
+            .map_err(|e| {
+                blind_use_hint(
+                    format!("{file}:{}: test '{}': {e}", f.line, f.name),
+                    world_names,
+                )
+            })?;
+        let codes = compile_call_body_unit_structs(
             &f.body_tokens,
             &f.body_spans,
             &libs,
             &consts,
             Some(&file),
             unit,
-            &rt.macros,
+            // C7: no macro table — the segment's macros expanded at parse,
+            // before the role scan; the compile path stays table-free.
+            &structs,
         )
         .map_err(|e| {
             blind_use_hint(
@@ -514,9 +556,13 @@ fn prepare_section(
         roots: prepared_roots,
         default_by,
         lints,
+        // G-13: the section's struct-schema advisories (test-track warning
+        // parity with the build path — see SectionRt::struct_warnings).
+        warnings: rt.struct_warnings(),
         entry_contracts: entry_contracts.to_vec(),
         assert_lines,
         require_as_assert,
+        guard_level,
         lockscripts,
         kernel_ids: ctx.kernel_ids.into_iter().collect(),
         const_overrides,
@@ -552,13 +598,16 @@ struct SectionOrigin {
 /// caller's own — the entry file compiles exactly once
 /// (`compile_fitsh_tests_cached`). PLAN §value (B2): `const_overrides` rides
 /// too — it is part of the memoization key, so the caller MUST pass the
-/// same folded chain or the entry file would compile twice.
+/// same folded chain or the entry file would compile twice. CHANGES C4/C7:
+/// `guard_level` rides the same way (it is part of the compile memoization
+/// key).
 fn collect_sections(
     path: &Path,
     seen_sections: &mut BTreeSet<String>,
     out: &mut Vec<SectionOrigin>,
     assert_lines: bool,
     require_as_assert: bool,
+    guard_level: vm::lang::syntax::GuardLevel,
     const_overrides: Vec<(String, vm::fitshc::ConstOverride)>,
     overlay: Overlay,
 ) -> Result<(), String> {
@@ -569,6 +618,7 @@ fn collect_sections(
         false,
         assert_lines,
         require_as_assert,
+        guard_level,
         const_overrides,
     )?;
     let tc = crate::testrt::compile_fitsh_tests_cached(&source, path, &cfg, &[])
@@ -605,6 +655,9 @@ pub fn prepare_file(entry: &Path, state_text: &str) -> Result<PreparedFile, Stri
         false,
         false,
         false,
+        // CHANGES C4 / C7: the legacy face keeps the compiler default L2
+        // (`fitshc test` resolves the run's level at the CLI layer).
+        vm::lang::syntax::GuardLevel::L2,
         &RunOverrides::default(),
     )
 }
@@ -620,6 +673,13 @@ pub fn prepare_file(entry: &Path, state_text: &str) -> Result<PreparedFile, Stri
 /// the contract assert/abort source-line receipts switch. Contract artifacts
 /// are byte-identical when it is false (the default).
 ///
+/// CHANGES C4 / C7: `guard_level` is the run's guard level — every compile
+/// the track does (entry file, deployed sources, runtime `test.deploy`)
+/// compiles at it and the lock header pins the same value. `fitshc test`
+/// resolves it (CLI `--guard-level` > fitsh.toml `[test] guard_level` >
+/// compiler default L2); `prepare_file` (the legacy face) and `call`/`gas`
+/// keep the default L2.
+///
 /// PLAN §value: `cli` is the level-4 override layer (`--addr` / `--const`);
 /// the effective const chain folds low → high here:
 /// layered fitsh.toml (2) < state.json `addr` contract entries + `const`
@@ -631,6 +691,7 @@ pub fn prepare_file_in_flavor(
     debug_mode: bool,
     assert_lines: bool,
     require_as_assert: bool,
+    guard_level: vm::lang::syntax::GuardLevel,
     cli: &RunOverrides,
 ) -> Result<PreparedFile, String> {
     let file = entry.display().to_string();
@@ -655,10 +716,21 @@ pub fn prepare_file_in_flavor(
         debug_mode,
         assert_lines,
         require_as_assert,
+        guard_level,
         const_overrides.clone(),
     )?;
     let tc = crate::testrt::compile_fitsh_tests_cached(&entry_source, entry, &cfg, &[])
         .map_err(|e| with_prefix(&file, e))?;
+    // G-13 (CHANGES: test-track warning parity with the build path): the
+    // entry compile's advisory warnings (struct-schema advisories included
+    // — the varlen fixed-head-over-envelope note rides ParseState::warnings
+    // since C1) used to die here: TestsCompile carried them, nothing read
+    // them. Present them as `Warning:` lines, the build path's exact line
+    // shape. stderr keeps `--json` stdout report-only; advisory-only — no
+    // lock format or bytecode change.
+    for w in &tc.warnings {
+        eprintln!("Warning: {w}");
+    }
     // Lock-header `kernels` (GP-B1 T8 ②): the ENTRY file's compiled kernel
     // artifacts PLUS every deployed contract's kernel image ids — collected
     // per section in `compile_with_backfill` (prelude deploys included),
@@ -693,6 +765,7 @@ pub fn prepare_file_in_flavor(
         &mut section_origins,
         assert_lines,
         require_as_assert,
+        guard_level,
         const_overrides.clone(),
         Overlay::Debug,
     )?;
@@ -714,6 +787,7 @@ pub fn prepare_file_in_flavor(
             &entry_contracts,
             assert_lines,
             require_as_assert,
+            guard_level,
             addr_cli.clone(),
             const_overrides.clone(),
         )
@@ -723,6 +797,11 @@ pub fn prepare_file_in_flavor(
                 "[testrt-lint] {}::{}: {}",
                 prepared.section, lint.root, lint.message
             );
+        }
+        // G-13: this section's struct-schema advisories (`Warning:` lines,
+        // the build path's shape — stderr for the same --json stdout purity).
+        for w in &prepared.warnings {
+            eprintln!("Warning: {w}");
         }
         kernel_set.extend(prepared.kernel_ids.iter().cloned());
         sections.push(prepared);
@@ -873,7 +952,16 @@ pub fn prepare_call_prelude(
         state_const_layer(&state),
         cli.consts.clone(),
     ]);
-    let cfg = test_cfg(&toml, false, false, false, const_overrides.clone())?;
+    let cfg = test_cfg(
+        &toml,
+        false,
+        false,
+        false,
+        // CHANGES C4 / C7: call/gas carries no level flag — the compiler
+        // default L2 (the test track resolves its own at the CLI layer).
+        vm::lang::syntax::GuardLevel::L2,
+        const_overrides.clone(),
+    )?;
     let tc = crate::testrt::compile_fitsh_tests_cached(&source, entry, &cfg, &[])
         .map_err(|e| with_prefix(&file, e))?;
     let tests = &tc.tests_release;
@@ -886,6 +974,7 @@ pub fn prepare_call_prelude(
         false, // release artifacts
         false, // no assert-line receipts on call/gas
         false,
+        vm::lang::syntax::GuardLevel::L2,
         Overlay::Release,
         true, // cross-section duplicate deploys reuse the first plan
         cli.addrs.clone(),
@@ -901,6 +990,7 @@ pub fn prepare_call_prelude(
         &mut section_origins,
         false,
         false,
+        vm::lang::syntax::GuardLevel::L2,
         // IMP-3: a clone — the folded chain also threads into
         // `parse_section_body` for every section below (value-less segment
         // consts ride the same feed the test path uses).
@@ -955,6 +1045,9 @@ pub fn prepare_call_prelude(
                 by: None,
                 gas: None,
                 construct: None,
+                // Wire-B: the CLI --deploy extras carry no brace bindings
+                // (mechanical field init — see c9.md wire-B cross-list note).
+                bindings: Vec::new(),
                 line: 0,
             };
             let base = ctx.plan_sink.len();
@@ -984,6 +1077,9 @@ pub fn prepare_call_prelude(
             by: None,
             gas: None,
             construct: None,
+            // Wire-B: the entry deploy plans with no brace bindings
+            // (mechanical field init — see c9.md wire-B cross-list note).
+            bindings: Vec::new(),
             line: 0,
         };
         ctx.plan_explicit(&spec)?;

@@ -891,7 +891,8 @@ impl SimChain {
         self.disk.try_write(&delta.state)
     }
 
-    /// `balance <name> hac = <amount>`: overwrite the HAC subfield, keep sat/diamonds/assets.
+    /// The `test.set_hac(who, amount)` primitive: overwrite the HAC subfield,
+    /// keep sat/diamonds/assets.
     pub fn set_balance_hac(&mut self, addr: &Address, hac: Amount) -> Rerr {
         self.mutate_balance(addr, |balance| {
             balance.hacash = hac;
@@ -899,7 +900,8 @@ impl SimChain {
         })
     }
 
-    /// `balance <name> sat = <value>`: overwrite the satoshi subfield, keep the rest.
+    /// The `test.set_sat(who, value)` primitive: overwrite the satoshi
+    /// subfield, keep the rest.
     pub fn set_balance_sat(&mut self, addr: &Address, sat: u64) -> Rerr {
         self.mutate_balance(addr, |balance| {
             balance.satoshi = field::SatoshiAuto::from_satoshi(&field::Satoshi::from(sat))?;

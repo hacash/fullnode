@@ -43,7 +43,37 @@ pub(super) fn cmd_build(args: &[String]) -> Result<(), String> {
         let mut header_paths = fcfg.header_paths.clone();
         header_paths.extend(common.header_paths.iter().cloned());
         let strict = common.strict || fcfg.toolchain_strict.unwrap_or(false);
+        // fsr/c9d review D1(b): the unified binding table. Address values
+        // riding the const chain bind address slots through the value road,
+        // BELOW the [addr]/--addr layers (the wire law: chain_addrs >
+        // chain-value-road). The combined table is both the burn's address
+        // road AND the fallback/plain pass's compile-time resolution, so the
+        // two roads agree byte for byte.
+        let const_chain: Vec<(String, vm::fitshc::ConstOverride)> = {
+            let mut merged: BTreeMap<String, vm::fitshc::ConstOverride> =
+                fitshcfg::const_scalar_overrides(&fcfg)?
+                    .into_iter()
+                    .collect();
+            merged.extend(common.consts.clone());
+            merged.into_iter().collect()
+        };
+        let chain_addrs: Vec<(String, field::Address)> = {
+            let mut merged: BTreeMap<String, field::Address> = BTreeMap::new();
+            for (n, v) in &const_chain {
+                if let vm::fitshc::ConstOverride::Address(a) = v {
+                    merged.insert(n.clone(), *a);
+                }
+            }
+            for (n, a) in fitshcfg::merge_addrs(common.addrs.clone(), &fcfg.addr) {
+                merged.insert(n, a);
+            }
+            merged.into_iter().collect()
+        };
         let cfg = BuildConfig {
+            // Wire-B M6 arms the burn path (template compile + record) — the
+            // plain build keeps the flag off until then.
+            placeholder_missing_consts: false,
+            sim_addrlist: false,
             overrides: common.overrides.clone(),
             // T8 [body]: toml entries fill in, CLI `--body` wins by name.
             body_overrides: fitshcfg::merge_bodies(common.body_overrides.clone(), &fcfg.body),
@@ -57,24 +87,306 @@ pub(super) fn cmd_build(args: &[String]) -> Result<(), String> {
             rustc_pin: fcfg.rustc.clone(),
             header_check: common.header_check,
             assert_lines,
+            guard_level: common
+                .guard_level
+                .unwrap_or(vm::lang::syntax::GuardLevel::L2),
             require_as_assert,
             debug_flavor,
-            addr_overrides: fitshcfg::merge_addrs(common.addrs.clone(), &fcfg.addr),
+            addr_overrides: chain_addrs.clone(),
             // PLAN §value: [const] is the lower layer; CLI `--const` wins by name.
-            const_overrides: {
-                let mut merged: BTreeMap<String, vm::fitshc::ConstOverride> =
-                    fitshcfg::const_scalar_overrides(&fcfg)?
-                        .into_iter()
-                        .collect();
-                merged.extend(common.consts.clone());
-                merged.into_iter().collect()
-            },
+            const_overrides: const_chain,
             src_map: fcfg.src.clone(),
             header_paths,
         };
 
-        let ((_, _, _), artifacts, warnings, func_sources, tests) =
-            compile_fitsh_with_calcs(&source, Path::new(&file_path), &cfg)?;
+        // C9 wire-B (plan tasks 8/10) + fsr/c9d review D3(c): bindings
+        // present → the burn law first. The template compile (empty chains,
+        // placeholder consts, PLACEHOLDER addresses — the sim_addrlist face,
+        // the same template `fitshc burn` compiles) builds the relocation
+        // table; the ONE burn law applies BOTH roads of the unified table
+        // (values + addresses through `burn_contract_bindings`, so the
+        // record renders the full resolved face and the template hash
+        // matches the burn command's lane for byte-equal template faces).
+        // With no bindings the plain compile below is byte-identical to the
+        // pre-wire-B behavior (zero drift).
+        let chain = cfg.const_overrides.clone();
+        let mut burned: Option<ContractSto> = None;
+        // C1 (fsr/c9d): the lockscript lane's burned artifact + its template
+        // plan face (build.json's plan section describes the template).
+        let mut burned_script: Option<vm::fitshc::CompiledLockscript> = None;
+        let mut burn_plan_json: Option<Value> = None;
+        let mut burn_record: Option<fitshc::burn_wire::BurnRecord> = None;
+        let mut burn_rel_json: Option<Value> = None;
+        let mut template_compile: Option<(
+            (
+                vm::fitshc::compiler::FitshCompileOutput,
+                Vec<fitshc::KernelArtifact>,
+                Vec<String>,
+                Vec<(String, String)>,
+                vm::fitshc::TopLevelTests,
+            ),
+            Option<vm::fitshc::FlavorCompile>,
+        )> = None;
+        if !chain.is_empty() {
+            let mut cfg_t = cfg.clone();
+            cfg_t.const_overrides = Vec::new();
+            // D3(c): the template face carries PLACEHOLDER addresses for
+            // name-only slots — the burn rewrites them from `chain_addrs`;
+            // the strict compile-time resolution stays on the fallback/plain
+            // pass (its `cfg.addr_overrides` is the same unified table).
+            cfg_t.addr_overrides = Vec::new();
+            cfg_t.placeholder_missing_consts = true;
+            cfg_t.sim_addrlist = true;
+            let t =
+                fitshc::compile_fitsh_with_calcs_flavor(&source, Path::new(&file_path), &cfg_t)?;
+            let ((_, _, _, _, tests_t), fc_t) = &t;
+            let principal_t = select_unit(tests_t, target.unit.as_deref())?;
+            let fc = fc_t
+                .as_ref()
+                .expect("build mode carries the flavor compile");
+            let bs = if debug_flavor {
+                &fc.burn_sources_debug
+            } else {
+                &fc.burn_sources_release
+            };
+            if !principal_t.is_lockscript() {
+                let contract_name = principal_t.name().to_string();
+                let sto_t = tests_t
+                    .contracts
+                    .iter()
+                    .find(|(n, _)| n == &contract_name)
+                    .map(|(_, c)| c.clone())
+                    .ok_or_else(|| format!("contract '{contract_name}' missing after compile"))?
+                    .into_sto();
+                // The unbound-placeholder gate (task 12's build law): a
+                // value-less const no binding covers falls back to the real
+                // compile, which answers the directed error. D5:
+                // --require-burn refuses the fallback outright.
+                let unbound_placeholder = bs
+                    .placeholder_consts
+                    .iter()
+                    .any(|n| !chain.iter().any(|(bn, _)| bn == n));
+                if common.require_burn && unbound_placeholder {
+                    return Err(format!(
+                        "unit '{contract_name}': --require-burn: value-less const(s) \
+                         carry no binding — the recompile fallback is refused, no \
+                         artifact served"
+                    ));
+                }
+                if !unbound_placeholder {
+                    let rel_t = fitshc::burn_wire::build_burn_relocation(
+                        &contract_name,
+                        &sto_t,
+                        bs,
+                        &bs.unclaimed,
+                    )
+                    .map_err(|e| format!("burn relocation table: {e}"))?;
+                    let value_slot_names: Vec<String> =
+                        rel_t.slots.iter().map(|s| s.name.clone()).collect();
+                    let addr_slot_names: Vec<String> = rel_t
+                        .template
+                        .addrs
+                        .iter()
+                        .map(|a| a.name.clone())
+                        .collect::<Vec<_>>();
+                    // The unified unbound-address-slot gate (fsr/c9d, task
+                    // 12's build law through D3(c)): the template's bare
+                    // names sit on placeholders, so a name-only slot the
+                    // chain cannot cover (address road OR the D1(b) Address
+                    // values) refuses here — no placeholder instance ships.
+                    let unbound_slots = fitshc::burn_wire::unbound_addr_slot_names(
+                        rel_t
+                            .template
+                            .addrs
+                            .iter()
+                            .map(|a| (a.name.as_str(), a.default_addr.is_none())),
+                        &chain_addrs,
+                        &chain,
+                    );
+                    if !unbound_slots.is_empty() {
+                        return Err(fitshc::burn_wire::unbound_addr_slot_error(
+                            &contract_name,
+                            &unbound_slots,
+                        ));
+                    }
+                    super::burn::warn_unmatched(
+                        &chain,
+                        &chain_addrs,
+                        &value_slot_names,
+                        &addr_slot_names,
+                        &contract_name,
+                    );
+                    let mut scratch = std::collections::BTreeSet::new();
+                    // D3(c): BOTH roads of the unified table go through the
+                    // burn body — the value chain AND the address chain (the
+                    // template's placeholder slots rewrite to the resolved
+                    // addresses; the fallback/plain pass resolves the same
+                    // table at compile time, so the differential holds).
+                    match fitshc::burn_wire::burn_contract_bindings(
+                        &contract_name,
+                        &sto_t,
+                        &rel_t,
+                        &[],
+                        &[],
+                        &chain,
+                        &chain_addrs,
+                        &mut scratch,
+                    ) {
+                        fitshc::burn_wire::BurnOutcome::Burned { artifact, record } => {
+                            burned = Some(artifact);
+                            burn_record = record;
+                            // build.json's burn_relocation section describes
+                            // the TEMPLATE (the table every burn starts from).
+                            burn_rel_json = Some(fitshc::burn_wire::burn_relocation_json(&rel_t));
+                            // C9 wire-C: the shipped kernels/artifacts/tests
+                            // material come from THIS template pass (the
+                            // burned artifact is the burned template) — the
+                            // wire-B face declared the hand-off but never
+                            // assigned it, so any burning build panicked at
+                            // the take() below; the first real caller is this
+                            // lane's address-slot bin test.
+                            template_compile = Some(t);
+                        }
+                        fitshc::burn_wire::BurnOutcome::Invalid { reason } => {
+                            return Err(format!("unit '{contract_name}': {reason}"));
+                        }
+                        fitshc::burn_wire::BurnOutcome::Recompile { reason, record } => {
+                            // fsr/c9d review D5: --require-burn refuses the
+                            // fallback — no artifact is served from a
+                            // recompile.
+                            if common.require_burn {
+                                return Err(format!(
+                                    "unit '{contract_name}': --require-burn: the \
+                                     bindings did not burn ({reason}) — no artifact \
+                                     served"
+                                ));
+                            }
+                            eprintln!(
+                                "fitshc: warning: unit '{contract_name}': the bindings did \
+                                 not burn — serving a full recompile ({reason})"
+                            );
+                            burn_record = Some(record);
+                        }
+                    }
+                }
+            } else {
+                // C1 (fsr/c9d): the build lane burns LOCKSCRIPTS too — the
+                // same law the contract lane runs, one burn infrastructure.
+                // D3(c): the address road rides the burn body here too — the
+                // template's placeholder lib slots rewrite from
+                // `chain_addrs` (the same unified table the fallback/plain
+                // pass resolves at compile time).
+                let script_t = tests_t
+                    .lockscripts
+                    .iter()
+                    .find(|s| s.name == principal_t.name())
+                    .ok_or_else(|| {
+                        format!("lockscript '{}' missing after compile", principal_t.name())
+                    })?;
+                let unbound_placeholder = bs
+                    .placeholder_consts
+                    .iter()
+                    .any(|n| !chain.iter().any(|(bn, _)| bn == n));
+                if common.require_burn && unbound_placeholder {
+                    return Err(format!(
+                        "unit '{}': --require-burn: value-less const(s) carry no \
+                         binding — the recompile fallback is refused, no artifact \
+                         served",
+                        principal_t.name()
+                    ));
+                }
+                if !unbound_placeholder {
+                    let plan_t = fitshc::burn_wire::build_lockscript_burn_plan(script_t, bs)
+                        .map_err(|e| format!("burn relocation table: {e}"))?;
+                    let value_slot_names: Vec<String> =
+                        plan_t.consts.iter().map(|c| c.name.clone()).collect();
+                    let addr_slot_names: Vec<String> =
+                        plan_t.lib_slots.iter().map(|s| s.name.clone()).collect();
+                    // The unified unbound-address-slot gate, lockscript face
+                    // (the same law the burn command runs over the plan's
+                    // lib slots).
+                    let unbound_slots = fitshc::burn_wire::unbound_addr_slot_names(
+                        plan_t
+                            .lib_slots
+                            .iter()
+                            .map(|s| (s.name.as_str(), s.default_addr.is_none())),
+                        &chain_addrs,
+                        &chain,
+                    );
+                    if !unbound_slots.is_empty() {
+                        return Err(fitshc::burn_wire::unbound_addr_slot_error(
+                            &principal_t.name(),
+                            &unbound_slots,
+                        ));
+                    }
+                    super::burn::warn_unmatched(
+                        &chain,
+                        &chain_addrs,
+                        &value_slot_names,
+                        &addr_slot_names,
+                        &principal_t.name(),
+                    );
+                    let mut scratch = std::collections::BTreeSet::new();
+                    match fitshc::burn_wire::burn_lockscript_bindings(
+                        &principal_t.name().to_string(),
+                        script_t,
+                        &plan_t,
+                        &[],
+                        &[],
+                        &chain,
+                        &chain_addrs,
+                        &mut scratch,
+                    ) {
+                        fitshc::burn_wire::BurnOutcome::Burned { artifact, record } => {
+                            burned_script = Some(artifact);
+                            burn_record = record;
+                            // The plan section of build.json describes the
+                            // TEMPLATE (the plan every burn starts from) —
+                            // the same face law as the contract lane's
+                            // burn_relocation section.
+                            burn_plan_json = Some(fitshc::burn_wire::lockscript_plan_json(&plan_t));
+                            template_compile = Some(t);
+                        }
+                        fitshc::burn_wire::BurnOutcome::Invalid { reason } => {
+                            return Err(format!("unit '{}': {reason}", principal_t.name()));
+                        }
+                        fitshc::burn_wire::BurnOutcome::Recompile { reason, record } => {
+                            // fsr/c9d review D5: --require-burn refuses the
+                            // fallback (the contract lane's law).
+                            if common.require_burn {
+                                return Err(format!(
+                                    "unit '{}': --require-burn: the bindings did not \
+                                     burn ({reason}) — no artifact served",
+                                    principal_t.name()
+                                ));
+                            }
+                            eprintln!(
+                                "fitshc: warning: unit '{}': the bindings did \
+                                 not burn — serving a full recompile ({reason})",
+                                principal_t.name()
+                            );
+                            burn_record = Some(record);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(r) = burn_record.as_mut() {
+            r.source_sha256 = fitshc::burn_wire::sha256_hex(source.as_bytes());
+        }
+        let burned_served = burned.is_some() || burned_script.is_some();
+        // C9 wire-A: the flavor compile rides along so the burn relocation
+        // table can be built from the same pass as the shipped artifact.
+        // Wire-B: a burned artifact ships the TEMPLATE pass (the artifact is
+        // the burned template; kernels/artifacts are pass-invariant).
+        let (((_, _, _), artifacts, warnings, func_sources, tests), flavor_compile) =
+            if burned_served {
+                template_compile
+                    .take()
+                    .expect("burned implies a template pass")
+            } else {
+                fitshc::compile_fitsh_with_calcs_flavor(&source, Path::new(&file_path), &cfg)?
+            };
 
         for a in &artifacts {
             match &a.hcf1_path {
@@ -141,8 +453,19 @@ pub(super) fn cmd_build(args: &[String]) -> Result<(), String> {
                 .ok_or_else(|| {
                     format!("lockscript '{}' missing after compile", principal.name())
                 })?;
-            let bytes = vm::fitshc::lockscript::encode_lockscript_bytes(script);
-            let manifest = fitshc::lockscript::lockscript_manifest_json(script);
+            // C1 (fsr/c9d): a burned build ships the BURNED script (its
+            // lockboxes/libs and the re-derived merkle address); the
+            // template pass in `tests`/`flavor_compile` is only the burn's
+            // starting face. A plain build ships the compile as before.
+            let script_face = burned_script.as_ref().unwrap_or(script);
+            let bytes = vm::fitshc::lockscript::encode_lockscript_bytes(script_face);
+            let manifest = fitshc::lockscript::lockscript_manifest_json(script_face);
+            if burned_script.is_some() {
+                println!(
+                    "Burn: '{unit_name}' bindings burned into the template ({} binding(s))",
+                    chain.len()
+                );
+            }
             txn.stage(
                 &flavor_dir,
                 &format!("{unit_name}.lockscript"),
@@ -156,9 +479,19 @@ pub(super) fn cmd_build(args: &[String]) -> Result<(), String> {
             );
             txn.stage(
                 &flavor_dir,
-                &format!("{}.lockscript.json", script.address.to_readable()),
+                &format!("{}.lockscript.json", script_face.address.to_readable()),
                 manifest_bytes.into_bytes(),
             );
+            // C9 wire-B (plan task 10): the burn record's output hash fills
+            // here (a fallback marks itself, task 8) — the same face law the
+            // contract arm applies.
+            let burn_record = burn_record.take().map(|mut r| {
+                if !burned_served {
+                    r.output_sha256 = fitshc::burn_wire::sha256_hex(&bytes);
+                    r.recompiled = true;
+                }
+                r
+            });
             write_build_json_staged(
                 &mut txn,
                 &flavor_dir,
@@ -167,13 +500,39 @@ pub(super) fn cmd_build(args: &[String]) -> Result<(), String> {
                 &artifacts,
                 &build_sources,
                 &bytes,
-                Some(script.address.to_readable()),
+                Some(script_face.address.to_readable()),
                 cfg.header_check,
                 common.use_cache,
                 strict,
                 cfg.assert_lines,
+                cfg.guard_level,
                 cfg.require_as_assert,
                 cfg.debug_flavor,
+                // C9 wire-B: the lockscript unit's relocation plan (the
+                // wire-A `None` placeholder's face — leaves' lockbox entries,
+                // lib slots, value-slot verdicts). C1 (fsr/c9d): a burned
+                // build carries the TEMPLATE's plan (the plan every burn
+                // starts from — the contract lane's burn_relocation law); a
+                // plain build derives it from the shipped compile.
+                match burn_plan_json.take() {
+                    Some(j) => Some(j),
+                    None => {
+                        let fc = flavor_compile
+                            .as_ref()
+                            .expect("build carries the flavor compile");
+                        let bs = if debug_flavor {
+                            &fc.burn_sources_debug
+                        } else {
+                            &fc.burn_sources_release
+                        };
+                        Some(
+                            fitshc::burn_wire::build_lockscript_burn_plan(script_face, bs)
+                                .map(|plan| fitshc::burn_wire::lockscript_plan_json(&plan))
+                                .map_err(|e| format!("burn relocation table: {e}"))?,
+                        )
+                    }
+                },
+                burn_record.as_ref(),
             )?;
             generated.push(format!(
                 "Generated: {}/{unit_name}.lockscript",
@@ -182,7 +541,7 @@ pub(super) fn cmd_build(args: &[String]) -> Result<(), String> {
             generated.push(format!(
                 "Generated: {}/{}.lockscript.json",
                 flavor_dir.display(),
-                script.address.to_readable()
+                script_face.address.to_readable()
             ));
             continue;
         }
@@ -199,8 +558,62 @@ pub(super) fn cmd_build(args: &[String]) -> Result<(), String> {
             .find(|(n, _)| n == &contract_name)
             .map(|(_, m)| m.clone())
             .unwrap_or_default();
-        let sto = contract.into_sto();
+        // C9 wire-B (plan task 8): the burned artifact IS the shipped sto
+        // (byte-identical to the recompile with the same bindings — the C9
+        // differential law); the plain compile serves the fallback and the
+        // no-bindings builds.
+        let sto = match burned.take() {
+            Some(a) => {
+                println!(
+                    "Burn: '{unit_name}' bindings burned into the template ({} binding(s))",
+                    chain.len()
+                );
+                a
+            }
+            None => contract.into_sto(),
+        };
+        // C9 wire-A (plan task 2): the relocation table + burnable list come
+        // from the same compile pass as the artifact (the flavor wrapper's
+        // burn sources are per-flavor; pick the shipped one). A table failure
+        // is a compile-side error (emitter bug class), so it fails the build.
+        // Wire-B: a burned artifact carries the TEMPLATE's table (already
+        // rendered in the burn block above).
+        let relocation_json: Option<Value> = match burn_rel_json.take() {
+            Some(j) => Some(j),
+            None => {
+                let sources = flavor_compile.as_ref().map(|fc| {
+                    if debug_flavor {
+                        &fc.burn_sources_debug
+                    } else {
+                        &fc.burn_sources_release
+                    }
+                });
+                match sources {
+                    Some(bs) => {
+                        let rel = vm::fitshc::compiler::build_burn_relocation(
+                            &unit_name,
+                            &sto,
+                            bs,
+                            &bs.unclaimed,
+                        )
+                        .map_err(|e| format!("burn relocation table: {e}"))?;
+                        Some(fitshc::burn_wire::burn_relocation_json(&rel))
+                    }
+                    None => None,
+                }
+            }
+        };
         let code_bytes = sto.encode();
+        // C9 wire-B (plan task 10): the burn record's output hash fills here
+        // (a fallback marks itself, task 8: the output says the artifact came
+        // from the recompile).
+        let burn_record = burn_record.map(|mut r| {
+            if !burned_served {
+                r.output_sha256 = fitshc::burn_wire::sha256_hex(&code_bytes);
+                r.recompiled = true;
+            }
+            r
+        });
         // Audit A1 IA-BUILD-14: `funcs[].source` in the contractmap used to echo
         // the caller's path spelling (`go.fi` vs `/abs/go.fi` for the same
         // build), so the two provenance records of one build disagreed with each
@@ -262,8 +675,11 @@ pub(super) fn cmd_build(args: &[String]) -> Result<(), String> {
             common.use_cache,
             strict,
             cfg.assert_lines,
+            cfg.guard_level,
             cfg.require_as_assert,
             cfg.debug_flavor,
+            relocation_json,
+            burn_record.as_ref(),
         )?;
         generated.push(format!(
             "Generated: {}/{unit_name}.code",
@@ -331,8 +747,19 @@ fn write_build_json_staged(
     // code), so the build.json that "fully describes the build" must record
     // them or a byte drift cannot be explained from the manifest.
     assert_as_require_line: bool,
+    // CHANGES C4: the build's runtime guard level — a flag that changes
+    // `.code` bytes MUST be recorded here (plan §2.4 positioning statement).
+    guard_level: vm::lang::syntax::GuardLevel,
     require_as_assert: bool,
     debug_flavor: bool,
+    // C9 wire-A (plan task 2): the burn relocation table + burnable list of
+    // this build (Wire-B: the lockscript units carry their plan — leaves'
+    // lockbox entries, lib slots, value-slot verdicts).
+    relocation_json: Option<Value>,
+    // C9 wire-B (plan task 10): the burn record (template/relocation/output
+    // hashes, resolved binding values, burned|recompiled) — present only
+    // when the unit's bindings went through the burn law.
+    record: Option<&fitshc::burn_wire::BurnRecord>,
 ) -> Result<(), String> {
     let fitsh_toml_sha256 = match &fcfg.path {
         Some(p) => {
@@ -369,6 +796,10 @@ fn write_build_json_staged(
             "use_cache": use_cache,
             "strict": strict,
             "assert_as_require_line": assert_as_require_line,
+            // CHANGES C4: levels are policy — same source at different
+            // levels = different artifacts; the manifest pins which level
+            // produced these bytes (reproducibility anchor).
+            "guard_level": guard_level.name(),
             "require_as_assert": require_as_assert,
             "debug_flavor": debug_flavor,
         },
@@ -377,6 +808,16 @@ fn write_build_json_staged(
         doc.as_object_mut()
             .unwrap()
             .insert("address".into(), json!(addr));
+    }
+    if let Some(rel) = relocation_json {
+        doc.as_object_mut()
+            .unwrap()
+            .insert("burn_relocation".into(), rel);
+    }
+    if let Some(rec) = record {
+        doc.as_object_mut()
+            .unwrap()
+            .insert("burn".into(), fitshc::burn_wire::burn_record_json(rec));
     }
     txn.stage(
         dir,
@@ -420,4 +861,614 @@ fn declared_param_types(
         out.resize(names.max(declared.len()), "any".to_string());
         out
     })
+}
+
+// C9 wire-B: `burn_relocation_json` moved to `fitshc::burn_wire` (the burn
+// record hash and the manifest render from ONE serialization).
+
+#[cfg(test)]
+mod burn_record_pin {
+    use super::*;
+
+    /// Plan task 10: the burn record's four hashes + resolved binding values
+    /// land in build.json's `burn` section through the same writer the
+    /// build loop uses.
+    #[test]
+    fn burn_record_writes_the_four_field_section() {
+        let dir = std::env::temp_dir().join("fitshc-build-record-pin");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = fitshc::burn_wire::BurnRecord {
+            unit: "C".to_string(),
+            template_sha256: "aa".repeat(32),
+            relocation_sha256: "bb".repeat(32),
+            source_sha256: "dd".repeat(32),
+            bindings: vec![("X".to_string(), "5".to_string())],
+            output_sha256: "cc".repeat(32),
+            recompiled: false,
+            reason: None,
+        };
+        let mut txn = fitshc::publish::Publish::new();
+        write_build_json_staged(
+            &mut txn,
+            &dir,
+            "C",
+            &FitshToml::default(),
+            &[],
+            &[],
+            b"artifact-bytes",
+            None,
+            false,
+            false,
+            false,
+            false,
+            vm::lang::syntax::GuardLevel::L2,
+            false,
+            false,
+            // No relocation section here (the pin targets the record).
+            None,
+            Some(&record),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+        let doc: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("C.build.json")).unwrap())
+                .unwrap();
+        let burn = doc.get("burn").expect("the burn section rides build.json");
+        assert_eq!(burn.get("unit").and_then(|v| v.as_str()), Some("C"));
+        assert_eq!(
+            burn.get("template_sha256").and_then(|v| v.as_str()),
+            Some(&"aa".repeat(32)[..])
+        );
+        assert_eq!(
+            burn.get("relocation_sha256").and_then(|v| v.as_str()),
+            Some(&"bb".repeat(32)[..])
+        );
+        assert_eq!(
+            burn.get("output_sha256").and_then(|v| v.as_str()),
+            Some(&"cc".repeat(32)[..])
+        );
+        assert_eq!(
+            burn.get("recompiled").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        let bindings = burn.get("bindings").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].get("name").and_then(|v| v.as_str()), Some("X"));
+        assert_eq!(bindings[0].get("value").and_then(|v| v.as_str()), Some("5"));
+    }
+}
+
+#[cfg(test)]
+mod burn_loop_pin {
+    use super::*;
+
+    /// C9 wire-C: a build whose bindings BURN ships the template pass — the
+    /// wire-B face declared the hand-off (`template_compile`) but never
+    /// assigned it, so every burning build panicked at the take(). Pinned
+    /// end to end: the burning build succeeds and its bytes equal the
+    /// variant-source build (the differential law through the CLI surface).
+    #[test]
+    fn a_burning_build_ships_the_template_pass() {
+        let dir = std::env::temp_dir().join("fitshc-build-burn-loop");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("c.fitsh");
+        std::fs::write(
+            &src,
+            r#"pragma fitsh 1.0.0
+contract C {
+    const X: u64 = 200
+    function external f(a: u64) -> u64 {
+        var t = 0
+        if a > X { t = X + a } else { t = a - 1 }
+        return t + X
+    }
+}
+"#,
+        )
+        .unwrap();
+        let var = dir.join("cvar.fitsh");
+        std::fs::write(&var, SRC.replace("const X: u64 = 200", "const X: u64 = 5")).unwrap();
+        let tgt = dir.join("tgt");
+        cmd_build(&[
+            src.display().to_string(),
+            "--const".to_string(),
+            "X=5".to_string(),
+            "--target".to_string(),
+            tgt.display().to_string(),
+        ])
+        .expect("the burning build succeeds");
+        let burned = std::fs::read(tgt.join("release").join("C.code")).unwrap();
+        // The variant build (same target dir) overwrites C.code with the
+        // recompile's bytes — they must agree.
+        cmd_build(&[
+            var.display().to_string(),
+            "--target".to_string(),
+            tgt.display().to_string(),
+        ])
+        .expect("variant build");
+        let plain = std::fs::read(tgt.join("release").join("C.code")).unwrap();
+        assert_eq!(burned, plain, "the burned build equals the variant build");
+    }
+
+    const SRC: &str = r#"pragma fitsh 1.0.0
+contract C {
+    const X: u64 = 5
+    function external f(a: u64) -> u64 {
+        var t = 0
+        if a > X { t = X + a } else { t = a - 1 }
+        return t + X
+    }
+}
+"#;
+}
+
+#[cfg(test)]
+mod default_addr_face_pin {
+    use super::*;
+
+    fn face(tag: &str, src: &str) -> Value {
+        let dir = std::env::temp_dir().join(format!("fitshc-build-addr-face-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("c.fitsh"), src).unwrap();
+        std::fs::write(dir.join("fitsh.toml"), toml_of()).unwrap();
+        cmd_build(&[
+            dir.join("c.fitsh").display().to_string(),
+            "--target".to_string(),
+            dir.join("tgt").display().to_string(),
+        ])
+        .expect("build succeeds");
+        serde_json::from_str(
+            &std::fs::read_to_string(dir.join("tgt").join("release").join("C.build.json")).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn toml_of() -> String {
+        "[const]\nX = 5\n[addr]\nCallee = \"emqjNS9PscqdBpMtnC3Jfuc4mvZUPYTPS\"\n".to_string()
+    }
+
+    const FACE_SRC: &str = r#"pragma fitsh 1.0.0
+contract C {
+    const X: u64 = 200
+    library [Callee]
+    function external f(a: u64) -> u64 { if a > X { return X } return a }
+}
+"#;
+
+    fn callee_default(doc: &Value) -> &Value {
+        doc.get("burn_relocation")
+            .and_then(|r| r.get("addrs"))
+            .and_then(|a| a.as_array())
+            .and_then(|list| {
+                list.iter()
+                    .find(|a| a.get("name").and_then(|v| v.as_str()) == Some("Callee"))
+            })
+            .and_then(|a| a.get("default_addr"))
+            .expect("the Callee addr face in build.json")
+    }
+
+    /// Negative pin (plan task 11): a NAME-ONLY `library [Callee]` records
+    /// `default_addr: null` in build.json — the `[addr]` value that resolved
+    /// it is a binding, not a default — and the burn record carries the
+    /// resolved binding value (the [const] X=5 face).
+    #[test]
+    fn name_only_slot_records_null_default_and_the_bound_value() {
+        let doc = face("name-only", FACE_SRC);
+        assert!(
+            callee_default(&doc).is_null(),
+            "name-only default_addr must be null: {}",
+            callee_default(&doc)
+        );
+        let bindings = doc
+            .get("burn")
+            .and_then(|b| b.get("bindings"))
+            .and_then(|v| v.as_array())
+            .expect("the burn record's bindings");
+        assert!(
+            bindings.iter().any(|b| {
+                b.get("name").and_then(|v| v.as_str()) == Some("X")
+                    && b.get("value").and_then(|v| v.as_str()) == Some("5")
+            }),
+            "the record carries the resolved binding value: {bindings:?}"
+        );
+    }
+
+    /// Positive pin (plan task 11): an INLINE `library [Callee: <addr>]` records the
+    /// address itself as the default.
+    #[test]
+    fn inline_slot_records_the_address_as_the_default() {
+        let inline_src = FACE_SRC.replace(
+            "library [Callee]",
+            "library [Callee: emqjNS9PscqdBpMtnC3Jfuc4mvZUPYTPS]",
+        );
+        let doc = face("inline", &inline_src);
+        assert_eq!(
+            callee_default(&doc).as_str(),
+            Some("emqjNS9PscqdBpMtnC3Jfuc4mvZUPYTPS"),
+            "the inline address is the recorded default"
+        );
+    }
+}
+
+#[cfg(test)]
+mod c9d_pins {
+    use super::*;
+
+    /// C1 (fsr/c9d): the build lane burns LOCKSCRIPTS too — one burn
+    /// infrastructure. The burned merkle equals the variant-source build
+    /// byte for byte (the differential law through the build CLI), and
+    /// build.json's `burn` section marks the burned face.
+    #[test]
+    fn build_burns_the_lockscript_equal_to_the_variant() {
+        const LKS: &str = r#"pragma fitsh 1.0.0
+lockscript lks {
+    const K: u64 = 200
+    library [Dep: emqjNS9PscqdBpMtnC3Jfuc4mvZUPYTPS]
+    function claim(w: bytes, kind: u16, to: address, sat) {
+        require 1, kind == K
+        require 1, sat <= 100
+        codecall Dep.guard
+        end
+    }
+}
+"#;
+        let dir = std::env::temp_dir().join("fitshc-build-lks-burn");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("lks.fitsh");
+        std::fs::write(&src, LKS).unwrap();
+        let var = dir.join("lksvar.fitsh");
+        std::fs::write(&var, LKS.replace("const K: u64 = 200", "const K: u64 = 9")).unwrap();
+        let tgt = dir.join("tgt");
+        cmd_build(&args_of(&[
+            src.to_str().unwrap(),
+            "--const",
+            "K=9",
+            "--target",
+            &tgt.display().to_string(),
+        ]))
+        .expect("the burning lockscript build succeeds");
+        let burned = std::fs::read(tgt.join("release").join("lks.lockscript")).unwrap();
+        // The record face: burned, real hashes, the resolved binding. Read
+        // BEFORE the variant build below — a no-bindings build rewrites
+        // build.json without a burn section.
+        let doc: Value = serde_json::from_str(
+            &std::fs::read_to_string(tgt.join("release").join("lks.build.json")).unwrap(),
+        )
+        .unwrap();
+        let burn = doc.get("burn").expect("the burn section rides build.json");
+        assert_eq!(
+            burn.get("recompiled").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert_eq!(
+            burn.get("output_sha256").and_then(|v| v.as_str()),
+            Some(&fitshc::burn_wire::sha256_hex(&burned)[..])
+        );
+        cmd_build(&args_of(&[
+            var.to_str().unwrap(),
+            "--target",
+            &tgt.display().to_string(),
+        ]))
+        .expect("variant build");
+        let plain = std::fs::read(tgt.join("release").join("lks.lockscript")).unwrap();
+        assert_eq!(burned, plain, "the burned lockscript equals the variant");
+
+        // The fallback face: an untyped const cannot burn — the warning
+        // fires and the artifact equals the variant, with `recompiled`.
+        const UNTYPED: &str = r#"pragma fitsh 1.0.0
+lockscript lks {
+    const K = 200
+    function claim() {
+        var g $20 = K
+        end
+    }
+}
+"#;
+        let src_u = dir.join("lksu.fitsh");
+        std::fs::write(&src_u, UNTYPED).unwrap();
+        let var_u = dir.join("lksuvar.fitsh");
+        std::fs::write(&var_u, UNTYPED.replace("const K = 200", "const K = 9")).unwrap();
+        let tgt_u = dir.join("tgt_u");
+        cmd_build(&args_of(&[
+            src_u.to_str().unwrap(),
+            "--const",
+            "K=9",
+            "--target",
+            &tgt_u.display().to_string(),
+        ]))
+        .expect("the fallback lockscript build succeeds");
+        let plain_u = std::fs::read(tgt_u.join("release").join("lks.lockscript")).unwrap();
+        // The recompiled face — read before the variant build overwrites
+        // build.json (same trap as above).
+        let doc: Value = serde_json::from_str(
+            &std::fs::read_to_string(tgt_u.join("release").join("lks.build.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            doc.get("burn")
+                .and_then(|b| b.get("recompiled"))
+                .and_then(|v| v.as_bool()),
+            Some(true),
+            "the output says the artifact came from the recompile"
+        );
+        cmd_build(&args_of(&[
+            var_u.to_str().unwrap(),
+            "--target",
+            &tgt_u.display().to_string(),
+        ]))
+        .expect("variant build");
+        let var_u_bytes = std::fs::read(tgt_u.join("release").join("lks.lockscript")).unwrap();
+        assert_eq!(plain_u, var_u_bytes, "the fallback equals the variant");
+    }
+
+    /// C9 unit bucketing through the build CLI (fsr/c9d): a multi-unit file
+    /// builds each unit independently — the pre-bucketing face died with a
+    /// "no code container (compiler bug)" error for any binding.
+    #[test]
+    fn build_multi_unit_file_burns_each_unit_independently() {
+        const TWO: &str = r#"pragma fitsh 1.0.0
+contract A {
+    const X: u64 = 1
+    function external f(a: u64) -> u64 { return a + X }
+}
+contract B {
+    const Y: u64 = 2
+    function external g(a: u64) -> u64 { return a * Y }
+}
+"#;
+        let dir = std::env::temp_dir().join("fitshc-build-multi-unit");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("multi.fitsh");
+        std::fs::write(&src, TWO).unwrap();
+        let var = dir.join("multivar.fitsh");
+        std::fs::write(&var, TWO.replace("const X: u64 = 1", "const X: u64 = 5")).unwrap();
+        let tgt = dir.join("tgt");
+        // Unit A burns X=5 and equals the variant.
+        cmd_build(&args_of(&[
+            src.to_str().unwrap(),
+            "--unit",
+            "A",
+            "--const",
+            "X=5",
+            "--target",
+            &tgt.display().to_string(),
+        ]))
+        .expect("unit A's burning build succeeds");
+        let burned_a = std::fs::read(tgt.join("release").join("A.code")).unwrap();
+        cmd_build(&args_of(&[
+            var.to_str().unwrap(),
+            "--unit",
+            "A",
+            "--target",
+            &tgt.display().to_string(),
+        ]))
+        .expect("variant A build");
+        let plain_a = std::fs::read(tgt.join("release").join("A.code")).unwrap();
+        assert_eq!(burned_a, plain_a, "A's burn equals its variant");
+        // Unit B with the same chain: X is no slot of B — the artifact is
+        // the plain compile (no chimera, no hard error).
+        cmd_build(&args_of(&[
+            src.to_str().unwrap(),
+            "--unit",
+            "B",
+            "--const",
+            "X=5",
+            "--target",
+            &tgt.display().to_string(),
+        ]))
+        .expect("unit B's build succeeds");
+        let burned_b = std::fs::read(tgt.join("release").join("B.code")).unwrap();
+        cmd_build(&args_of(&[
+            src.to_str().unwrap(),
+            "--unit",
+            "B",
+            "--target",
+            &tgt.display().to_string(),
+        ]))
+        .expect("plain B build");
+        let plain_b = std::fs::read(tgt.join("release").join("B.code")).unwrap();
+        assert_eq!(burned_b, plain_b, "B stays byte-still under A's binding");
+    }
+
+    fn args_of(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+}
+
+#[cfg(test)]
+mod unified_table_pins {
+    //! fsr/c9d review D1(b) / D3(c) / D5: the unified binding table through
+    //! the real build loop — the const chain's Address values bind address
+    //! slots, the template pass bakes placeholder addresses (the burn
+    //! rewrites them), and `--require-burn` refuses the recompile fallback.
+
+    use super::*;
+
+    fn args_of(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    const ADDR_SRC: &str = r#"pragma fitsh 1.0.0
+contract C {
+    const X: u64 = 200
+    library [Callee]
+    function external f(a: u64) -> u64 { if a > X { return X } return a }
+}
+"#;
+
+    /// D1(b): an Address value riding the CONST chain (`[const]`/`--const`)
+    /// binds the address slot through the value road — the unified table.
+    /// The burned `.code` equals the variant inline build and the record
+    /// renders the resolved address.
+    #[test]
+    fn const_chain_address_binds_the_address_slot() {
+        let dir = std::env::temp_dir().join("fitshc-build-unified-addr");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("fitsh.toml"),
+            "[const]\nX = 5\nCallee = \"emqjNS9PscqdBpMtnC3Jfuc4mvZUPYTPS\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("c.fitsh"), ADDR_SRC).unwrap();
+        let var = dir.join("cvar.fitsh");
+        std::fs::write(
+            &var,
+            ADDR_SRC
+                .replace("const X: u64 = 200", "const X: u64 = 5")
+                .replace(
+                    "library [Callee]",
+                    "library [Callee: emqjNS9PscqdBpMtnC3Jfuc4mvZUPYTPS]",
+                ),
+        )
+        .unwrap();
+        let tgt = dir.join("tgt");
+        cmd_build(&args_of(&[
+            dir.join("c.fitsh").to_str().unwrap(),
+            "--target",
+            &tgt.display().to_string(),
+        ]))
+        .expect("the unified-table build succeeds");
+        let burned = std::fs::read(tgt.join("release").join("C.code")).unwrap();
+        // Read BEFORE the variant build overwrites build.json.
+        let doc: Value = serde_json::from_str(
+            &std::fs::read_to_string(tgt.join("release").join("C.build.json")).unwrap(),
+        )
+        .unwrap();
+        let bindings = doc
+            .get("burn")
+            .and_then(|b| b.get("bindings"))
+            .and_then(|v| v.as_array())
+            .expect("the burn record's bindings");
+        assert!(
+            bindings
+                .iter()
+                .any(|b| b.get("name").and_then(|v| v.as_str()) == Some("Callee")),
+            "the record carries the address binding: {bindings:?}"
+        );
+        cmd_build(&args_of(&[
+            var.to_str().unwrap(),
+            "--target",
+            &tgt.display().to_string(),
+        ]))
+        .expect("variant build");
+        let plain = std::fs::read(tgt.join("release").join("C.code")).unwrap();
+        assert_eq!(
+            burned, plain,
+            "the unified-table burn equals the variant build"
+        );
+    }
+
+    /// D3(c): a name-only slot the chain cannot cover refuses the build —
+    /// no placeholder instance ships (the task-12 build law, over the
+    /// template's own `default_addr` face).
+    #[test]
+    fn unbound_name_only_slot_refuses_the_build() {
+        let dir = std::env::temp_dir().join("fitshc-build-unbound-slot");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("fitsh.toml"), "[const]\nX = 5\n").unwrap();
+        std::fs::write(dir.join("c.fitsh"), ADDR_SRC).unwrap();
+        let err = cmd_build(&args_of(&[
+            dir.join("c.fitsh").to_str().unwrap(),
+            "--target",
+            &dir.join("tgt").display().to_string(),
+        ]))
+        .err()
+        .expect("the unbound slot refuses the build");
+        assert!(err.contains("unbound address slot"), "{err}");
+    }
+
+    /// D3(c) multi-unit improvement: ANOTHER unit's unbound slot no longer
+    /// blocks the build — the gate reads the TARGET unit's slots only.
+    #[test]
+    fn multi_unit_build_ignores_another_units_unbound_slot() {
+        const TWO: &str = r#"pragma fitsh 1.0.0
+contract A {
+    const X: u64 = 1
+    library [Dep]
+    function external f(a: u64) -> u64 { return a + X }
+}
+contract B {
+    const Y: u64 = 2
+    function external g(a: u64) -> u64 { return a * Y }
+}
+"#;
+        let dir = std::env::temp_dir().join("fitshc-build-multi-unbound");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("multi.fitsh"), TWO).unwrap();
+        let tgt = dir.join("tgt");
+        // Building B: A's `library [Dep]` is unbound, but the gate reads B's
+        // slots — the build succeeds and B burns its own binding.
+        cmd_build(&args_of(&[
+            dir.join("multi.fitsh").to_str().unwrap(),
+            "--unit",
+            "B",
+            "--const",
+            "Y=9",
+            "--target",
+            &tgt.display().to_string(),
+        ]))
+        .expect("unit B's build ignores unit A's unbound slot");
+        let doc: Value = serde_json::from_str(
+            &std::fs::read_to_string(tgt.join("release").join("B.build.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            doc.get("burn")
+                .and_then(|b| b.get("recompiled"))
+                .and_then(|v| v.as_bool()),
+            Some(false),
+            "B's own binding burned"
+        );
+    }
+
+    /// D5: `--require-burn` refuses the recompile fallback — the untyped
+    /// const cannot burn, so the command fails and ships nothing (without
+    /// the flag the fallback serves the variant-equal artifact as before).
+    #[test]
+    fn require_burn_refuses_the_recompile_fallback() {
+        const UNTYPED: &str = r#"pragma fitsh 1.0.0
+contract C {
+    const X = 200
+    function external f(a: u64) -> u64 { return a + X }
+}
+"#;
+        let dir = std::env::temp_dir().join("fitshc-build-require-burn");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("u.fitsh"), UNTYPED).unwrap();
+        let tgt = dir.join("tgt");
+        let err = cmd_build(&args_of(&[
+            dir.join("u.fitsh").to_str().unwrap(),
+            "--const",
+            "X=7",
+            "--require-burn",
+            "--target",
+            &tgt.display().to_string(),
+        ]))
+        .err()
+        .expect("--require-burn refuses the fallback");
+        assert!(err.contains("--require-burn"), "{err}");
+        assert!(
+            !tgt.join("release").join("C.code").exists(),
+            "no artifact ships under --require-burn"
+        );
+        // Without the flag the fallback still serves (the task-8 law).
+        cmd_build(&args_of(&[
+            dir.join("u.fitsh").to_str().unwrap(),
+            "--const",
+            "X=7",
+            "--target",
+            &tgt.display().to_string(),
+        ]))
+        .expect("the fallback still serves without the flag");
+        assert!(tgt.join("release").join("C.code").exists());
+    }
 }

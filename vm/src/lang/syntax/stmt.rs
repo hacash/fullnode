@@ -88,6 +88,14 @@ impl Syntax {
                                     "return arguments must be expressions with return values"
                                 );
                             }
+                            if let Some(expected) = self.splice_ret_container.clone() {
+                                self.check_container_assign(
+                                    &expected,
+                                    value.as_ref(),
+                                    "inline/unit function return",
+                                    false,
+                                )?;
+                            }
                             value
                         };
                         ctx.borrow_mut().early_count += 1;
@@ -101,19 +109,42 @@ impl Syntax {
                     if !value.hasretval() {
                         return errf!("return arguments must be expressions with return values");
                     }
+                    if let Some(expected) = self.splice_ret_container.clone() {
+                        self.check_container_assign(
+                            &expected,
+                            value.as_ref(),
+                            "inline/unit function return",
+                            false,
+                        )?;
+                    }
                     return Ok(Some(Box::new(crate::ir::IRNodeSpliceRet {
                         node: value,
                         ctx,
                         early: false,
                     })));
                 }
-                self.parse_single_value_stmt(
-                    Bytecode::RET,
-                    "return arguments must be expressions with return values",
-                )?
+                let value = self.parse_required_item()?;
+                if !value.hasretval() {
+                    return errf!("return arguments must be expressions with return values");
+                }
+                // Framed exit guard (plan §8.5/D-S12): the declared return
+                // struct validates every return path on demand — a source
+                // already proven to be the struct costs zero instructions.
+                let value = self.apply_fn_exit_guard(value)?;
+                push_single_noret(Bytecode::RET, value)
             }
             Some(Token::Keyword(KwTy::Abort)) => self.parse_abort_stmt()?,
             Some(Token::Keyword(KwTy::End)) => {
+                // C2/G7: is this `end` the compiler-appended implicit
+                // terminator? `compile_body_with_macros` always pushes the
+                // synthesized `end` as the LAST token of the body stream, so
+                // "final token" identifies it; a hand-written `end` always
+                // has the synthesized one trailing it (and when the body
+                // already terminates, the sequence parser skips the
+                // synthesized token instead of reaching this arm). Explicit
+                // `end` is a LISTED terminating path (plan G7) and never
+                // errors here; the implicit one is a fall-through.
+                let at_implicit_tail_end = self.cursor.at_final_token();
                 self.cursor.next()?;
                 // WP-C: `end` is the frame-less natural terminator of the
                 // splice's own top level (handled by the splicer); inside any
@@ -127,6 +158,29 @@ impl Syntax {
                          expression",
                         self.pos_here()
                     );
+                }
+                // C2/G7: a declared-return function may not fall through to
+                // the implicit `end` — the frame would exit with no value.
+                // Every path must end in `return <value>`, a tail
+                // `codecall`, `end`/`abort`/`throw`, or a fully-terminating
+                // if/else (those keep `terminated` true upstream, so this
+                // arm is exactly the fall-through case). A raw
+                // `bytecode { .. }` body is exempt: its opcodes (including
+                // the exit `RET`) are the author's own, so there is nothing
+                // the compiler can call a fall-through. The `end` below is
+                // still emitted for byte stability.
+                if at_implicit_tail_end
+                    && !self.last_stmt_raw_bytecode
+                    && let Some(ret_l1) = self.structs.ret_l1.clone()
+                {
+                    return Err(self.err_here(format!(
+                        "function declares a return type ('{}') but execution falls off \
+                         the end of the body: the implicit trailing `end` returns no \
+                         value (plan G7/C2) — finish every fall-through path with \
+                         `return <value>` (a tail `codecall`, `end`/`abort`/`throw`, \
+                         or a fully-terminating if/else also terminates)",
+                        expr::l1_desc(&ret_l1)
+                    )));
                 }
                 push_inst_noret(Bytecode::END)
             }
@@ -163,7 +217,9 @@ impl Syntax {
             self.cursor.skip_soft_separators();
             match self.cursor.next()? {
                 Token::Partition('}') => break,
-                Token::Identifier(id) => {
+                // §7.3.1: a raw identifier binds its name text like a plain
+                // identifier (`param { `type` }`).
+                Token::Identifier(id) | Token::RawIdentifier(id) => {
                     if params == u8::MAX {
                         return errf!("param index overflow");
                     }
@@ -183,12 +239,8 @@ impl Syntax {
     }
 
     fn parse_local_stmt(&mut self, kind: SlotKind) -> Ret<Box<dyn IRNode>> {
-        let Token::Identifier(name) = self.cursor.next()? else {
-            return errf!(
-                "{} statement format invalid",
-                maybe!(matches!(kind, SlotKind::Let), "let", "var")
-            );
-        };
+        let label = maybe!(matches!(kind, SlotKind::Let), "let", "var");
+        let name = self.expect_ident_name(&format!("{label} name"))?;
         let explicit_idx = match self.cursor.peek() {
             Some(Token::Identifier(alias)) => Self::parse_slot_alias(alias),
             _ => None,
@@ -196,32 +248,43 @@ impl Syntax {
         if explicit_idx.is_some() {
             self.cursor.next()?;
         }
+        // M3-pin × M3-container unified local type annotation (plan §3.2/§3.6/D9):
+        // scalars, value-form `Struct`, `ref <Struct>`, flat `list<T>` / `map<K, V>`,
+        // and bare dynamic `list` / `map` / `tuple` (returned as `L1Ty::Dynamic`).
+        let pinned_ty = if self.cursor.eat_keyword(KwTy::Colon) || self.cursor.eat_partition(':') {
+            Some(self.parse_local_type_annotation()?)
+        } else {
+            None
+        };
         let value = if self.cursor.eat_keyword(KwTy::Assign) {
             let expr = self.parse_required_item()?;
             if !expr.hasretval() {
                 return errf!(
                     "{} initializer must be expressions with return values; do not use bind/var/let declarations directly",
-                    maybe!(matches!(kind, SlotKind::Let), "let", "var")
+                    label
                 );
             }
             Some(expr)
         } else {
             None
         };
-        match (explicit_idx, value) {
-            (idx, Some(value)) => self.bind_slot_with_value(name, idx, value, kind),
-            (Some(idx), None) => self.bind_slot(name, idx, kind),
-            _ => errf!(
-                "{} statement format invalid",
-                maybe!(matches!(kind, SlotKind::Let), "let", "var")
-            ),
+        match (explicit_idx, pinned_ty, value) {
+            (idx, pinned, Some(value)) => {
+                self.bind_slot_with_value_pinned(name, idx, value, kind, pinned)
+            }
+            (_, Some(pinned), None) => Err(self.err_here(format!(
+                "annotated `{label}` declaration '{name}: {}' must have an initializer \
+                 (`{label} {name}: {} = <expr>`; plan §3.2/D11)",
+                expr::l1_desc(&pinned),
+                expr::l1_desc(&pinned),
+            ))),
+            (Some(idx), None, None) => self.bind_slot(name, idx, kind),
+            _ => errf!("{} statement format invalid", label),
         }
     }
 
     fn parse_bind_stmt(&mut self) -> Ret<Box<dyn IRNode>> {
-        let Token::Identifier(name) = self.cursor.next()? else {
-            return errf!("bind statement format invalid");
-        };
+        let name = self.expect_ident_name("bind name")?;
         self.cursor
             .expect_keyword(KwTy::Assign, "bind statement format invalid")?;
         let expr = self.parse_required_item()?;
@@ -231,9 +294,7 @@ impl Syntax {
     }
 
     fn parse_const_stmt(&mut self) -> Ret<Box<dyn IRNode>> {
-        let Token::Identifier(name) = self.cursor.next()? else {
-            return errf!("const statement format invalid");
-        };
+        let name = self.expect_ident_name("const name")?;
         let explicit_ty = if self.cursor.eat_keyword(KwTy::Colon) {
             let ty_token = self.cursor.next()?;
             let Some(ty) = crate::lang::parse_const_value_ty(&ty_token) else {
@@ -252,22 +313,21 @@ impl Syntax {
         Ok(push_empty())
     }
 
-    /// plan §domain-table — the function-body `lib` statement: it serves ONLY the
-    /// standalone compile/decompile paths (no unit injection — a unit's
-    /// projection comes from its own domain table, never a body-local
-    /// line). Slot rules: no duplicate name / taken slot (`bind_lib`),
-    /// never the injected band 200..=255 — a body-local `lib` line IS a
-    /// link line (an address binding for the compact addr track), and the
-    /// injected band may never be given to a link line; 254/255
-    /// additionally are the harness `test`/`main` slots. Slot 0 is the
-    /// main-call signer slot, so a BARE `lib X = 0` is rejected; the
-    /// explicit-address form `lib X = 0: <contract>` stays legal — it is
-    /// the standalone P2SH lockbox link, whose adrlibs table starts at 0
-    /// and has no signer.
+    /// plan §7.1 (M1 slot decontrol) — the function-body `lib` statement: it
+    /// serves ONLY the standalone compile/decompile paths (no unit injection —
+    /// a unit's projection comes from its own domain table, never a body-local
+    /// line). Slot law is minimal: any u8 0..=255 may be hand-declared;
+    /// conflicts are the existing duplicate-name / duplicate-slot checks in
+    /// [`Syntax::bind_lib`]. The band conventions survive as language
+    /// conventions, not compile-time law: slot 0 is the main-call signer slot
+    /// (the explicit-address form `lib X = 0: <contract>` is the standalone
+    /// P2SH lockbox link, whose adrlibs table starts at 0 and has no
+    /// signer); the injected band 200..=255 is reserved for the harness /
+    /// test-frontend declaration rows, 254/255 being the `test`/`main` pair.
+    /// See the language documentation entries (reverse registration, slot-0
+    /// signalling) for the full conventions.
     fn parse_lib_stmt(&mut self) -> Ret<Box<dyn IRNode>> {
-        let Token::Identifier(name) = self.cursor.next()? else {
-            return errf!("lib statement format invalid");
-        };
+        let name = self.expect_ident_name("lib name")?;
         self.cursor
             .expect_keyword(KwTy::Assign, "lib statement format invalid")?;
         let Token::Integer(idx) = self.cursor.next()? else {
@@ -277,12 +337,6 @@ impl Syntax {
             return errf!("lib statement link index overflow");
         }
         let idx = idx as u8;
-        if idx >= crate::fitshc::INJECTED_SLOT_MIN {
-            return errf!(
-                "lib '{name}' cannot take injected slot {idx} (200..=255 never go to link \
-                 lines; 254/255 are additionally the harness 'test'/'main' slots)"
-            );
-        }
         let addr = if self.cursor.eat_keyword(KwTy::Colon) {
             let Token::Address(addr) = self.cursor.next()? else {
                 return errf!("lib statement format invalid");
@@ -291,12 +345,6 @@ impl Syntax {
         } else {
             None
         };
-        if idx == 0 && addr.is_none() {
-            return errf!(
-                "lib '{name}' cannot take slot 0 without an explicit contract address \
-                 (the main-call signer slot; a standalone P2SH lockbox link may bind 0)"
-            );
-        }
         self.bind_lib(name, idx, addr)?;
         Ok(push_empty())
     }

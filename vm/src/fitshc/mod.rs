@@ -3,6 +3,7 @@
 //! at fullnodedev 4de8acc); the IR→bytecode helpers below keep the pre-port
 //! `vm::fitshc` tooling surface (IR payload compilation without source).
 
+pub mod burn;
 pub mod call_body;
 pub mod collect;
 pub mod compile_body;
@@ -11,25 +12,55 @@ pub mod debug_flavor;
 pub mod debug_section;
 pub mod kernel;
 pub mod lockscript;
-mod macro_expand;
+pub mod macro_expand;
 pub mod parse_func;
 pub mod parse_top;
 pub mod state;
 
 #[cfg(test)]
+mod burn_tests;
+#[cfg(test)]
+mod c2_checks_tests;
+#[cfg(test)]
+mod c3_fold_tests;
+#[cfg(test)]
+mod c8_const_tests;
+#[cfg(test)]
+mod c9_wire_tests;
+#[cfg(test)]
 mod characterization_assert_lines_runtime_tests;
+#[cfg(test)]
+mod container_type_tests;
+#[cfg(test)]
+mod grammar_consistency_tests;
+#[cfg(test)]
+mod guard_level_tests;
+#[cfg(test)]
+mod header_gate_tests;
+#[cfg(test)]
+mod keyword_byte_stability_tests;
+#[cfg(test)]
+mod keyword_gate_tests;
+#[cfg(test)]
+mod l1_modeling_tests;
+#[cfg(test)]
+mod min_cast_tests;
+#[cfg(test)]
+mod struct_value_tests;
 #[cfg(test)]
 mod unit_splice_tests;
 #[cfg(test)]
 mod untyped_params_tests;
 #[cfg(test)]
+mod var_pin_tests;
+#[cfg(test)]
 mod wp5_assert_lines_tests;
 
 pub use collect::{
-    BodylessFunc, CalcRequest, FuncDecl, collect_bodyless_functions,
+    BodylessFunc, CalcRequest, FuncDecl, StructDeclRange, collect_bodyless_functions,
     collect_bodyless_functions_tokens, collect_calc_requests, collect_calc_requests_tokens,
     collect_contract_refs, collect_func_decls, render_sig_tokens, scan_contract_refs,
-    scan_header_signatures, scan_unit_functions,
+    scan_header_signatures, scan_unit_functions, scan_unit_structs,
 };
 pub use compile_body::{LibSlotEntry, compile_body_optlibs, compile_unit_body};
 
@@ -70,7 +101,8 @@ pub use compiler::{
     FlavorCompile, LoadedCompile, compile, compile_only_fn_at, compile_with_names,
     compile_with_rv64im, compile_with_rv64im_and_tests_at, compile_with_rv64im_and_warnings,
     compile_with_rv64im_and_warnings_at, compile_with_rv64im_flavor_at,
-    compile_with_rv64im_flavor_at_opts, compile_with_rv64im_flavor_loaded, compile_with_warnings,
+    compile_with_rv64im_flavor_at_opts, compile_with_rv64im_flavor_loaded,
+    compile_with_rv64im_flavor_loaded_template, compile_with_warnings,
 };
 pub use debug_flavor::{Flavor, FlavorInfo};
 pub use debug_section::{DebugSection, IncludeRef, TopLevelTests};

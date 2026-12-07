@@ -8,11 +8,24 @@ impl<'a> Lower<'a> {
     ///
     /// `Some(v)` folds the node to the pool literal `v` (< 2^w). `None`
     /// keeps the existing emission — either the op has no folding form,
-    /// or the checked op faults at width `w`. The fault cases are the
-    /// interpreter's deterministic Arithmetic-90 faces (checked_add/sub
-    /// overflow-underflow, zero divisor, exact-division remainder, shift
-    /// amount ≥ width); the emitted checked forms reproduce them exactly,
-    /// so they stay runtime faults instead of compile rejects.
+    /// or the checked op faults at width `w`.
+    ///
+    /// C3 division of labor with the front end: source-level literal
+    /// binop pairs (`1 + 2`, `1u64 << 64`, `1 / 0`, `1 - 2`) are folded
+    /// or compile-rejected by `combine_uint_literals` BEFORE any byte
+    /// exists — they never reach this table with a faulting shape any
+    /// more (`1u64 << 64` used to arrive here, fold to `None` and trap
+    /// unconditionally; now the front end refuses it outright). What
+    /// still reaches this table: the comparisons and `++` pairs the
+    /// front end deliberately keeps (compare width-alignment survives
+    /// the C3/C8 fold law), plus pairs emitted by non-parser paths
+    /// (builtin lowerings such as DIVUP/DIVEXACT/MAX/MIN/ABSDIFF,
+    /// kernel/debug emitters). For those the fault faces are the
+    /// interpreter's deterministic Arithmetic-90 shapes (checked_add/sub
+    /// overflow-underflow, zero divisor, exact-division remainder,
+    /// shift amount ≥ width) and `None` keeps the emitted checked form
+    /// reproducing them exactly — a backend fold must stay a faithful
+    /// pre-evaluation of the runtime, never a second, stricter law.
     ///
     /// Width-invariant premise (same one emit_arith relies on): both
     /// literals fit their own static widths, hence both < 2^w — the
@@ -58,6 +71,16 @@ impl<'a> Lower<'a> {
     pub(crate) fn eval(&mut self, node: &dyn IRNode) -> Ret<()> {
         if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
             return self.eval(&*w.node);
+        }
+        // C3-R1: struct wrapper transparency — a creation/retyping sideband
+        // emits its inner node's bytes (zero extra code), a field read
+        // emits its ITEMGET/BYTE/CUT subtree. The wrapper itself adds no
+        // instruction, so the view is byte-identical to the unwrapped form.
+        if let Some(n) = node.as_any().downcast_ref::<IRNodeTyped>() {
+            return self.eval(&*n.node);
+        }
+        if let Some(f) = node.as_any().downcast_ref::<IRNodeFieldRead>() {
+            return self.eval(&*f.read);
         }
         // P3-IDIOMS: a marked byte-assembly group root replaces the whole
         // subtree's lowering with one span-guarded wide load (doc 94).
@@ -746,13 +769,17 @@ impl<'a> Lower<'a> {
                 // widths — the interpreter widens the pair to the joined
                 // common width (`arithmetic_args2`/`cast_same_uint_width2`
                 // max-join) and computes the checked op AT that width, so
-                // the whole node folds to one pool literal. Fault shapes
-                // (overflow / underflow / zero divisor / shift amount past
-                // the width) deliberately keep the emitted checked form:
-                // the deterministic runtime Arithmetic-90 face is the
-                // pinned semantics there (`1u64 << 64` "folds nothing,
-                // traps unconditionally", rv64_width_semantics.rs), and
-                // folding must not turn it into a compile reject.
+                // the whole node folds to one pool literal. Since the
+                // front end's C3 fold law, source-level literal binops
+                // are folded or compile-rejected before bytes exist —
+                // fault shapes (overflow / underflow / zero divisor /
+                // shift amount past the width) no longer arrive from the
+                // parser (`1u64 << 64` is now a front-end compile error,
+                // not a runtime trap). The pairs that still reach here
+                // come from non-parser emitters (builtins, kernel/debug
+                // paths) and from the deliberately-kept compare/`++`
+                // faces; for those `None` keeps the emitted checked form,
+                // the faithful pre-evaluation of the runtime face.
                 let wx = self.int_width(&*n.subx);
                 let wy = self.int_width(&*n.suby);
                 if let (Some(wx), Some(wy)) = (wx, wy) {
@@ -1580,9 +1607,40 @@ impl<'a> Lower<'a> {
                     .as_any()
                     .downcast_ref::<IRNodeArray>()
                     .ok_or("rv64 lower: block node shape unexpected")?;
+                // C3-B2 S1: the body-level decode guard block — the whole
+                // array is one native unit; its value is the input wire
+                // (kept), the check faults assert(1) on a length mismatch
+                if let Some((wire, size, addrs, bools)) = decode_guard_block_parts(node) {
+                    return self.emit_decode_guard_block(wire, size, &addrs, &bools);
+                }
                 let keep_last = matches!(op, IRBLOCKR | IRLIST);
                 let last = arr.subs.len().saturating_sub(1);
-                for (i, sub) in arr.subs.iter().enumerate() {
+                let mut i = 0usize;
+                while i < arr.subs.len() {
+                    // C3-B2 R3: a fold root here consumes the assembly span
+                    // natively — the folded bytes descriptor stands in for
+                    // the ITEMCAT result (a kept tail keeps it as the
+                    // array's value; a mid-array position — the C1/D3-a
+                    // total assert tail — leaves it on the vstack for the
+                    // next sub's operand consumption, exactly the raw
+                    // ITEMCAT result's stack contract)
+                    if let Some((n, span)) = self.packcat_span_at(&arr.subs, i) {
+                        let span = span;
+                        let kept = keep_last && i + span == arr.subs.len();
+                        let _ = kept; // the value stays either way — the
+                        // consumer is the kept-tail slot or
+                        // the next sub's operand pop
+                        self.emit_packcat_fold(&arr.subs[i..i + span], n, None)?;
+                        i += span;
+                        // C1/D3-a: the dynamic-total assert tail rides the
+                        // fold — one native compare (no slot events)
+                        if assembly_assert_tail(&arr.subs, i) {
+                            self.emit_assembly_total_assert()?;
+                            i += 5;
+                        }
+                        continue;
+                    }
+                    let sub = &arr.subs[i];
                     let k = keep_last && i == last && sub.hasretval();
                     self.eval(&**sub)?;
                     if sub.hasretval() && !k {
@@ -1592,6 +1650,7 @@ impl<'a> Lower<'a> {
                             self.pop_vreg();
                         }
                     }
+                    i += 1;
                 }
             }
             IRIFR => {
@@ -1906,6 +1965,16 @@ impl<'a> Lower<'a> {
                     return self.emit_map_itemget(n);
                 }
                 let s = self.list_any_slot_of(&*n.subx, op)?;
+                // C3-B2 S4: a struct container read (`coll[i]`) — a fresh
+                // nb-byte row copy; routed BEFORE the map-produced
+                // Bytes class (a FrameBytes slot IS a ListBytes slot, but
+                // its rows live in the frame block, not behind a
+                // descriptor object)
+                if matches!(self.slot.get(s), Some(SlotTy::ListBytes))
+                    && matches!(self.lists.kind.get(s), Some(ListKind::FrameBytes { .. }))
+                {
+                    return self.emit_framebytes_itemget(&*n.suby, s);
+                }
                 if matches!(self.slot.get(s), Some(SlotTy::ListBytes)) {
                     return self.emit_list_bytes_itemget(&*n.suby, s);
                 }
@@ -1913,6 +1982,9 @@ impl<'a> Lower<'a> {
                 let static_len = match kind {
                     ListKind::Empty => Some(0u64),
                     ListKind::Rodata { n } | ListKind::FrameStatic { n } => Some(n),
+                    // unreachable (FrameBytes dispatches above) — the
+                    // container's static length for the bounds math
+                    ListKind::FrameBytes { n, .. } => Some(n),
                     ListKind::Growable { .. } | ListKind::Arena { .. } => None,
                     ListKind::NotList => {
                         return errf!(
@@ -2096,9 +2168,9 @@ impl<'a> Lower<'a> {
                 let r = self.push_vreg();
                 match self.lists.kind[s] {
                     ListKind::Empty => self.asm.addi(r, ZERO, 0),
-                    ListKind::Rodata { n } | ListKind::FrameStatic { n } => {
-                        self.asm.addi(r, ZERO, n as i32)
-                    }
+                    ListKind::Rodata { n }
+                    | ListKind::FrameStatic { n }
+                    | ListKind::FrameBytes { n, .. } => self.asm.addi(r, ZERO, n as i32),
                     ListKind::Growable { .. } => {
                         let cell = self.slot_offset(s as u8);
                         self.asm.ld(r, S0, cell);
@@ -2155,7 +2227,9 @@ impl<'a> Lower<'a> {
                 let r = self.push_vreg();
                 match self.lists.kind[s] {
                     ListKind::Empty => self.asm.addi(r, ZERO, 0),
-                    ListKind::Rodata { n } | ListKind::FrameStatic { n } => {
+                    ListKind::Rodata { n }
+                    | ListKind::FrameStatic { n }
+                    | ListKind::FrameBytes { n, .. } => {
                         self.asm.addi(sc1, ZERO, n as i32);
                         // sltu r, kr, sc1 (r = idx < len)
                         self.asm.r(0, sc1, kr, 3, r, 0b0110011);

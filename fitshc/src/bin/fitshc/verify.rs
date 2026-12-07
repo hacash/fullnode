@@ -52,7 +52,97 @@ pub(super) fn cmd_verify(args: &[String]) -> Result<(), String> {
     let mut header_paths = fcfg.header_paths.clone();
     header_paths.extend(common.header_paths.iter().cloned());
     let strict = common.strict || fcfg.toolchain_strict.unwrap_or(false);
+    // C9 wire-C (plan task 12): `--unit Unit@instance` selects the unit by
+    // its name and names the INSTANCE artifact the build's burn wrote
+    // (`<target>/<flavor>/<Unit>@<instance>.code|.lockscript`).
+    // fsr/c9d review D7(a): the spec names a file — the same name laws the
+    // burn command enforces (instance label strict, unit name path-safe).
+    if let Some(spec) = common.unit.as_deref() {
+        match spec.split_once('@') {
+            Some((u, i)) if !u.is_empty() && !i.is_empty() => {
+                check_path_safe_name("unit name", u)?;
+                check_instance_label("instance name", i)?;
+            }
+            _ => check_path_safe_name("unit name", spec)?,
+        }
+    }
+    let instance_artifact: Option<String> = common.unit.as_deref().and_then(|s| {
+        s.split_once('@')
+            .filter(|(u, i)| !u.is_empty() && !i.is_empty())
+            .map(|(u, i)| format!("{u}@{i}"))
+    });
+    // D6 ruling (2026-12-07): a `fitshc burn` instance persists its
+    // `.burn.json` next to the artifact. `verify --unit u@i` reconstructs
+    // the exact binding table from it (the record is the authoritative
+    // description of what was burned); explicit layers may still override
+    // for a deliberate what-if check.
+    let record_bindings = match &instance_artifact {
+        Some(spec) => {
+            let p = flavor_dir.join(format!("{spec}.burn.json"));
+            match fs::read_to_string(&p) {
+                Ok(text) => Some(super::burn::record_bindings_from_json(
+                    &p.display().to_string(),
+                    &text,
+                )?),
+                Err(_) => None,
+            }
+        }
+        None => None,
+    };
+    // The unified binding chain, low → high: toml < state.json < CLI < the
+    // burn record. Address-specific layers outrank value-road Address
+    // values (the D2 order every lane shares).
+    let mut chain_consts = fitshcfg::const_scalar_overrides(&fcfg)?;
+    let mut state = None;
+    // `verify` takes the state layer only when EXPLICITLY asked (`--state`).
+    // The toml `[test] state` default belongs to the test track; silently
+    // applying it here would change the plain verify baseline.
+    if let Some(state_path) = &common.state {
+        let state_path = state_path.clone();
+        let text =
+            fs::read_to_string(&state_path).map_err(|e| format!("reading {state_path}: {e}"))?;
+        let parsed = fitshc::teststate::parse_state_json(&text)
+            .map_err(|e| format!("parsing {state_path}: {e}"))?;
+        for (n, v) in fitshc::testrt_front::state_const_layer(&parsed) {
+            super::burn::upsert(&mut chain_consts, n, v);
+        }
+        state = Some(parsed);
+    }
+    for (n, v) in &common.consts {
+        super::burn::upsert(&mut chain_consts, n.clone(), v.clone());
+    }
+    let mut chain_addrs: Vec<(String, Address)> = Vec::new();
+    for (n, v) in &chain_consts {
+        if let vm::fitshc::ConstOverride::Address(a) = v {
+            super::burn::upsert_addr(&mut chain_addrs, n.clone(), *a);
+        }
+    }
+    for (n, a) in &fcfg.addr {
+        super::burn::upsert_addr(&mut chain_addrs, n.clone(), *a);
+    }
+    if let Some(state) = &state {
+        for w in &state.addr {
+            if let fitshc::teststate::WorldAddrForm::Anchor(a) = &w.form
+                && vm::ContractAddress::from_addr(*a).is_ok()
+            {
+                super::burn::upsert_addr(&mut chain_addrs, w.name.clone(), *a);
+            }
+        }
+    }
+    for (n, a) in &common.addrs {
+        super::burn::upsert_addr(&mut chain_addrs, n.clone(), *a);
+    }
+    if let Some((rec_consts, rec_addrs)) = &record_bindings {
+        for (n, v) in rec_consts {
+            super::burn::upsert(&mut chain_consts, n.clone(), v.clone());
+        }
+        for (n, a) in rec_addrs {
+            super::burn::upsert_addr(&mut chain_addrs, n.clone(), *a);
+        }
+    }
     let cfg = BuildConfig {
+        placeholder_missing_consts: false,
+        sim_addrlist: false,
         overrides: common.overrides.clone(),
         body_overrides: fitshcfg::merge_bodies(common.body_overrides.clone(), &fcfg.body),
         use_cache: common.use_cache,
@@ -69,27 +159,49 @@ pub(super) fn cmd_verify(args: &[String]) -> Result<(), String> {
         artifact_dir: None,
         rustc_pin: fcfg.rustc.clone(),
         assert_lines,
+        guard_level: common
+            .guard_level
+            .unwrap_or(vm::lang::syntax::GuardLevel::L2),
         require_as_assert,
         debug_flavor,
-        addr_overrides: fitshcfg::merge_addrs(common.addrs.clone(), &fcfg.addr),
-        const_overrides: fitshcfg::const_scalar_overrides(&fcfg)?,
+        addr_overrides: chain_addrs,
+        const_overrides: chain_consts,
         src_map: fcfg.src.clone(),
         header_paths,
     };
     let ((contract, smaps, _), artifacts, warnings, _func_sources, tests) =
         compile_fitsh_with_calcs(&source, Path::new(&file_path), &cfg)?;
-    let principal = select_unit(&tests, common.unit.as_deref())?;
+    let select_name = common.unit.as_deref().map(|s| {
+        instance_artifact
+            .as_deref()
+            .and_then(|spec| spec.split_once('@'))
+            .map(|(u, _)| u)
+            .unwrap_or(s)
+    });
+    let principal = select_unit(&tests, select_name)?;
     // WP4: `--code` is optional — default to the build's own output
     // `<target>/<flavor>/<unit>.code` (lockscript units take `.lockscript`);
     // an explicit `--code` still wins. Unit resolution matches `build`
-    // (`--unit`, else the last principal).
+    // (`--unit`, else the last principal); an instance spec names the
+    // instance artifact.
     let code_arg: String = match common.code.clone() {
         Some(p) => p,
         None => {
-            let file = if principal.is_lockscript() {
-                format!("{}.lockscript", principal.name())
-            } else {
-                format!("{}.code", principal.name())
+            let file = match &instance_artifact {
+                Some(spec) => {
+                    if principal.is_lockscript() {
+                        format!("{spec}.lockscript")
+                    } else {
+                        format!("{spec}.code")
+                    }
+                }
+                None => {
+                    if principal.is_lockscript() {
+                        format!("{}.lockscript", principal.name())
+                    } else {
+                        format!("{}.code", principal.name())
+                    }
+                }
             };
             flavor_dir.join(file).display().to_string()
         }
@@ -232,5 +344,40 @@ pub(super) fn cmd_verify(args: &[String]) -> Result<(), String> {
         ),
     };
     println!("Mismatch: {code_arg} differs from the freshly compiled contract: {detail}");
+    // C9 wire-B (plan task 10): a burned artifact differs from a plain
+    // recompile exactly when the build's bindings exceeded this command's
+    // chain — the build.json burn record names them (informational, the
+    // bytes still decide).
+    if let Ok(text) = fs::read_to_string(&build_json)
+        && let Ok(doc) = serde_json::from_str::<Value>(&text)
+        && let Some(rec) = doc.get("burn")
+    {
+        let state = rec
+            .get("recompiled")
+            .and_then(|v| v.as_bool())
+            .map(|b| if b { "recompile fallback" } else { "burned" })
+            .unwrap_or("recorded");
+        let bindings: Vec<String> = rec
+            .get("bindings")
+            .and_then(|v| v.as_array())
+            .map(|l| {
+                l.iter()
+                    .map(|b| {
+                        format!(
+                            "{}={}",
+                            b.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
+                            b.get("value").and_then(|v| v.as_str()).unwrap_or("?")
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        println!(
+            "Note: {} records a {state} build with binding(s) [{}] — recompile with those \
+             values (fitsh.toml [const] / the same CLI consts) to reproduce the artifact.",
+            build_json.display(),
+            bindings.join(", ")
+        );
+    }
     std::process::exit(1);
 }

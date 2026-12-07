@@ -18,7 +18,7 @@
 //!
 //! Version v2 (FIX WP4, decision C-3) adds exactly one line kind — `revert` —
 //! written only for a segment whose submission receipt failed (the error text
-//! the test itself sees as `r[1]`, newlines escaped as `\n`). A passing
+//! the test itself sees as `r["error"]`, newlines escaped as `\n`). A passing
 //! segment has no `revert` line, so positive segments are byte-identical
 //! between v1 and v2 apart from the magic line. Writing always emits v2;
 //! **v1 files remain readable** (read-only compatibility — they parse, but any
@@ -55,16 +55,31 @@ pub struct LockHeader {
     pub params_hash: String,
     pub height: u64,
     pub kernels: Vec<String>,
+    /// CHANGES C4 (ruling IV-3): the guard level that produced the pinned
+    /// bytes. Levels are policy — the same source at different levels
+    /// compiles to DIFFERENT artifacts, so a lock that did not pin the level
+    /// would be ambiguous across levels. Rendered as a `guard L<N>` header
+    /// chunk; older locks without the chunk read back as the compiler
+    /// default L2 (read-only compatibility — the next rewrite pins it).
+    pub guard_level: vm::lang::syntax::GuardLevel,
+    /// C9 wire-B (plan task 10): the run's burn records (rendered as `# burn
+    /// ...` header lines — unit, template/relocation/output hashes,
+    /// burned|recompiled + reason). Provenance only: `compare` ignores them
+    /// (the entries pin the behavior — a binding that changes the artifact
+    /// changes its receipts and the mismatch surfaces there). Empty on every
+    /// pre-wire-B lock, so render and compare stay byte-neutral for them.
+    pub burn: Vec<String>,
 }
 
 impl LockHeader {
     pub fn render(&self) -> String {
         format!(
-            "# fitshc {}  params mainnet {}  height {}  kernels {}",
+            "# fitshc {}  params mainnet {}  height {}  kernels {}  guard {}",
             self.fitshc_version,
             self.params_hash,
             self.height,
-            self.kernels.join(", ")
+            self.kernels.join(", "),
+            self.guard_level.name()
         )
     }
 }
@@ -98,7 +113,7 @@ impl LockEntry {
     }
 
     /// FIX WP4 / C-3: the failed submission receipt's error text — what the
-    /// test observes as `r[1]`. Newlines are escaped exactly like `result`
+    /// test observes as `r["error"]`. Newlines are escaped exactly like `result`
     /// so one lock line always means one receipt.
     pub fn revert(&mut self, err: &str) {
         let flat = err.replace('\n', "\\n");
@@ -179,6 +194,12 @@ impl LockFile {
         out.push('\n');
         out.push_str(&self.header.render());
         out.push('\n');
+        // C9 wire-B (plan task 10): the burn records ride under the header
+        // line (provenance only; `compare` ignores them).
+        for line in &self.header.burn {
+            out.push_str(line);
+            out.push('\n');
+        }
         for e in &self.entries {
             out.push('\n');
             out.push('[');
@@ -193,8 +214,10 @@ impl LockFile {
     }
 
     pub fn parse(text: &str) -> Result<LockFile, String> {
-        let mut lines = text.lines();
-        let first = lines.next().unwrap_or("");
+        let all: Vec<&str> = text.lines().collect();
+        let mut idx = 0usize;
+        let first = all.get(idx).copied().unwrap_or("");
+        idx += 1;
         // FIX WP4: v1 stays readable (read-only compatibility), v2 is the
         // written format; anything else (v0/v3/garbage) is rejected loudly.
         let magic = first.trim_end();
@@ -203,11 +226,23 @@ impl LockFile {
                 "lock file: first line must be '{MAGIC}' (read-only v1 accepted as '{MAGIC_V1}'), got '{first}'"
             ));
         }
-        let header_line = lines.next().unwrap_or("");
-        let header = parse_header(header_line)?;
+        let header_line = all.get(idx).copied().unwrap_or("");
+        idx += 1;
+        let mut header = parse_header(header_line)?;
+        // C9 wire-B (plan task 10): `# burn ...` lines ride under the header
+        // (provenance only). Older locks have none; any other content before
+        // the first entry keeps the directed error below.
+        while let Some(line) = all.get(idx) {
+            if line.starts_with("# burn ") {
+                header.burn.push((*line).to_string());
+                idx += 1;
+            } else {
+                break;
+            }
+        }
         let mut entries = Vec::new();
         let mut current: Option<LockEntry> = None;
-        for line in lines {
+        for line in &all[idx..] {
             if line.is_empty() {
                 continue;
             }
@@ -241,6 +276,9 @@ fn parse_header(line: &str) -> Result<LockHeader, String> {
     let mut params_hash = String::new();
     let mut height = None;
     let mut kernels = Vec::new();
+    // CHANGES C4: absent on pre-C4 locks — reads back as the compiler
+    // default L2 (read-only compatibility; the next rewrite pins it).
+    let mut guard_level = vm::lang::syntax::GuardLevel::L2;
     // Split runs of two spaces, then key-value by single space.
     for chunk in rest.split("  ") {
         let chunk = chunk.trim();
@@ -264,6 +302,9 @@ fn parse_header(line: &str) -> Result<LockHeader, String> {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
+        } else if let Some(v) = chunk.strip_prefix("guard ") {
+            guard_level = vm::lang::syntax::GuardLevel::parse(v)
+                .ok_or_else(|| format!("lock file: header guard level '{v}' is not 0-3/L0-L3"))?;
         } else if height.is_none() && params_hash.is_empty() && fitshc_version.is_empty() {
             // The version is the first bare chunk.
             fitshc_version = chunk.to_string();
@@ -285,6 +326,8 @@ fn parse_header(line: &str) -> Result<LockHeader, String> {
         params_hash,
         height,
         kernels,
+        guard_level,
+        burn: Vec::new(),
     })
 }
 
@@ -309,6 +352,8 @@ fn split_id(id: &str) -> (String, Option<u32>) {
 /// every lock. `params_hash`, `height` and `kernels` still compare.
 pub fn compare(current: &LockFile, locked: &LockFile, reject_new: bool) -> Vec<String> {
     let mut problems = Vec::new();
+    // (C9 wire-B: `header.burn` deliberately does not compare — the burn
+    // records are provenance; the entries pin the behavior.)
     let header_same = current.header.params_hash == locked.header.params_hash
         && current.header.height == locked.header.height
         && current.header.kernels == locked.header.kernels;
@@ -439,6 +484,8 @@ mod lockfile_tests {
             params_hash: "abcd1234abcd1234".to_string(),
             height: 100000,
             kernels: vec!["aabb".to_string(), "ccdd".to_string()],
+            guard_level: vm::lang::syntax::GuardLevel::L2,
+            burn: Vec::new(),
         }
     }
 
@@ -462,11 +509,11 @@ mod lockfile_tests {
         let back = LockFile::parse(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
         assert_eq!(back.render(), text);
         assert_eq!(back.entries, lf.entries);
-        assert!(text.starts_with("# fitshc test lock v2\n# fitshc 0.1.0  params mainnet abcd1234abcd1234  height 100000  kernels aabb, ccdd\n"));
+        assert!(text.starts_with("# fitshc test lock v2\n# fitshc 0.1.0  params mainnet abcd1234abcd1234  height 100000  kernels aabb, ccdd  guard L2\n"));
     }
 
     /// FIX WP4 / C-3: the failed-receipt `revert` line is the exact error text
-    /// the test sees as `r[1]`; newlines escape so one lock line = one receipt.
+    /// the test sees as `r["error"]`; newlines escape so one lock line = one receipt.
     #[test]
     fn revert_line_roundtrips_and_escapes_newlines() {
         let mut lf = LockFile::new(header());
@@ -513,10 +560,22 @@ result = ok
             rendered.starts_with("# fitshc test lock v2\n"),
             "{rendered}"
         );
+        // CHANGES C4: the rewrite also PINS the guard level (ruling IV-3) —
+        // a pre-C4 lock (no `guard` chunk, parsed back as the default L2)
+        // upgrades to a header that names the level. The body lines stay
+        // byte-identical; only the header line grows the `guard L2` chunk.
+        let v1_headerless = v1
+            .strip_prefix("# fitshc test lock v1\n")
+            .unwrap()
+            .replacen(
+                "  kernels aabb, ccdd\n",
+                "  kernels aabb, ccdd  guard L2\n",
+                1,
+            );
         assert_eq!(
             rendered.strip_prefix("# fitshc test lock v2\n").unwrap(),
-            v1.strip_prefix("# fitshc test lock v1\n").unwrap(),
-            "the v1→v2 upgrade must only change the magic line"
+            v1_headerless,
+            "the v1→v2 upgrade changes only the magic line + pins the guard level"
         );
         // A v1 file without the `revert` lines compares as-is against a v2
         // rendering of identical entries (the magic is not part of the header

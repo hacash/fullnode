@@ -233,6 +233,58 @@ impl Tokenizer<'_> {
         ok
     }
 
+    /// §7.3.1 raw identifier: `` `name` `` — an independent token category.
+    /// The content must match `[A-Za-z_][A-Za-z0-9_]*` (ASCII, non-empty, no
+    /// `$`), the keyword table is never consulted and the 30–34 character
+    /// address recognition never runs. An empty body, an illegal character or
+    /// an unclosed backtick is a directed lexical error.
+    pub fn parse_raw_identifier(&mut self, max: usize) -> Rerr {
+        let (at_line, at_col) = self.line_col_at(self.tok_start);
+        let err = |msg: String| -> Error {
+            Error::fault(format!(
+                "{at_line}:{at_col}: raw identifier format invalid: {msg} (write `name` \
+                 — the backticks escape a keyword-named identifier; the name text is \
+                 the identifier)"
+            ))
+        };
+        let mut s = String::new();
+        let mut first = true;
+        loop {
+            if self.idx >= max {
+                return Err(err("not closed (missing '`')".to_string()));
+            }
+            let c = self.texts[self.idx] as char;
+            match c {
+                '`' => {
+                    self.idx += 1;
+                    break;
+                }
+                'a'..='z' | 'A'..='Z' | '_' => {
+                    s.push(c);
+                    first = false;
+                    self.idx += 1;
+                }
+                '0'..='9' if !first => {
+                    s.push(c);
+                    self.idx += 1;
+                }
+                '\n' => {
+                    return Err(err("not closed (missing '`')".to_string()));
+                }
+                other => {
+                    return Err(err(format!(
+                        "illegal character '{other}' (the name must match [A-Za-z_][A-Za-z0-9_]*)"
+                    )));
+                }
+            }
+        }
+        if s.is_empty() {
+            return Err(err("empty name (write `name`)".to_string()));
+        }
+        self.emit(RawIdentifier(s));
+        Ok(())
+    }
+
     pub fn parse_number(&mut self, max: usize, c: char) -> Rerr {
         let mut s = String::new();
         s.push(c);
@@ -273,44 +325,60 @@ impl Tokenizer<'_> {
             }
         }
 
-        // T11: tight-form `Int':'Int` amount literal (e.g. `100:248`). Both
-        // sides of the colon must hug it (no whitespace — the token stream
-        // cannot carry that distinction, so the scan happens here at char
-        // level), the unit must be plain decimal digits closed by a
-        // non-identifier boundary, and the mantissa must be plain decimal
-        // (not `0x`/`0b`/suffix forms). A recognized form converts through
-        // the `field::Amount` authority to an exact zhu integer and lands as
-        // `IntegerWithSuffix(zhu, u64|u128)` — compile-time desugaring, the
-        // bytecode face stays a plain integer literal. An illegal unit,
-        // sub-zhu precision or a >u128 zhu value is a directed tokenize-time
-        // error quoting the source text and the authority's reason. Every
-        // non-matching shape falls through and keeps the legacy
-        // `Integer Colon Integer` stream (spaced `100 : 248` is NOT an
-        // amount literal — the colon stays free for paths, map keys and the
-        // ternary separator).
+        // C4 (plan C4-1/2/3): unit-suffix amount faces. `<mantissa><unit>`
+        // with the lowercase unit spellings (`hac`/`mei` = 248, `zhu` = 240,
+        // `shuo` = 232, `ai` = 224, `miao` = 216) and the exponent face
+        // `<mantissa>h<N>` (N a plain decimal 0–255). The mantissa must be a
+        // decimal integer judged exactly like a type suffix (underscores
+        // stripped, the rest parses as u128); nothing identifier-shaped may
+        // follow the unit/exponent (any trailing letter/digit/underscore
+        // breaks the match and the run falls through to the plain-number
+        // paths). An amount literal emits a BYTES literal: the canonical
+        // `field::Amount` encoding — the same shape `unit_to_hac(unit,
+        // value)` produces (`unit` + `dist` + big-endian mantissa, trailing
+        // zeros canonicalized into the unit, zero as `0:0`) — with type
+        // `bytes`; there is no zhu-integer conversion. An exponent outside
+        // 0–255 or a mantissa beyond Amount's representable range is a
+        // directed tokenize-time error quoting the source text and the
+        // authority's reason. Only lowercase is accepted; a 30–34 character
+        // run that reads as an address stays an address.
+        if suffix_kw.is_none()
+            && (s.len() < 30 || s.len() > 34 || Self::parse_address(&s).is_none())
+            && let Some((mantissa, unit_exp)) = Self::match_amount_unit_face(&s)
+        {
+            let raw = String::from_utf8_lossy(&self.texts[self.tok_start..self.idx])
+                .into_owned();
+            let pre = self.pos_prefix(self.tok_start);
+            let directed = |reason: String| -> Error {
+                Error::fault(format!("{pre}amount literal '{raw}' is invalid: {reason}"))
+            };
+            let amount = field::Amount::from(&format!("{mantissa}:{unit_exp}"))
+                .map_err(|e| directed(e.to_string()))?;
+            self.emit(Bytes(field::Encode::encode(&amount)));
+            return Ok(());
+        }
+
+        // C4 (plan C4-4): the tight-form `Int':'Int` amount literal
+        // (`100:248`) is retired. The colon-hugging scan is kept purely as
+        // the detector: "plain decimal digits immediately followed by a
+        // hugging `':'` and more decimal digits" now answers a directed
+        // error carrying the new spellings. Spaced `100 : 248` (and any
+        // non-matching shape) keeps the legacy `Integer Colon Integer`
+        // stream — the colon stays free for paths, map keys and the ternary
+        // separator.
         if suffix_kw.is_none() && num_part.bytes().all(|b| b.is_ascii_digit())
-            && let Some((unit_digits, unit_end)) = self.scan_amount_unit_after_colon(max) {
-                let raw = String::from_utf8_lossy(&self.texts[self.tok_start..unit_end])
-                    .into_owned();
-                let pre = self.pos_prefix(self.tok_start);
-                let directed = |reason: String| {
-                    Error::fault(format!("{pre}amount literal '{raw}' is invalid: {reason}"))
-                };
-                let amount_text = format!("{num_part}:{unit_digits}");
-                let amount = field::Amount::from(&amount_text)
-                    .map_err(|e| directed(e.to_string()))?;
-                let zhu = amount
-                    .to_zhu_u128_exact()
-                    .map_err(|e| directed(e.to_string()))?;
-                let kw = if zhu <= u64::MAX as u128 {
-                    KwTy::U64
-                } else {
-                    KwTy::U128
-                };
-                self.idx = unit_end;
-                self.emit(IntegerWithSuffix(zhu, kw));
-                return Ok(());
-            }
+            && let Some((unit_digits, unit_end)) = self.scan_amount_unit_after_colon(max)
+        {
+            let raw = String::from_utf8_lossy(&self.texts[self.tok_start..unit_end])
+                .into_owned();
+            let pre = self.pos_prefix(self.tok_start);
+            return Err(Error::fault(format!(
+                "{pre}amount literal '{raw}' is retired — the tight `value:unit` spelling is \
+                 no longer accepted; write the unit-suffix form (`{num_part}hac`; hac/mei = \
+                 248, zhu = 240, shuo = 232, ai = 224, miao = 216) or the exponent form \
+                 `{num_part}h{unit_digits}` (`h<N>`, N 0-255)"
+            )));
+        }
 
         // Parse the number part first
         let token =
@@ -326,13 +394,14 @@ impl Tokenizer<'_> {
         Ok(())
     }
 
-    /// T11 tight-form amount unit scan. `self.idx` sits right after the
-    /// mantissa digits. Recognizes `':'` immediately followed by a decimal
-    /// digit run whose closing boundary is not an identifier character or
-    /// `.`; returns the unit digits and the end offset. Any deviation
-    /// (`':'` absent / spaced, non-digit after the colon, identifier or `.`
-    /// touching the unit's tail — `100:248u8`, `1:2abc`, `1:2.5`) returns
-    /// `None` and the caller keeps the legacy token stream byte-identical.
+    /// T11 tight-form amount unit scan, kept as the C4 retirement detector.
+    /// `self.idx` sits right after the mantissa digits. Recognizes `':'
+    /// immediately followed by a decimal digit run whose closing boundary is
+    /// not an identifier character or `.`; returns the unit digits and the
+    /// end offset. Any deviation (`':'` absent / spaced, non-digit after the
+    /// colon, identifier or `.` touching the unit's tail — `100:248u8`,
+    /// `1:2abc`, `1:2.5`) returns `None` and the caller keeps the legacy
+    /// token stream byte-identical.
     fn scan_amount_unit_after_colon(&self, max: usize) -> Option<(String, usize)> {
         if self.idx >= max || self.texts[self.idx] != b':' {
             return None;
@@ -357,6 +426,70 @@ impl Tokenizer<'_> {
             String::from_utf8_lossy(&self.texts[unit_start..i]).into_owned(),
             i,
         ))
+    }
+
+    /// C4: the amount unit faces of a scanned number run. Returns
+    /// `(mantissa, unit-exponent text)` — the mantissa keeps the type-suffix
+    /// judgment (underscores allowed, the stripped remainder must be a
+    /// non-empty decimal integer), the exponent text is what `field::Amount`
+    /// parses as the `value:unit` unit (0–255; out of range and
+    /// beyond-Amount mantissas surface as the caller's directed error):
+    ///
+    /// - `UnitSuffix`: `<mantissa><unit>` with the lowercase unit spellings
+    ///   `hac`/`mei` (248), `zhu` (240), `shuo` (232), `ai` (224), `miao`
+    ///   (216). Only lowercase — `100HAC` is not a unit face. Nothing
+    ///   identifier-shaped may follow the unit (a trailing letter, digit or
+    ///   underscore defeats the match, e.g. `1hacu8`, `1hac_x`).
+    /// - `Exponent`: `<mantissa>h<N>` with N plain decimal digits (`100h248`).
+    ///   The exponent digits admit no underscores and nothing identifier-
+    ///   shaped may follow (`1h2_4`, `1h240u8` are not faces).
+    ///
+    /// Any non-matching run answers `None` and keeps the legacy token
+    /// stream. (A 30–34 character run that reads as an address never reaches
+    /// here — the caller checks address recognition first.)
+    fn match_amount_unit_face(s: &str) -> Option<(String, String)> {
+        const UNITS: [(&str, u8); 6] = [
+            ("hac", field::UNIT_MEI),
+            ("mei", field::UNIT_MEI),
+            ("zhu", field::UNIT_ZHU),
+            ("shuo", field::UNIT_SHUO),
+            ("ai", field::UNIT_AI),
+            ("miao", field::UNIT_MIAO),
+        ];
+        let decimal_mantissa = |head: &str| -> Option<String> {
+            let digits: String = head.chars().filter(|c| *c != '_').collect();
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                Some(digits)
+            } else {
+                None
+            }
+        };
+        for (unit, exp) in UNITS {
+            if let Some(head) = s.strip_suffix(unit)
+                && let Some(mantissa) = decimal_mantissa(head)
+            {
+                return Some((mantissa, exp.to_string()));
+            }
+        }
+        // Exponent face: every `h` in the run is a candidate split point;
+        // the face wins only when both sides are plain decimal (the head
+        // through the type-suffix judgment, the tail plain digits).
+        for (hpos, ch) in s.char_indices() {
+            if ch != 'h' {
+                continue;
+            }
+            if let (Some(mantissa), Some(exponent)) = (
+                decimal_mantissa(&s[..hpos]),
+                s[hpos + 1..]
+                    .chars()
+                    .all(|c| c.is_ascii_digit())
+                    .then(|| s[hpos + 1..].to_string()),
+            ) && !exponent.is_empty()
+            {
+                return Some((mantissa, exponent));
+            }
+        }
+        None
     }
 
     pub fn parse_symbol(&mut self, max: usize, c: char) -> Rerr {
@@ -420,11 +553,13 @@ impl Tokenizer<'_> {
         Ok(())
     }
 
-    /// Single-quoted literal (T7): `'a'` stays the historical one-byte
-    /// `Character` token; a longer body `'debug a'` tokenizes as `Bytes`
-    /// (same as a double-quoted string), so `log('my.tag', x)` and
-    /// friends accept readable multi-char tags. Empty `''` remains an error,
-    /// and escapes follow the double-quoted rules.
+    /// Single-quoted literal (D-S11 quote bisection, plan §8.9): `'k'` is
+    /// the one-character form and stays the historical `Character` token (a
+    /// U8 byte). A longer body is retired with a directed compile error
+    /// pointing at the double-quoted string spelling (it used to tokenize as
+    /// `Bytes`; both spellings produced the same bytes, so migrating is a
+    /// pure re-quote). Empty `''` remains an error, and escapes follow the
+    /// double-quoted rules.
     pub fn parse_char(&mut self, max: usize, _c: char) -> Rerr {
         let err_msg = format!(
             "{}char format invalid",
@@ -460,7 +595,17 @@ impl Tokenizer<'_> {
         if s.len() == 1 {
             self.emit(Character(s[0]));
         } else if s.len() > 1 {
-            self.emit(Bytes(s));
+            // D-S11: the multi-character form is retired — same bytes as the
+            // double-quoted spelling, so the fix is a pure re-quote.
+            let spelled = String::from_utf8_lossy(&s);
+            return Err(Error::fault(format!(
+                "{}'{}' is retired — a single-quoted literal is one character \
+                 (a U8 byte, e.g. 'k'); write the string as a double-quoted \
+                 \"{}\" literal (plan §8.9 D-S11)",
+                self.pos_prefix(self.tok_start),
+                spelled,
+                spelled
+            )));
         } else {
             return Err(err_msg.clone().into());
         }
@@ -491,6 +636,7 @@ impl Tokenizer<'_> {
                 | '^' => self.parse_symbol(max, c)?,
                 '"' => self.parse_bytes(max, c)?,
                 '\'' => self.parse_char(max, c)?,
+                '`' => self.parse_raw_identifier(max)?,
                 ' ' | '\n' | '\r' | '\t' => {} // ignore
                 _ => {
                     return Err(Error::fault(format!(

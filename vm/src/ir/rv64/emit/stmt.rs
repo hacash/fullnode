@@ -249,6 +249,15 @@ impl<'a> Lower<'a> {
         if let Some(w) = node.as_any().downcast_ref::<IRNodeWrapOne>() {
             return self.stmt_one(&*w.node, keep);
         }
+        // C3-R1: struct wrapper transparency — the numbering mirror
+        // (`WebWalk::walk_stmt`) applies the same unwraps, so the statement
+        // count stays aligned.
+        if let Some(n) = node.as_any().downcast_ref::<IRNodeTyped>() {
+            return self.stmt_one(&*n.node, keep);
+        }
+        if let Some(f) = node.as_any().downcast_ref::<IRNodeFieldRead>() {
+            return self.stmt_one(&*f.read, keep);
+        }
         // Debug side-channel: attribute the emitted bytes to the statement's
         // walk-index range. Mirrors `WebWalk::walk_stmt` numbering (every
         // statement node counts exactly one idx, consumed by the inner call).
@@ -365,6 +374,348 @@ impl<'a> Lower<'a> {
                 .unwrap_or(false);
             return self.emit_xop_stmt(idx, lxop, value, w, xop_old_nil);
         }
+        // C3-R6/S2: the struct field compound `q.x op= v` — the §8.10 9-leaf
+        // statement array (see `field_compound_stmt_parts`). Consumed with
+        // exactly the plain item-compound semantics (`emit_item_compound`):
+        // RHS-first value/index evals at their own sub positions (value=+1,
+        // receiver=+2, index=+3 — the same layout the 5-sub fragment has),
+        // then the DUPN/ITEMGET/ROLL/op/ITEMSET/POP leaf positions +4..+9
+        // carry no events. The cursor parks on the POP's position; the next
+        // statement counts from base+10.
+        if let Some((value, receiver, index, aop)) = field_compound_stmt_parts(node) {
+            if keep {
+                return errf!(
+                    "rv64 lower: opcode ITEMSET is outside the translatable kernel subset \
+                     (the compound-assignment result is a list value)"
+                );
+            }
+            let base = self.web_idx;
+            self.emit_item_compound(value, receiver, index, aop)?;
+            self.web_idx = base + 9;
+            return Ok(());
+        }
+        // C3-R6/S2: the struct field write `q.x = v` — the §8.10 statement
+        // array (`recv; idx; *v*; ITEMSET; POP`, see `field_write_stmt_parts`).
+        // Interpreter order (index, then value) at the sub positions the web
+        // walk recorded (+2 / +3; the receiver GET is consumed statically at
+        // +1, the ITEMSET/POP leaves at +4/+5 carry no events).
+        if let Some((receiver, index, value)) = field_write_stmt_parts(node) {
+            if keep {
+                return errf!(
+                    "rv64 lower: opcode ITEMSET is outside the translatable kernel subset \
+                     (the item_set result is a container value)"
+                );
+            }
+            let s = self.list_slot_of(receiver, Bytecode::ITEMSET)?;
+            let base = self.web_idx;
+            self.emit_itemset_write_homes(index, value, s, base + 2, base + 3)?;
+            self.web_idx = base + 5;
+            return Ok(());
+        }
+        // C3-B2 S4: the value-container field compound `coll[i].x op= v` —
+        // the D-S16 chain on a struct container row (see
+        // item_field_compound_stmt_parts). Native order = interpreter stack
+        // order: RHS value at +1, the coll GET consumed statically at +2,
+        // the index at +3 — its 72/85 faces fire BEFORE the old read (the
+        // interpreter's itemget order); the shuffle/read leaves carry no
+        // events. The old field bytes load in place, the checked op runs at
+        // the field width, the BE result stores back at the row offset
+        // (fresh row copies never alias — the value-copy semantics).
+        if let Some((value, coll, idx, off, aop)) = item_field_compound_stmt_parts(node) {
+            if keep {
+                return errf!(
+                    "rv64 lower: opcode ITEMSET is outside the translatable kernel subset \
+                     (the compound-assignment result is a container value)"
+                );
+            }
+            let Some(s) = slot_get_index(coll)
+                .map(|i| i as usize)
+                .filter(|&i| matches!(self.lists.kind.get(i), Some(ListKind::FrameBytes { .. })))
+            else {
+                return errf!(
+                    "rv64 lower: opcode BUFSET is outside the translatable kernel subset \
+                     (internal: field compound on a non-FrameBytes container)"
+                );
+            };
+            let ListKind::FrameBytes { n, nb } = self.lists.kind[s] else {
+                unreachable!("arm filtered the kind")
+            };
+            let base_row = self.list_data_off[s];
+            debug_assert!(base_row >= 0, "list data block missing from the frame plan");
+            let m = node
+                .as_any()
+                .downcast_ref::<IRNodeArray>()
+                .map(|a| a.subs.len())
+                .unwrap_or(13);
+            let base = self.web_idx;
+            // field width from the read form: {BYTE} = u8, else the len
+            // literal (the plan gate checked off + fw ≤ nb — the BYTE/CUT
+            // faces are structurally dead)
+            let fw = node
+                .as_any()
+                .downcast_ref::<IRNodeArray>()
+                .and_then(|a| {
+                    a.subs[7]
+                        .as_any()
+                        .downcast_ref::<IRNodeParam1>()
+                        .map(|p| p.para as u32)
+                })
+                .unwrap_or(1)
+                .max(1);
+            // 1. RHS value at its own web home (+1)
+            self.web_idx = base + 1;
+            self.eval_int(value)?;
+            let vr = loc_reg(self.vstack[self.vstack.len() - 1]);
+            // 2. the index (+3) with the faces before the old read
+            self.web_idx = base + 3;
+            let kr = self.framebytes_index(idx, n)?;
+            // 3. the old field bytes: BE load of fw bytes at row+off
+            let old = self.push_vreg();
+            let sc2 = self.asm.sc2;
+            let a0 = self.a0;
+            self.framebytes_row_addr(kr, nb, base_row);
+            self.asm.mv(old, ZERO);
+            for j in 0..fw {
+                self.asm.lbu(a0, sc2, off as i32 + j as i32);
+                self.asm.slli_(a0, a0, 8 * (fw - 1 - j));
+                self.asm.or_(old, old, a0);
+            }
+            // 4. the checked op at the field width (bits)
+            self.emit_arith(aop, old, vr, fw * 8)?;
+            // 5. the BE result bytes store back at row+off (sc2 recomputed —
+            // the arith may have used the scratches)
+            self.framebytes_row_addr(kr, nb, base_row);
+            for j in 0..fw {
+                self.asm.srli_(a0, old, 8 * (fw - 1 - j));
+                self.asm.sb(a0, sc2, off as i32 + j as i32);
+            }
+            // the evaluation entries: the old-value scratch, the index,
+            // the RHS value (top to bottom)
+            for _ in 0..3 {
+                let _ = self.pop_vreg();
+            }
+            self.web_idx = base + m;
+            return Ok(());
+        }
+        // C3-B2 S4: the value-container field patch `coll[i].x = v` — the
+        // D-S10 chain on a struct container row (see
+        // item_field_patch_stmt_parts). The coll GET is consumed statically
+        // at +1; the index at +2 (its faces before the value — the
+        // interpreter's itemget order); the value at +6; the BE bytes store
+        // at the row offset; the cursor parks on the POP's position (+9).
+        if let Some((coll, idx, value, off)) = item_field_patch_stmt_parts(node) {
+            if keep {
+                return errf!(
+                    "rv64 lower: opcode ITEMSET is outside the translatable kernel subset \
+                     (the item_set result is a container value)"
+                );
+            }
+            let Some(s) = slot_get_index(coll)
+                .map(|i| i as usize)
+                .filter(|&i| matches!(self.lists.kind.get(i), Some(ListKind::FrameBytes { .. })))
+            else {
+                return errf!(
+                    "rv64 lower: opcode BUFSET is outside the translatable kernel subset \
+                     (internal: field patch on a non-FrameBytes container)"
+                );
+            };
+            let ListKind::FrameBytes { n, nb } = self.lists.kind[s] else {
+                unreachable!("arm filtered the kind")
+            };
+            let base = self.web_idx;
+            // 1. the index (+2) with its faces
+            self.web_idx = base + 2;
+            let kr = self.framebytes_index(idx, n)?;
+            // 2. the value at its own web home (+6); the Nil extract face
+            // (91 — the interpreter's buf_set BytesHandle on a Nil scalar)
+            self.web_idx = base + 6;
+            let lv = self.nil_val(value);
+            self.eval(value)?;
+            let ent = self.value_entries(value)?;
+            if lv {
+                let d = self.vstack.len() - if ent == 2 { 2 } else { 1 };
+                self.nil_guard_tag(d, 91);
+            }
+            // 3. the BE bytes of the value at the row offset — the u128
+            // pair materializes first (hi || lo), the narrow widths store
+            // straight from the value's register
+            let sc2 = self.asm.sc2;
+            let a0 = self.a0;
+            let base_row = self.list_data_off[s];
+            debug_assert!(base_row >= 0, "list data block missing from the frame plan");
+            if ent == 2 {
+                // pop (hi, lo) — 16 BE bytes from the pair
+                let hi = loc_reg(self.vstack[self.vstack.len() - 1]);
+                let lo = loc_reg(self.vstack[self.vstack.len() - 2]);
+                self.framebytes_row_addr(kr, nb, base_row);
+                for (half, base_j) in [(hi, 0i32), (lo, 8)] {
+                    for j in 0..8u32 {
+                        self.asm.srli_(a0, half, 8 * (7 - j));
+                        self.asm.sb(a0, sc2, off as i32 + base_j + j as i32);
+                    }
+                }
+                let _ = self.pop_vreg();
+                let _ = self.pop_vreg();
+            } else {
+                let vv = loc_reg(self.vstack[self.vstack.len() - 1]);
+                let wv = ((self.int_width(value).unwrap_or(64)) / 8).max(1) as u32;
+                self.framebytes_row_addr(kr, nb, base_row);
+                for j in 0..wv {
+                    self.asm.srli_(a0, vv, 8 * (wv - 1 - j));
+                    self.asm.sb(a0, sc2, off as i32 + j as i32);
+                }
+                let _ = self.pop_vreg();
+            }
+            // the index entry (framebytes_index leaves it on the stack)
+            let _ = self.pop_vreg();
+            self.web_idx = base + 9;
+            return Ok(());
+        }
+        // C3-B2 R4: the value-form field compound `p.x op= v` — the D-S16
+        // chain on the struct's BYTES slot (see value_field_compound_stmt_parts).
+        // Native order = interpreter stack order: RHS value at +1 (its own web
+        // home), the receiver GET consumed statically at +2, the offset at +3
+        // and the shuffle/read leaves at +4.. carry no events; the read faces
+        // keep their chain positions ({BYTE} → 71, {CUT} → 42), the checked
+        // arithmetic runs at the field width, then the patch through
+        // emit_bufset_patch and the PUT tail store at +n.
+        if let Some((value, receiver, ost, put_slot, aop)) = value_field_compound_stmt_parts(node) {
+            if keep {
+                return errf!(
+                    "rv64 lower: opcode BUFSET is outside the translatable kernel subset \
+                     (the patched buffer is a bytes value)"
+                );
+            }
+            let s = self.list_slot_of_bytes(receiver, Bytecode::BUFSET)?;
+            let n = node
+                .as_any()
+                .downcast_ref::<IRNodeArray>()
+                .map(|a| a.subs.len())
+                .unwrap_or(9);
+            let base = self.web_idx;
+            // field width from the read form: {BYTE} = u8, else the len literal
+            let fw = node
+                .as_any()
+                .downcast_ref::<IRNodeArray>()
+                .and_then(|a| {
+                    a.subs[4]
+                        .as_any()
+                        .downcast_ref::<IRNodeParam1>()
+                        .map(|p| p.para as u32)
+                })
+                .unwrap_or(1)
+                .max(1);
+            if fw > 8 {
+                return errf!(
+                    "rv64 lower: opcode BUFSET is outside the translatable kernel subset \
+                     (the compound field read of a u128 field has no lowering yet — the \
+                     plain `p.x = v` patch lowers)"
+                );
+            }
+            let off = crate::lang::ir_literal_value(ost)
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract_u128().ok())
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| {
+                    "rv64 lower: opcode BUFSET is outside the translatable kernel subset \
+                     (internal: the field offset is not a literal)"
+                        .to_string()
+                })?;
+            // 1. RHS value (its own web home, +1)
+            self.web_idx = base + 1;
+            self.eval_int(value)?;
+            // 2. the receiver descriptor: the home lookup at the GET's own
+            // position (+2 — the INV segment the web walk recorded), the
+            // chain's stack copy IS this descriptor (GET of a bytes slot
+            // copies the {ptr, len}, premise 24)
+            self.web_idx = base + 2;
+            let banked = self.bank_bytes(s as u8);
+            let (rp, rl) = match banked {
+                Some((bp, bl)) => (bp, bl),
+                None => {
+                    let coff = self.slot_offset(s as u8);
+                    let rp = self.push_vreg();
+                    let rl = self.push_vreg();
+                    self.asm.ld(rp, S0, coff);
+                    self.asm.ld(rl, S0, coff + 8);
+                    (rp, rl)
+                }
+            };
+            // 3. the old value register + read faces at the read leaves'
+            // chain position ({BYTE} = 71 on off >= len; {CUT} = 42 on
+            // off + fw > len)
+            let old = self.push_vreg();
+            let sc1 = self.asm.sc1;
+            let sc2 = self.asm.sc2;
+            if fw == 1 {
+                self.asm.li(sc1, off as u64);
+                self.asm.bgeu(sc1, rl, self.fault_cast);
+            } else {
+                let l42 = self.nil_thunk(42);
+                self.asm.li(sc1, off as u64 + fw as u64);
+                self.asm.bltu(rl, sc1, l42);
+            }
+            self.asm.mv(old, ZERO);
+            for j in 0..fw {
+                self.asm.lbu(sc2, rp, off as i32 + j as i32);
+                self.asm.slli_(sc2, sc2, 8 * (fw - 1 - j));
+                self.asm.or_(old, old, sc2);
+            }
+            // 4. the checked op at the field width in bits (the D3
+            // exact-width law: result width == field width)
+            let v_pos = self.vstack.len() - if banked.is_some() { 2 } else { 4 };
+            let v = loc_reg(self.vstack[v_pos]);
+            self.emit_arith(aop, old, v, fw * 8)?;
+            // pops top-down: old (its reg carries the sum), the unbanked
+            // descriptor pair, then the value — the stack empties to the
+            // offset literal below
+            let _ = self.pop_vreg(); // old
+            if banked.is_none() {
+                let _ = self.pop_vreg(); // descriptor len
+                let _ = self.pop_vreg(); // descriptor ptr
+            }
+            let _ = self.pop_vreg(); // value
+            // the offset literal rides BELOW the BE bytes pair (the patch
+            // body's [ost, sp, sl] shape)
+            self.web_idx = base + 3;
+            self.eval_int(ost)?;
+            self.emit_cbytes_from_reg(old, fw * 8)?;
+            // 6. the patch (the same faces as the plain buf_set arm): the
+            // patch body's receiver home lookup stays at the GET's own
+            // position (+2 — the only web-recorded read of the slot in
+            // this chain), then the PUT tail store at +n
+            self.web_idx = base + 2;
+            self.emit_bufset_patch(
+                s,
+                false,
+                Some(fw * 8),
+                self.tracked.get(s).copied().unwrap_or(false),
+            )?;
+            self.web_idx = base + n;
+            self.store_vstack_bytes_pair(s as usize)?;
+            return Ok(());
+        }
+        // C3-B2 R4: the value-form field write `p.x = v` — the §8.10 chain
+        // on the struct's BYTES slot (see value_field_write_stmt_parts).
+        // The receiver GET is consumed statically at +1; ost (+2, a schema
+        // constant literal) and src (+3) evaluate through emit_bufset at
+        // the src's own web home; the PUT tail stores at +5.
+        if let Some((receiver, ost, src, put_slot)) = value_field_write_stmt_parts(node) {
+            if keep {
+                return errf!(
+                    "rv64 lower: opcode BUFSET is outside the translatable kernel subset \
+                     (the patched buffer is a bytes value)"
+                );
+            }
+            let s = self.list_slot_of_bytes(receiver, Bytecode::BUFSET)?;
+            let base = self.web_idx;
+            self.web_idx = base + 3; // src's home (+3); ost is event-free
+            self.emit_bufset(s, ost, src)?;
+            self.web_idx = base + 5;
+            self.store_vstack_bytes_pair(s as usize)?;
+            return Ok(());
+        }
         let op = Bytecode::try_from_u8(node.bytecode()).map_err(|e| format!("rv64 lower: {e}"))?;
         use Bytecode::*;
         match op {
@@ -373,10 +724,59 @@ impl<'a> Lower<'a> {
                     .as_any()
                     .downcast_ref::<IRNodeArray>()
                     .ok_or("rv64 lower: block node shape unexpected")?;
+                // C3-B2 S1: the body-level decode guard block — the whole
+                // array is one native unit; its value (the input wire)
+                // stays for the consumer (a kept tail or the next sub's
+                // operand pop — the raw chain's stack contract)
+                if let Some((wire, size, addrs, bools)) = decode_guard_block_parts(node) {
+                    return self.emit_decode_guard_block(wire, size, &addrs, &bools);
+                }
                 let keep_last = keep && matches!(op, IRBLOCKR | IRLIST);
                 let last = arr.subs.len().saturating_sub(1);
                 let mut i = 0usize;
                 while i < arr.subs.len() {
+                    // C3-B3 R5 (+ the B3 S5 residue): the injected ENTRY
+                    // decode guard run (the kernel parameter's guard,
+                    // armed L3-only — ruling IV-1). One native unit: the
+                    // slot GET evaluates to the wire descriptor, the
+                    // length check faults assert(1) on a mismatch, each
+                    // eager address unit faults the CTO's CastFail(71) on
+                    // a non-supported version byte, each C5-4 bool unit
+                    // faults when its field byte is not the canonical 0/1,
+                    // and the tail POP drops the wire. Faces in
+                    // interpreter order: the length AST, then the address
+                    // CTOs, then the bool ASTs.
+                    if let Some((size, addr_offs, bool_offs, consumed)) =
+                        entry_guard_run_parts(&arr.subs, i)
+                    {
+                        self.eval(&*arr.subs[i])?;
+                        let len = loc_reg(self.vstack[self.vstack.len() - 1]);
+                        let ok = self.asm.new_label();
+                        self.li_k(self.asm.sc1, size);
+                        self.asm.beq(len, self.asm.sc1, ok);
+                        self.trap(1);
+                        self.place(ok);
+                        let ptr = loc_reg(self.vstack[self.vstack.len() - 2]);
+                        for off in &addr_offs {
+                            self.emit_guard_addr_version_check(ptr, *off)?;
+                        }
+                        for off in &bool_offs {
+                            let okb = self.asm.new_label();
+                            // the field byte ≤ 1 (the canonical bool law —
+                            // the raw LE against 1)
+                            self.asm.lbu(self.asm.sc2, ptr, *off as i32);
+                            self.li_k(self.asm.sc1, 2);
+                            self.asm.bltu(self.asm.sc2, self.asm.sc1, okb);
+                            self.trap(1);
+                            self.place(okb);
+                        }
+                        // the tail POP drops the wire descriptor
+                        let _ = self.pop_vreg();
+                        let _ = self.pop_vreg();
+                        self.web_idx += consumed;
+                        i += consumed;
+                        continue;
+                    }
                     // statement-position runs of `if x == K { slot = V }`
                     // collapse into one table lookup (arms are statements:
                     // no value-position interaction; a kept-last value is
@@ -403,6 +803,34 @@ impl<'a> Lower<'a> {
                             stmt_walk_count(&*arr.subs[i]) + stmt_walk_count(&*arr.subs[i + 1]);
                         self.emit_pair(&*arr.subs[i], ins)?;
                         i += 2;
+                        continue;
+                    }
+                    // C3-B2 R3: a fold root here consumes the assembly span
+                    // natively at the span's own per-sub web positions (the
+                    // emitter advances the cursor; the keep/drop check
+                    // below is bypassed — the folded value replaces the
+                    // ITEMCAT result and a non-kept tail drops it here,
+                    // mirroring the arm's own value pop)
+                    if let Some((n, span)) = self.packcat_span_at(&arr.subs, i) {
+                        let span = span;
+                        let kept = keep_last && i + span == arr.subs.len();
+                        let sub_base = self.web_idx;
+                        self.emit_packcat_fold(&arr.subs[i..i + span], n, Some(sub_base))?;
+                        self.web_idx = sub_base + span - 1;
+                        // C1/D3-a: the dynamic-total assert tail rides the
+                        // fold — one native compare at the tail's own
+                        // per-sub web positions (no slot events)
+                        if assembly_assert_tail(&arr.subs, i + span) {
+                            self.emit_assembly_total_assert()?;
+                            self.web_idx += 5;
+                            i += 5;
+                        }
+                        if !kept {
+                            for _ in 0..2 {
+                                self.pop_vreg(); // the bytes descriptor pair
+                            }
+                        }
+                        i += span;
                         continue;
                     }
                     let k = keep_last && i == last && n.hasretval();
@@ -722,7 +1150,20 @@ impl<'a> Lower<'a> {
                 ) {
                     return self.emit_map_itemset_stmt(n);
                 }
-                let s = self.list_slot_of(&*n.subx, op)?;
+                // C3-B2 S4: a struct container (ListBytes + FrameBytes
+                // kind) routes to its fixed-row store; other receivers keep
+                // the plain itemset
+                let s = match slot_get_index(&*n.subx).map(|i| i as usize) {
+                    Some(i)
+                        if matches!(self.lists.kind.get(i), Some(ListKind::FrameBytes { .. })) =>
+                    {
+                        i
+                    }
+                    _ => self.list_slot_of(&*n.subx, op)?,
+                };
+                if matches!(self.lists.kind.get(s), Some(ListKind::FrameBytes { .. })) {
+                    return self.emit_framebytes_itemset_write(&*n.suby, &*n.subz, s);
+                }
                 self.emit_itemset_write(&*n.suby, &*n.subz, s)
             }
             // T16/T17: the map and list mutation statements (the receiver
@@ -1133,7 +1574,16 @@ impl<'a> Lower<'a> {
         // one shared object), CLONE-bind (the deep copy),
         // receiver-yielding mutation results, a CHOOSE select and
         // the always-faulting KEYS/VALUES(list).
-        if matches!(self.slot.get(idx as usize), Some(SlotTy::List)) {
+        // C3-B2 S4: a struct container slot (ListBytes + FrameBytes kind)
+        // routes like a List — the creation fills the frame rows; a
+        // map-snapshot ListBytes keeps its own paths above
+        if matches!(self.slot.get(idx as usize), Some(SlotTy::List))
+            || matches!(self.slot.get(idx as usize), Some(SlotTy::ListBytes))
+                && matches!(
+                    self.lists.kind.get(idx as usize),
+                    Some(ListKind::FrameBytes { .. })
+                )
+        {
             if let Some(bind) = list_bind_src(src, self.slot) {
                 return self.emit_put_list_bind(idx, src, bind);
             }

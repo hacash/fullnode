@@ -57,7 +57,8 @@ pub(super) fn cmd_run(args: &[String]) -> Result<(), String> {
         Some("fitsh") => {
             let source =
                 fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-            let (name, bytes) = fitshc::single_body_kernel(path, &source, &cap)?;
+            let (name, bytes) =
+                fitshc::single_body_kernel(path, &source, &cap, vm::lang::syntax::GuardLevel::L2)?;
             let c = vm::fitshc::kernel::decode_container(&bytes).map_err(|e| e.to_string())?;
             println!(
                 "built {} (kernel '{name}', profile {:#04x}, mem {} KiB, image {} B)",

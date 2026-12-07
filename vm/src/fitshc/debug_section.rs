@@ -210,10 +210,8 @@ contract Pool {
 debug basic {
     account alice = "alice-pass"
 
-    test one {
-        call by alice {
-            assert Pool:swap(1) == 2
-        }
+    function one() {
+        assert Pool:swap(1) == 2
     }
 }
 
@@ -274,7 +272,7 @@ contract Pool {
 
     #[test]
     fn tests_only_file_needs_the_tests_entry() {
-        let src = "pragma fitsh 1.0.0\ndebug only {\n    test t { call { } }\n}\n";
+        let src = "pragma fitsh 1.0.0\ndebug only {\n    function t() { }\n}\n";
         assert!(
             compile_with_rv64im(src, &[]).is_err(),
             "legacy entry must keep requiring a contract"
@@ -325,15 +323,17 @@ contract Pool {
     }
 
     #[test]
-    fn source_colon_address_is_a_syntax_error() {
+    fn source_colon_address_compiles_as_inline_slot() {
         let src = "pragma fitsh 1.0.0\ncontract Pool {\n    library [AmmBase: Qo9NqVzymnbkpEw2SwxEtmXbwrMYhbis9]\n}\n";
-        let err = match compile_with_rv64im_and_tests_at(Some("c.fitsh"), src, &[], &[], &[], &[]) {
-            Ok(_) => panic!("expected colon-address syntax error"),
-            Err(e) => e.to_string(),
-        };
+        let (_, tests, _) =
+            compile_with_rv64im_and_tests_at(Some("c.fitsh"), src, &[], &[], &[], &[])
+                .unwrap_or_else(|e| panic!("{e}"));
+        // The inline address is a concrete source-level default: nothing is
+        // left unresolved for the runner to fill in.
         assert!(
-            err.contains("addresses do not belong in fitsh source"),
-            "{err}"
+            tests.unresolved_addrs.is_empty(),
+            "{:?}",
+            tests.unresolved_addrs
         );
     }
 
@@ -404,6 +404,7 @@ contract Pool {
             true,
             &[],
             false,
+            crate::lang::syntax::GuardLevel::L2,
             false,
             &[],
         )
@@ -469,6 +470,7 @@ contract Pool {
             false,
             &[],
             false,
+            crate::lang::syntax::GuardLevel::L2,
             false,
             &[],
         )

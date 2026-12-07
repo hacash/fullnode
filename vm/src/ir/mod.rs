@@ -84,6 +84,14 @@ impl std::fmt::Debug for dyn IRNode {
 include!("node.rs");
 include!("parse.rs");
 
+/// struct schema + layout resolution + the L1 inferred-type sideband
+/// (plan FITSH-HALF-TYPE §8.2/§8.3; codec-safe like the node model).
+pub mod struct_schema;
+pub use struct_schema::{
+    ContainerElemShape, ContainerElemTy, ContainerTypeShape, FlatLeaf, L1Ty, NestedField,
+    PathTarget, StructField, StructFieldTy, StructLayout, StructRefShape, StructSchema, VarField,
+};
+
 // Prototype IR→RV64IM lowering (feasibility probe; see rv64.rs module docs).
 #[cfg(feature = "execute")]
 pub mod rv64;
@@ -273,6 +281,16 @@ pub fn push_addr(a: Address) -> Box<dyn IRNode> {
     para.push(Address::SIZE as u8);
     a.encode_to(&mut para);
     push_single_p1_hr(true, CTO, ValueTy::Address as u8, mk_ps(true, PBUF, para))
+}
+
+/// C8 (plan §C8): mark a cloned constant node as a named-constant reference
+/// (read-only variable face — see [`IRNodeConstRef`]). One marker per
+/// independent reference; the C9 emitter reads these as value-slot regions.
+/// C9 wire-A: `name` is the constant's slot name, carried so the emission
+/// recorder (`compile.rs`) can label each region and the front end can
+/// reconcile reference counts against the table.
+pub fn push_const_ref(node: Box<dyn IRNode>, name: std::sync::Arc<str>) -> Box<dyn IRNode> {
+    Box::new(IRNodeConstRef { node, name })
 }
 
 pub fn push_bytes(b: &[u8]) -> Ret<Box<dyn IRNode>> {

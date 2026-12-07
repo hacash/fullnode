@@ -57,7 +57,10 @@ impl<'a> Formater<'a> {
             let param_count = map.param_names().map(|v| v.len()).unwrap_or(0);
             if (slot as usize >= param_count || self.opt.trim_param_unpack)
                 && let Some(name) = map.slot(slot) {
-                    return name.clone();
+                    // §7.3.1 K7: a name that spells a reserved keyword is
+                    // rendered with its backtick escape so the decompiled
+                    // source is legal again and recompiles identically.
+                    return crate::lang::escape_ident_name(name);
                 }
         }
         format!("${}", slot)
@@ -85,7 +88,10 @@ impl<'a> Formater<'a> {
         if let Some(func) = self.resolve_func_name(sig) {
             let calc = calc_func_sign(&func);
             if sig == &calc[..] {
-                return func;
+                // §7.3.1 K7: a keyword-named function renders as `` `name` ``
+                // — legal source in every position it prints (declaration
+                // headers and selectors alike), same selector bytes.
+                return crate::lang::escape_ident_name(&func);
             }
         }
         format!("0x{}", hex::encode(sig))
@@ -513,7 +519,18 @@ impl<'a> Formater<'a> {
                 ));
             }
             if let Some(elements) = self.extract_args_elements(arr.inst, &arr.subs) {
-                return Some(format!("{}tuple({})", prefix, elements.join(", ")));
+                // D-S9 (plan §8.9): the composite literal `tuple { .. }` is
+                // the one source form; recompiling rebuilds the same
+                // PACKTUPLE array byte-identically.
+                let args = elements.join(", ");
+                let mut buf = format!("{}tuple {{", prefix);
+                if !args.is_empty() {
+                    buf.push(' ');
+                    buf.push_str(&args);
+                    buf.push(' ');
+                }
+                buf.push('}');
+                return Some(buf);
             }
             if let Some(pairs) = self.extract_map_elements(arr.inst, &arr.subs) {
                 let inner = pairs

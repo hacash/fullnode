@@ -1099,6 +1099,8 @@ mod wp10_payload_tests {
             None,
             false,
             false,
+            vm::lang::syntax::GuardLevel::L2,
+            Vec::new(),
             Vec::new(),
         )
         .unwrap_or_else(|e| panic!("compile {name}: {e}"))

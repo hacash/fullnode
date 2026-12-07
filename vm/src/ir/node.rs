@@ -717,6 +717,204 @@ impl IRNode for IRNodeWrapOne {
 
 /*************************************/
 
+/// M2-core: a transparent type-attachment wrapper (plan §8.6 item 3, L1
+/// sideband). Serialization, codegen and print delegate to the inner node —
+/// the codec and the decompiler see exactly the wrapped instructions; the
+/// parser consumes `l1` to type field accesses, `as` retyping and
+/// construction results. `hrtv` lets stack fragments (decode guards built
+/// from statement-shaped subs) declare their honest stack effect.
+#[derive(Debug, Clone)]
+pub struct IRNodeTyped {
+    pub hrtv: bool,
+    pub node: Box<dyn IRNode>,
+    pub l1: crate::ir::struct_schema::L1Ty,
+}
+
+impl IRNode for IRNodeTyped {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn subs(&self) -> usize {
+        self.node.subs()
+    }
+    fn hasretval(&self) -> bool {
+        self.hrtv
+    }
+    fn bytecode(&self) -> u8 {
+        self.node.bytecode()
+    }
+
+    #[cfg(feature = "syntax")]
+    fn checkretval(&self) -> Rerr {
+        if self.hrtv {
+            return Ok(());
+        }
+        self.node.checkretval()
+    }
+
+    #[cfg(feature = "syntax")]
+    fn codegen_into(&self, buf: &mut Vec<u8>) -> VmrtRes<()> {
+        self.node.codegen_into(buf)
+    }
+
+    #[cfg(feature = "syntax")]
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
+        self.node.serialize()
+    }
+    fn print(&self) -> String {
+        self.node.print()
+    }
+}
+
+/*************************************/
+
+/// C8 (plan §C8): a named-constant reference inside a function body. The
+/// parser wraps every reference resolved through a `SymbolEntryV2::Const`
+/// (`syntax/context.rs::resolve_symbol`) in this marker; the wrapped node is
+/// the constant's whole compile-time face (the push + cast chain that C9's
+/// value-slot regions cover — one marker per independent reference).
+///
+/// Fully transparent at emission: `bytecode` / `hasretval` / `codegen_into`
+/// / `serialize` / `print` delegate, so the emitted bytes are byte-identical
+/// to the pre-C8 inlined chain. What the marker changes is the FOLD law: the
+/// constant-folder treats a marker operand as a read-only variable face —
+/// never a fold participant (`combine_uint_literals` keeps the pair raw),
+/// while the width machinery (`literal_inner`, `l1_of`, rv64's
+/// `children`/`shape_view`) sees through it so cluster checks, comparison
+/// width-alignment casts and value extraction keep working.
+///
+/// This node type is the C9 emission-time region signal: the emitter's walk
+/// (plan C9 task 2) downcasts it to bracket one relocation region per
+/// reference. Never strip it during IR construction.
+///
+/// C9 wire-A: the marker carries the constant's SLOT NAME (`name`, set at the
+/// single wrap point `resolve_symbol`) and its own `codegen_into` records the
+/// emitted chain's [start, end) span into the emission-time relocation
+/// recorder (`compile.rs` — the sub-buffer splice points fold the frames into
+/// final function-code coordinates). The name is metadata only: emission
+/// bytes are unchanged.
+#[derive(Debug, Clone)]
+pub struct IRNodeConstRef {
+    pub node: Box<dyn IRNode>,
+    pub name: std::sync::Arc<str>,
+}
+
+impl IRNode for IRNodeConstRef {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn subs(&self) -> usize {
+        self.node.subs()
+    }
+    fn hasretval(&self) -> bool {
+        self.node.hasretval()
+    }
+    fn bytecode(&self) -> u8 {
+        self.node.bytecode()
+    }
+
+    #[cfg(feature = "syntax")]
+    fn codegen_into(&self, buf: &mut Vec<u8>) -> VmrtRes<()> {
+        let start = buf.len();
+        let res = self.node.codegen_into(buf);
+        if res.is_ok() {
+            // C9 task 2: this chain IS one relocation region. The recorder is
+            // inert outside an emission window (test/inspection paths).
+            crate::ir::c9_record_region(&self.name, start, buf.len());
+        }
+        res
+    }
+
+    #[cfg(feature = "syntax")]
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
+        self.node.serialize()
+    }
+    fn print(&self) -> String {
+        self.node.print()
+    }
+}
+
+/*************************************/
+
+/// Kind of the receiver a value-form struct field access hangs off — the
+/// field WRITE lowering needs it to pick the write-back instruction
+/// (slot `PUT` vs container `ITEMSET`; plan §8.10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldBaseKind {
+    /// A local slot (`GET idx`): write-back is `PUT idx`.
+    Slot(u8),
+    /// A container item (`ITEMGET`): write-back is `ITEMSET` (the D-S10
+    /// value-item patch; reachable once containers carry element types).
+    ItemGet,
+    /// A direct field of a reference-form struct (`q.x`): write-back is
+    /// in-place `ITEMSET` at `ref_idx` (plan §8.10).
+    RefItem(u8),
+    /// A scalar leaf inside a nested value-form field of a reference-form
+    /// struct (`q.a.x`): read is `ITEMGET(q, ref_idx)` + fixed CUT/BYTE;
+    /// write is `ITEMGET` -> `BUFSET` -> `ITEMSET` (plan §8.10).
+    RefNested { ref_idx: u8 },
+    /// Any other expression — reads only; field assignment is a compile
+    /// error (a temporary has no storage to write back into).
+    Opaque,
+}
+
+/// M2-core: a value-form struct field READ — the lowered `read` node plus
+/// the metadata the field WRITE rebuilds from (base, flattened offset,
+/// width, base kind, L1 type). Fully transparent: serialization, codegen
+/// and print delegate to `read`.
+#[derive(Debug, Clone)]
+pub struct IRNodeFieldRead {
+    pub read: Box<dyn IRNode>,
+    /// The receiver expression (slot GET, ITEMGET, ...).
+    pub base: Box<dyn IRNode>,
+    /// Flattened static byte offset of the field (0 for varlen fields).
+    pub off: u16,
+    /// Field byte width (0 for varlen fields — dynamic length).
+    pub len: u16,
+    /// The leaf scalar type (Bytes for varlen fields / nested reads).
+    pub leaf: crate::value::ValueTy,
+    /// True when the field is a varlen (`bytes`) field: reads walk the
+    /// prefix chain, writes rebuild the whole buffer.
+    pub is_var: bool,
+    pub base_kind: FieldBaseKind,
+    pub l1: crate::ir::struct_schema::L1Ty,
+}
+
+impl IRNode for IRNodeFieldRead {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn subs(&self) -> usize {
+        self.read.subs()
+    }
+    fn hasretval(&self) -> bool {
+        self.read.hasretval()
+    }
+    fn bytecode(&self) -> u8 {
+        self.read.bytecode()
+    }
+
+    #[cfg(feature = "syntax")]
+    fn checkretval(&self) -> Rerr {
+        self.read.checkretval()
+    }
+
+    #[cfg(feature = "syntax")]
+    fn codegen_into(&self, buf: &mut Vec<u8>) -> VmrtRes<()> {
+        self.read.codegen_into(buf)
+    }
+
+    #[cfg(feature = "syntax")]
+    fn serialize(&self) -> VmrtRes<Vec<u8>> {
+        self.read.serialize()
+    }
+    fn print(&self) -> String {
+        self.read.print()
+    }
+}
+
+/*************************************/
+
 #[derive(Debug, Clone)]
 pub struct IRNodeSingle {
     pub hrtv: bool,
@@ -800,10 +998,16 @@ impl IRNode for IRNodeDouble {
             // compiled — `compile_double` runs inside the `if let` of the
             // generic path below, after which the window would be empty.)
             let mark = splice_jumps_mark();
+            // C9: same bracketing for the relocation regions recorded while
+            // the subtree compiles (compile_while folds its inner frames;
+            // this frame re-bases the whole compiled loop at buf.len()).
+            let region_mark = crate::ir::c9_region_mark();
             let codes = compile_double(self.inst, &self.subx, &self.suby)?
                 .expect("IRWHILE lowers through compile_double");
             let win = splice_jumps_window(&mark);
+            let regions = crate::ir::c9_region_drain(region_mark);
             splice_jumps_shift(&win, buf.len());
+            crate::ir::c9_region_fold(regions, buf.len());
             buf.extend(codes);
             return Ok(());
         }
@@ -859,10 +1063,15 @@ impl IRNode for IRNodeTriple {
             // window recorded during the subtree's compilation by the base
             // at which it is appended here.
             let mark = splice_jumps_mark();
+            // C9: relocation regions recorded while the subtree compiles get
+            // the same re-base at buf.len().
+            let region_mark = crate::ir::c9_region_mark();
             let codes = compile_triple(self.inst, &self.subx, &self.suby, &self.subz)?
                 .expect("IRIF/IRIFR lowers through compile_triple");
             let win = splice_jumps_window(&mark);
+            let regions = crate::ir::c9_region_drain(region_mark);
             splice_jumps_shift(&win, buf.len());
+            crate::ir::c9_region_fold(regions, buf.len());
             buf.extend(codes);
             return Ok(());
         }

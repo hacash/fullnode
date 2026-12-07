@@ -115,12 +115,12 @@ pub fn cmd_fmt(args: &[String]) -> Result<(), String> {
 
 /// The stable source printer (T5). Spacing follows `render_sig_tokens`:
 /// `,` `)` `]` `:` `.` `::` attach to the left; `.` / `::` also glue right
-/// (`a.b`, `Lib::f`) and `:` glues right only into a plain decimal number
-/// after a plain decimal number (`100:248` amount:asset — annotation colons
-/// like `n: u64` keep their space); `(` `[` hug word-ish tokens, nest after
+/// (`a.b`, `Lib::f`); colons keep one space on the right (annotation colons
+/// like `n: u64`; the amount literal is a single word face — `100hac` — so
+/// no digit-colon rule exists); `(` `[` hug word-ish tokens, nest after
 /// an opening bracket (`signers([a])`, `((x))`) and `[` keeps its space
 /// after the `inherit` / `library` keywords; the unary prefix `!` glues
-/// right (`!r[0]`); other operators keep one space on each side. Line
+/// right (`!flag`); other operators keep one space on each side. Line
 /// structure (breaks and blank lines, normalized to at most
 /// one blank line between rows) and comments/literals are preserved
 /// verbatim; indentation is `unit` per brace depth.
@@ -204,15 +204,10 @@ fn render_fmt_row(row: &[&FTok]) -> String {
     // the token right after an opening `(` / `[` hugs it (`(a`, `[1`,
     // `signers([a])`, `((x))`) — opening brackets included
     let mut prev_is_open = false;
-    // `:` right after a plain decimal number keeps gluing into the next
-    // plain decimal number (`100:248` amount:asset); annotation colons
-    // (`n: u64`) keep their space on the right
-    let mut prev_is_num = false;
-    let mut prev_is_amt_sep = false;
     // `inherit` / `library` declaration lists keep their space
     // (`inherit [A, B]`) — the corpus hugs every other `[`
     let mut prev_is_decl_list_kw = false;
-    // prefix `!` glues right (`!r[0]`) — always unary in this grammar;
+    // prefix `!` glues right (`!flag`) — always unary in this grammar;
     // `!=` is its own operator run and keeps one space on each side
     let mut prev_is_not = false;
     for (i, t) in row.iter().enumerate() {
@@ -226,15 +221,10 @@ fn render_fmt_row(row: &[&FTok]) -> String {
             prev_is_wordish = false;
             prev_is_path_sep = false;
             prev_is_open = false;
-            prev_is_num = false;
-            prev_is_amt_sep = false;
             prev_is_decl_list_kw = false;
             prev_is_not = false;
             continue;
         }
-        let plain_num = t.class == FClass::Word
-            && !t.text.is_empty()
-            && t.text.bytes().all(|b| b.is_ascii_digit());
         let attach = match t.class {
             FClass::Attach => true,
             FClass::Open => {
@@ -242,7 +232,7 @@ fn render_fmt_row(row: &[&FTok]) -> String {
                     || prev_is_not
                     || (prev_is_wordish && !(t.text == "[" && prev_is_decl_list_kw))
             }
-            _ => prev_is_path_sep || prev_is_open || prev_is_not || (prev_is_amt_sep && plain_num),
+            _ => prev_is_path_sep || prev_is_open || prev_is_not,
         };
         if !out.is_empty() && !attach {
             out.push(' ');
@@ -252,9 +242,6 @@ fn render_fmt_row(row: &[&FTok]) -> String {
             || (t.class == FClass::Attach && (t.text == ")" || t.text == "]"));
         prev_is_path_sep = t.class == FClass::Attach && (t.text == "." || t.text == "::");
         prev_is_open = t.class == FClass::Open;
-        // read the previous token's number state before overwriting it
-        prev_is_amt_sep = t.class == FClass::Attach && t.text == ":" && prev_is_num;
-        prev_is_num = plain_num;
         prev_is_decl_list_kw =
             t.class == FClass::Word && matches!(t.text.as_str(), "inherit" | "library");
         prev_is_not = t.class == FClass::Op && t.text == "!";
@@ -333,6 +320,37 @@ fn scan_fmt_tokens(text: &str) -> Result<Vec<FTok>, String> {
                 end_line: line,
             });
             continue;
+        }
+        // §7.3.1 raw identifier `name` — one Word token carrying the
+        // backticked source spelling verbatim (the formatter preserves the
+        // escape; the name text inside must match the vm tokenizer's law).
+        if c == '`' {
+            let start = i;
+            bump!(1);
+            while i < bytes.len() && bytes[i] != b'`' && bytes[i] != b'\n' {
+                let d = bytes[i] as char;
+                if d.is_ascii_alphanumeric() || d == '_' {
+                    bump!(1);
+                } else {
+                    break;
+                }
+            }
+            if i < bytes.len() && bytes[i] == b'`' && i > start + 1 {
+                bump!(1);
+                toks.push(FTok {
+                    line: tl,
+                    col: tc + 1,
+                    text: text[start..i].to_string(),
+                    class: FClass::Word,
+                    end_line: tl,
+                });
+                continue;
+            }
+            return Err(format!(
+                "{}:{}: raw identifier format invalid: empty or unclosed (write `name`)",
+                tl,
+                tc + 1
+            ));
         }
         // bytes literal "..."
         if c == '"' {
@@ -468,4 +486,38 @@ fn scan_fmt_tokens(text: &str) -> Result<Vec<FTok>, String> {
         return Err(format!("{}:{}: unsupported char [{}]", tl, tc + 1, c));
     }
     Ok(toks)
+}
+
+#[cfg(test)]
+mod fmt_raw_identifier_tests {
+    use super::format_source;
+
+    /// §7.3.1: raw identifiers survive the formatter verbatim (escape kept,
+    /// idempotent), including keyword-named names and selector positions.
+    #[test]
+    fn raw_identifiers_format_verbatim_and_idempotent() {
+        let src = "pragma fitsh 1.0.0\ncontract C {\n    function `release`(n: u64) -> u64 {\n        var `debug` = n\n        return self.`release`(`debug`)\n    }\n}\n";
+        let once = format_source(src, false).expect("formats");
+        let twice = format_source(&once, false).expect("re-formats");
+        assert_eq!(once, twice, "fmt is idempotent on raw identifiers");
+        for piece in [
+            "function `release`(n: u64) -> u64",
+            "var `debug` = n",
+            "self.`release`(`debug`)",
+        ] {
+            assert!(once.contains(piece), "missing {piece:?} in:\n{once}");
+        }
+    }
+
+    /// An unclosed raw identifier answers the directed lexical error (same
+    /// wording family as the vm tokenizer).
+    #[test]
+    fn unclosed_raw_identifier_is_a_directed_error() {
+        let err = format_source(
+            "pragma fitsh 1.0.0\ncontract C { function `release() { } }\n",
+            false,
+        )
+        .expect_err("unclosed backtick must fail");
+        assert!(err.contains("raw identifier format invalid"), "{err}");
+    }
 }

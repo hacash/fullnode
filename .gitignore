@@ -66,3 +66,4 @@ docs.loc/
 # fixtures (vm/tests/fixtures/sha256kernel) remain here; any local Cargo.lock
 # appearing under the fixtures tree is a stray build artifact, never tracked.
 vm/tests/fixtures/**/Cargo.lock
+a.out

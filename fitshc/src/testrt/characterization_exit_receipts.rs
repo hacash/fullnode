@@ -5,13 +5,13 @@
 //! 1. **Same-frame cross-contract calls** (fitsh `X.f(..)` compiles to
 //!    `CALLEXT`, resolved inside the SAME VM frame tree): the inner failure
 //!    propagates as-is, so the receipt text is the bare top-level form
-//!    (`require failed: 404u16`) and `r[2]` DOES carry the code —
+//!    (`require failed: 404u16`) and `code` DOES carry the code —
 //!    indistinguishable from a failure in the submitting body itself.
 //! 2. **True nested entries** (a transfer into a contract whose PermitHAC
 //!    hook runs in its OWN Abst entry): the hook's failure re-encodes as the
 //!    `ActCallError(95): UserAbort(150): …` carrier chain (§8) on its way
 //!    back. The four text-side stations only recognize the top-level form,
-//!    so this carrier text today yields `reverted = false` and `r[2] = nil`
+//!    so this carrier text today yields `reverted = false` and `code = nil`
 //!    — the plan-pinned status quo (§3.3, untouched until O4).
 //!
 //! Also pinned: the lock `revert =` line text and the test-root failure text
@@ -32,7 +32,7 @@ use crate::testrt_front;
 use crate::txbuild;
 
 use super::backend::{burn_prologue, run_root};
-use super::dispatch::tuple_items;
+use super::dispatch::receipt_map_items;
 use super::fault::GuardConfig;
 
 use super::*;
@@ -122,11 +122,11 @@ debug pin {
     lib test = 254
     account alice = "pin-alice"
     account bob = "pin-bob"
-    deploy Inner = { by: alice, gas: 99 }
-    deploy Hooked = { by: alice, gas: 99 }
-    deploy HookedThrow = { by: alice, gas: 99 }
-    deploy DeferredFail = { by: alice, gas: 99 }
-    deploy DeferredOk = { by: alice, gas: 99 }
+    deploy Inner = { by: alice, gas_max: 99 }
+    deploy Hooked = { by: alice, gas_max: 99 }
+    deploy HookedThrow = { by: alice, gas_max: 99 }
+    deploy DeferredFail = { by: alice, gas_max: 99 }
+    deploy DeferredOk = { by: alice, gas_max: 99 }
 
     function direct_require(n: u64) {
         require 404, n > 100
@@ -176,21 +176,21 @@ debug pin {
     function driver() {
         test.by(alice); test.gas(99)
         var r = main.direct_require(0)
-        assert r[0] == false
+        assert r["ok"] == false
         var r2 = main.cross_require(99)
-        assert r2[0] == false
+        assert r2["ok"] == false
         var r3 = main.cross_throw(0)
-        assert r3[0] == false
+        assert r3["ok"] == false
         var r4 = main.cross_ok(0)
-        assert r4[0]
+        assert r4["ok"]
         var r5 = main.cross_hook_permit(2)
-        assert r5[0] == false
+        assert r5["ok"] == false
         var r6 = main.cross_hook_throw(2)
-        assert r6[0] == false
+        assert r6["ok"] == false
         var r7 = main.cross_defer_fail(2)
-        assert r7[0] == false
+        assert r7["ok"] == false
         var r8 = main.cross_defer_ok(2)
-        assert r8[0]
+        assert r8["ok"]
     }
 }
 "#;
@@ -316,7 +316,7 @@ fn dispatch_maincall(host: &mut TestRtHost<'_>, name: &str, arg: u64) -> Vec<Val
     let rv = host
         .dispatch_main(&calc_func_sign(name), Value::U64(arg))
         .unwrap_or_else(|e| panic!("{name}: dispatch failed: {e}"));
-    tuple_items(&rv).expect("receipt tuple")
+    receipt_map_items(&rv).expect("receipt map")
 }
 
 fn segments_lines(host: &TestRtHost<'_>) -> Vec<String> {
@@ -374,11 +374,11 @@ fn direct_receipt(
 
 // ---------------------------------------------------------------------------
 // Path 1: same-frame CALLEXT failures — the receipt face equals the
-// top-level face (no carrier, r[2] carries the code).
+// top-level face (no carrier, `code` carries the code).
 // ---------------------------------------------------------------------------
 
 /// `Inner.need(99)` fails in the SAME VM frame tree (CALLEXT is not a nested
-/// entry): the receipt text is the bare `require failed: 404u16`, and r[2]
+/// entry): the receipt text is the bare `require failed: 404u16`, and `code`
 /// DOES carry 404 — indistinguishable from a direct require.
 #[test]
 fn same_frame_cross_call_require_receipt_equals_the_top_level_face() {
@@ -386,29 +386,29 @@ fn same_frame_cross_call_require_receipt_equals_the_top_level_face() {
     let mut host = new_host(&entry, &prepared, exec, "driver");
 
     let items = dispatch_maincall(&mut host, "cross_require", 99);
-    assert_eq!(items[0], Value::Bool(false), "r[0]: the submit failed");
+    assert_eq!(items[0], Value::Bool(false), "ok: the submit failed");
     assert_eq!(
         items[1],
         Value::Bytes(SAME_FRAME_REQUIRE_TEXT.as_bytes().to_vec()),
-        "r[1]: no carrier — the same-frame failure surfaces bare"
+        "error: no carrier — the same-frame failure surfaces bare"
     );
-    // O4 update (plan §6 O4, spec §2.6): r[2] is STRUCTURAL since O4 — the
+    // O4 update (plan §6 O4, spec §2.6): `code` is STRUCTURAL since O4 — the
     // trap's value at its native width (U16 here), not the old text parse's
     // U64. The value compares EQUAL under the DSL's numeric `==` (uints by
     // value across widths), so every corpus-form assertion
-    // (`assert r[2] == 404`) is unchanged; only this Rust-level width pin
+    // (`assert r["code"] == 404`) is unchanged; only this Rust-level width pin
     // moves. Same-frame CALLEXT traps are born at entry depth 0, so the
     // structural feed applies.
     assert_eq!(
         items[2],
         Value::U16(404),
-        "r[2]: the bare form DOES expose the require code (native width since O4)"
+        "code: the bare form DOES expose the require code (native width since O4)"
     );
 }
 
 /// Same frame, throw flavor: the merged text survives as
 /// `VM return failed: "no way"` (the ThrowAbort carrier is stripped by
-/// normalize), r[2] stays nil.
+/// normalize), `code` stays nil.
 #[test]
 fn same_frame_cross_call_throw_receipt_keeps_the_merged_text() {
     let (entry, prepared, exec, _) = prepare_in("sframe_throw");
@@ -419,22 +419,22 @@ fn same_frame_cross_call_throw_receipt_keeps_the_merged_text() {
     assert_eq!(
         items[1],
         Value::Bytes(SAME_FRAME_THROW_TEXT.as_bytes().to_vec()),
-        "r[1]: normalize strips the ThrowAbort carrier"
+        "error: normalize strips the ThrowAbort carrier"
     );
-    assert_eq!(items[2], Value::Nil, "r[2]: not a require, no code");
+    assert_eq!(items[2], Value::Nil, "code: not a require, no code");
 }
 
 /// A healthy cross-contract call keeps working (control): the nested fine
-/// call succeeds and `r[2]` stays nil (no require failure).
+/// call succeeds and `code` stays nil (no require failure).
 #[test]
 fn cross_contract_success_keeps_r2_nil() {
     let (entry, prepared, exec, _) = prepare_in("cross_ok");
     let mut host = new_host(&entry, &prepared, exec, "driver");
 
     let items = dispatch_maincall(&mut host, "cross_ok", 0);
-    assert_eq!(items[0], Value::Bool(true), "r[0]: the submit succeeded");
-    assert_eq!(items[1], Value::Bytes(vec![]), "r[1]: no error text");
-    assert_eq!(items[2], Value::Nil, "r[2]: no require code on success");
+    assert_eq!(items[0], Value::Bool(true), "ok: the submit succeeded");
+    assert_eq!(items[1], Value::Bytes(vec![]), "error: no error text");
+    assert_eq!(items[2], Value::Nil, "code: no require code on success");
     let lines = segments_lines(&host);
     assert!(
         !lines.iter().any(|l: &String| l.starts_with("revert = ")),
@@ -442,7 +442,7 @@ fn cross_contract_success_keeps_r2_nil() {
     );
 }
 
-/// The top-level require contrast: identical bare form (r[2] = 404), and the
+/// The top-level require contrast: identical bare form (`code` = 404), and the
 /// `Receipt.reverted` flag is TRUE (the recognized form) while the same
 /// flag is FALSE for the hook-carrier form in the next test.
 #[test]
@@ -455,7 +455,7 @@ fn top_level_require_receipt_strips_carrier_and_exposes_r2() {
     assert_eq!(
         items[1],
         Value::Bytes(SAME_FRAME_REQUIRE_TEXT.as_bytes().to_vec()),
-        "r[1]: the carrier is stripped on the top-level form"
+        "error: the carrier is stripped on the top-level form"
     );
     // O4 update: same width move as the same-frame pin above — the
     // structural feed keeps the trap's native value (U16); DSL-numeric
@@ -464,7 +464,7 @@ fn top_level_require_receipt_strips_carrier_and_exposes_r2() {
     assert_eq!(
         items[2],
         Value::U16(404),
-        "r[2]: the top-level require exposes its code (native width since O4)"
+        "code: the top-level require exposes its code (native width since O4)"
     );
 
     // The `Receipt` struct face over the same codes.
@@ -481,13 +481,13 @@ fn top_level_require_receipt_strips_carrier_and_exposes_r2() {
 
 // ---------------------------------------------------------------------------
 // Path 2: true nested entries (transfer hook Abst entries) — the §8 carrier
-// chains, and the plan-pinned status quo: reverted = false, r[2] = nil.
+// chains, and the plan-pinned status quo: reverted = false, `code` = nil.
 // ---------------------------------------------------------------------------
 
 /// A transfer into Hooked runs its PayableHAC hook in the hook's OWN Abst
 /// entry; the hook's `require 404` re-encodes as
 /// `ActCallError(95): UserAbort(150): require failed: 404u16` (§8). The
-/// stations only recognize the top-level form, so today: r[2] = nil and
+/// stations only recognize the top-level form, so today: `code` = nil and
 /// `Receipt.reverted` = false. The lock `revert =` line carries the same
 /// carrier text.
 #[test]
@@ -496,16 +496,16 @@ fn hook_require_receipt_pins_carrier_text_nil_r2_and_lock_line() {
     let mut host = new_host(&entry, &prepared, exec, "driver");
 
     let items = dispatch_maincall(&mut host, "cross_hook_permit", 2);
-    assert_eq!(items[0], Value::Bool(false), "r[0]: the submit failed");
+    assert_eq!(items[0], Value::Bool(false), "ok: the submit failed");
     assert_eq!(
         items[1],
         Value::Bytes(HOOK_REQUIRE_TEXT.as_bytes().to_vec()),
-        "r[1]: the nested carrier chain, byte-for-byte"
+        "error: the nested carrier chain, byte-for-byte"
     );
     assert_eq!(
         items[2],
         Value::Nil,
-        "r[2]: the carrier form carries NO require code today (§3.3 pin)"
+        "code: the carrier form carries NO require code today (§3.3 pin)"
     );
 
     // The lock's `revert =` line carries the same (normalized) text.
@@ -539,7 +539,7 @@ fn hook_require_receipt_pins_carrier_text_nil_r2_and_lock_line() {
 /// an `AbstCall::Deferred` entry after the main call. A failing Deferred
 /// body (assert) fails the WHOLE transaction at drain time, and the receipt
 /// shows the hook's own trap face — `VM return failed: nil` (the
-/// ThrowAbort(151) carrier stripped by normalize), r[2] = nil. No
+/// ThrowAbort(151) carrier stripped by normalize), `code` = nil. No
 /// DeferredError(152) carrier appears on the drain path (152 is the
 /// REGISTRATION gate's code, pinned at the vm registry unit level).
 #[test]
@@ -551,14 +551,14 @@ fn deferred_fail_receipt_pins_the_drain_trap_face() {
     assert_eq!(
         items[0],
         Value::Bool(false),
-        "r[0]: a failing deferred hook fails the whole transaction"
+        "ok=false: a failing deferred hook fails the whole transaction"
     );
     assert_eq!(
         items[1],
         Value::Bytes(DEFERRED_FAIL_TEXT.as_bytes().to_vec()),
-        "r[1]: the drain-time trap face, carrier stripped"
+        "error: the drain-time trap face, carrier stripped"
     );
-    assert_eq!(items[2], Value::Nil, "r[2]: not a require, no code");
+    assert_eq!(items[2], Value::Nil, "code: not a require, no code");
 }
 
 /// Control: the same registration with a clean Deferred body stays green.
@@ -571,14 +571,14 @@ fn deferred_ok_control_keeps_the_transaction_green() {
     assert_eq!(
         items[0],
         Value::Bool(true),
-        "r[0]: register + drain all green"
+        "ok=true: register + drain all green"
     );
     assert_eq!(items[1], Value::Bytes(vec![]));
     assert_eq!(items[2], Value::Nil);
 }
 
 /// The throw flavor of the same hook path: `ActCallError(95): ThrowAbort(151):
-/// VM return failed: "no way"`, r[2] = nil.
+/// VM return failed: "no way"`, `code` = nil.
 #[test]
 fn hook_throw_receipt_pins_carrier_text() {
     let (entry, prepared, exec, _) = prepare_in("hook_throw");
@@ -589,9 +589,9 @@ fn hook_throw_receipt_pins_carrier_text() {
     assert_eq!(
         items[1],
         Value::Bytes(HOOK_THROW_TEXT.as_bytes().to_vec()),
-        "r[1]: the nested throw carrier chain"
+        "error: the nested throw carrier chain"
     );
-    assert_eq!(items[2], Value::Nil, "r[2]: not a require, no code");
+    assert_eq!(items[2], Value::Nil, "code: not a require, no code");
 }
 
 // ---------------------------------------------------------------------------

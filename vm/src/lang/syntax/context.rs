@@ -80,6 +80,30 @@ impl Syntax {
         }
     }
 
+    /// §7.3.1 identifier-position consumption for the statement grammar:
+    /// the NAME TEXT of the next token when it is an `Identifier` or a
+    /// `RawIdentifier` (backticks stripped). A bare keyword answers the K8
+    /// migration hint with the backtick escape spelling; any other token a
+    /// plain shape error.
+    pub(super) fn expect_ident_name(&mut self, what: &str) -> Ret<String> {
+        let token = self.cursor.next()?;
+        match token.ident_text() {
+            Some(text) => Ok(text.to_string()),
+            None => Err(self.err_here(match &token {
+                Token::Keyword(_) => {
+                    let kw = crate::lang::token_desc(&token);
+                    let kw = kw.trim_matches('\'');
+                    format!(
+                        "expected {what} but got the reserved keyword '{kw}' — keywords \
+                         cannot be used as names unescaped; write the name as `{kw}` \
+                         (backtick raw identifier, plan §7.3.1) or rename it"
+                    )
+                }
+                _ => format!("{what} format invalid"),
+            })),
+        }
+    }
+
     pub(super) fn parse_slot_alias(name: &str) -> Option<u8> {
         if !start_with_char(name, '$') {
             return None;
@@ -140,6 +164,31 @@ impl Syntax {
         value: Box<dyn IRNode>,
         kind: SlotKind,
     ) -> Ret<Box<dyn IRNode>> {
+        self.bind_slot_with_value_pinned(name, idx, value, kind, None)
+    }
+
+    pub(super) fn bind_slot_with_value_pinned(
+        &mut self,
+        name: String,
+        idx: Option<u8>,
+        value: Box<dyn IRNode>,
+        kind: SlotKind,
+        pinned: Option<crate::ir::L1Ty>,
+    ) -> Ret<Box<dyn IRNode>> {
+        // Compute RHS L1 type before binding the new slot (zero-byte check).
+        let rhs_l1 = self.l1_of(value.as_ref());
+        if let Some(ref target) = pinned {
+            let label = maybe!(matches!(kind, SlotKind::Let), "let", "var");
+            let site = format!("`{label} {name}: {}`", expr::l1_desc(target));
+            if target.is_container() {
+                // M3-pin × M3-container (plan §3.2/§3.6 D9): exact container
+                // check (element/key literal checking, empty-container typing,
+                // no covariance, reject Dynamic/Unknown sources), zero bytes.
+                self.check_container_assign(target, value.as_ref(), &site, false)?;
+            } else if target.is_known() {
+                self.check_pinned_exact(&site, target, &rhs_l1)?;
+            }
+        }
         // `var $n = value` (decompiled, no sourcemap) has no second `$n`
         // token; the name itself is the slot alias and must bind that index
         // rather than `local_alloc`.
@@ -147,7 +196,64 @@ impl Syntax {
             .or_else(|| Self::parse_slot_alias(&name))
             .unwrap_or(self.local_alloc);
         self.bind_slot(name, idx, kind)?;
+        // L2 pinned contract (plan §3.2/D3): pure compile-time zero-byte lock.
+        // Bare dynamic container annotations (`var x: list = ..` / `map` /
+        // `tuple`, represented as `L1Ty::Dynamic`) stay unpinned & Dynamic.
+        if let Some(target) = pinned {
+            if target.is_known() {
+                self.set_slot_pinned(idx, target.clone());
+                self.set_slot_ty(idx, target);
+            } else {
+                self.set_slot_ty(idx, crate::ir::L1Ty::Dynamic);
+            }
+        } else if !matches!(rhs_l1, crate::ir::L1Ty::Unknown) {
+            // M2/M3 L1 sideband (plan §3.2): an initializer's known type
+            // becomes the unannotated slot's `known`.
+            self.set_slot_ty(idx, rhs_l1);
+        }
         Ok(push_single_p1(Bytecode::PUT, idx, value))
+    }
+
+    /// Plan §3.2/D3 exact `≡` check for L2 pinned local initialization and
+    /// assignment: RHS must be statically known and match `target` exactly
+    /// (width, nominal struct identity, value vs ref form); Dynamic/Unknown is
+    /// a compile error. Never emits any bytecode.
+    fn check_pinned_exact(
+        &self,
+        site: &str,
+        target: &crate::ir::L1Ty,
+        rhs: &crate::ir::L1Ty,
+    ) -> Rerr {
+        if rhs.is_known() && rhs.exact_eq(target) {
+            return Ok(());
+        }
+        let target_desc = expr::l1_desc(target);
+        let rhs_desc = expr::l1_desc(rhs);
+        let hint = match target {
+            crate::ir::L1Ty::Scalar(t) if t.is_uint() => format!(
+                "write the literal in the target width (e.g. `1{}`) or cast explicitly with `as {}`",
+                expr::width_hint(target),
+                target_desc
+            ),
+            _ => format!("convert explicitly with `as {}`", target_desc),
+        };
+        if !rhs.is_known() {
+            return Err(self.err_here(format!(
+                "{site} requires an exact type match (plan §3.2/D3): expected '{target_desc}', \
+                 got {rhs_desc} value; hint: {hint}"
+            )));
+        }
+        let form_note = match (target, rhs) {
+            (crate::ir::L1Ty::Struct(_), crate::ir::L1Ty::RefStruct(_))
+            | (crate::ir::L1Ty::RefStruct(_), crate::ir::L1Ty::Struct(_)) => {
+                " (value and reference struct forms are distinct)"
+            }
+            _ => "",
+        };
+        Err(self.err_here(format!(
+            "{site} requires an exact type match (plan §3.2/D3): expected '{target_desc}', \
+             got '{rhs_desc}'{form_note}; hint: {hint}"
+        )))
     }
 
     fn register_slot_symbol(&mut self, name: String, idx: u8) -> Rerr {
@@ -200,8 +306,29 @@ impl Syntax {
                 idx: *idx,
                 state: self.slot_meta(*idx)?,
             }),
-            Some(SymbolEntryV2::Bind(node)) | Some(SymbolEntryV2::Const(node)) => {
-                Ok(ResolvedSymbol::Expr(clone_box(node.as_ref())))
+            Some(SymbolEntryV2::Bind(node)) => Ok(ResolvedSymbol::Expr(clone_box(node.as_ref()))),
+            Some(SymbolEntryV2::Const(node)) => {
+                // C8 (plan §C8): a CONST reference rides the
+                // read-only-variable marker: byte-transparent at emission, but
+                // the constant-folder treats it as a non-fold participant
+                // (plan §C8 task 1: folding happens between bare literals
+                // only) and the C9 emitter reads each marker as one value-slot
+                // region. One marker per reference — hence the clone + wrap
+                // HERE, the single resolution point for every body position
+                // (value positions, spliced inline bodies via the unit_scope
+                // symbol swap — they all resolve through this match).
+                // A `bind` macro splice (arm above) stays raw: it is a
+                // parse-time alias, not a constant.
+                // C9 wire-A (plan task 2): the marker carries the slot name
+                // (region labeling) and THIS resolution is the front-end
+                // reference-count point — one tally per resolution, frozen
+                // per body by the emission window (compile.rs).
+                let name_arc: std::sync::Arc<str> = std::sync::Arc::from(name);
+                crate::ir::c9_note_const_ref(&name_arc);
+                Ok(ResolvedSymbol::Expr(crate::ir::push_const_ref(
+                    clone_box(node.as_ref()),
+                    name_arc,
+                )))
             }
             // WP-C (§3.2.3): a unit function in a value position is a
             // type-position error — functions have no value; call the name
@@ -240,6 +367,23 @@ impl Syntax {
                 name
             )));
         }
+        let l1 = self.l1_of(value.as_ref());
+        if let Some(pinned) = self.slot_pinned(idx) {
+            // Plan §3.2/D3 + §3.6/D9: re-assigning a pinned local requires
+            // exact `S ≡ T` (containers use `check_container_assign` so empty/
+            // non-empty literals and no-covariance rules apply uniformly; zero bytes).
+            let site = format!("assignment to `{name}: {}`", expr::l1_desc(&pinned));
+            if pinned.is_container() {
+                self.check_container_assign(&pinned, value.as_ref(), &site, false)?;
+            } else {
+                self.check_pinned_exact(&site, &pinned, &l1)?;
+            }
+        } else {
+            // Plan §3.2: unannotated locals allow heterogeneous re-assignment
+            // in straight-line flow; unconditionally update `known` (so an
+            // unknown/dynamic RHS clears any stale prior type).
+            self.set_slot_ty(idx, l1);
+        }
         self.emit.source_map.mark_slot_mutated(idx);
         Ok(push_single_p1(Bytecode::PUT, idx, value))
     }
@@ -259,14 +403,73 @@ impl Syntax {
                 name
             )));
         }
-        self.emit.source_map.mark_slot_mutated(idx);
-        let (lxop, inst) = match op {
-            Token::Keyword(AsgAdd) => (LxOp::Add, ADD),
-            Token::Keyword(AsgSub) => (LxOp::Sub, SUB),
-            Token::Keyword(AsgMul) => (LxOp::Mul, MUL),
-            Token::Keyword(AsgDiv) => (LxOp::Div, DIV),
+        let (lxop, inst, op_sym) = match op {
+            Token::Keyword(AsgAdd) => (LxOp::Add, ADD, "+"),
+            Token::Keyword(AsgSub) => (LxOp::Sub, SUB, "-"),
+            Token::Keyword(AsgMul) => (LxOp::Mul, MUL, "*"),
+            Token::Keyword(AsgDiv) => (LxOp::Div, DIV, "/"),
             _ => return errf!("assign statement format invalid"),
         };
+        let value_l1 = self.l1_of(value.as_ref());
+        if let Some(pinned) = self.slot_pinned(idx) {
+            // Plan §3.2/D3/D4: compound assignment `x op= v` on a pinned local
+            // computes R = op(T, S_v) and requires `R ≡ T` (zero bytes).
+            let Some(a) = pinned.scalar().filter(|t| t.is_uint()) else {
+                return Err(self.err_here(format!(
+                    "compound assignment `{name} {op_sym}= ..` needs a uint target (plan §3.2/§3.8): \
+                     '{name}' is pinned as '{}', which does not support arithmetic",
+                    expr::l1_desc(&pinned)
+                )));
+            };
+            if !value_l1.is_known() {
+                return Err(self.err_here(format!(
+                    "compound assignment `{name} {op_sym}= ..` on pinned '{}' cannot verify exact \
+                     result width from {} right-hand side (plan §3.2/D3-D4); hint: cast explicitly \
+                     with `as {}`",
+                    a.name(),
+                    expr::l1_desc(&value_l1),
+                    a.name()
+                )));
+            }
+            let Some(b) = value_l1.scalar().filter(|t| t.is_uint()) else {
+                return Err(self.err_here(format!(
+                    "compound assignment `{name} {op_sym}= ..` requires a uint right-hand side \
+                     (plan §3.2/§3.8): cannot apply '{op_sym}=' to '{}' and '{}'",
+                    a.name(),
+                    expr::l1_desc(&value_l1)
+                )));
+            };
+            let r_ty = rank_ty_of(uint_rank_of(a).max(uint_rank_of(b)));
+            if r_ty != a {
+                return Err(self.err_here(format!(
+                    "compound assignment to `{name}: {}` must keep its exact pinned width (plan \
+                     §3.2/D3-D4): {} {op_sym}= {} widens to '{}', which is not '{}'; hint: write \
+                     the right-hand side in '{}' width (e.g. `1{}`) or cast with `as {}`",
+                    a.name(),
+                    a.name(),
+                    b.name(),
+                    r_ty.name(),
+                    a.name(),
+                    a.name(),
+                    expr::width_hint(&pinned),
+                    a.name()
+                )));
+            }
+        } else {
+            // M2/M3 L1 sideband for unannotated locals: `x += v` produces
+            // `max(W1, W2)` for uints (D4); if RHS is not known, runtime
+            // widening may occur so degrade `known` to Dynamic.
+            let cur = self.slot_ty(idx);
+            if let Some(a) = cur.scalar().filter(|t| t.is_uint()) {
+                if let Some(b) = value_l1.scalar().filter(|t| t.is_uint()) {
+                    let wider = uint_rank_of(a).max(uint_rank_of(b));
+                    self.set_slot_ty(idx, crate::ir::L1Ty::Scalar(rank_ty_of(wider)));
+                } else {
+                    self.set_slot_ty(idx, crate::ir::L1Ty::Dynamic);
+                }
+            }
+        }
+        self.emit.source_map.mark_slot_mutated(idx);
         if idx < 64 {
             let mark = encode_local_operand_mark(lxop, idx).map_err(Error::from)?;
             return Ok(push_single_p1(XOP, mark, value));
@@ -372,6 +575,15 @@ impl Syntax {
                             // RET does in an ordinary body.
                             terminated = Self::is_strong_terminator(&*item)
                                 || (s.mode.in_splice && super::splice::splice_terminates(&*item));
+                            // C2/G7 follow-up: remember whether this item was a
+                            // raw `bytecode { .. }` body. Such a body carries
+                            // the author's own exit opcodes, so a declared-return
+                            // function ending on it is not a fall-through (the
+                            // appended `end` stays for byte stability).
+                            s.last_stmt_raw_bytecode = item
+                                .as_any()
+                                .downcast_ref::<crate::ir::IRNodeBytecodes>()
+                                .is_some();
                             if item.as_any().downcast_ref::<IRNodeEmpty>().is_none() {
                                 items.push(item);
                             }
@@ -447,7 +659,13 @@ impl Syntax {
                         Some(_) => {}
                         None => return errf!("{}", err_msg),
                     }
-                    let Some(key) = s.parse_item()? else {
+                    // D-S10 (plan §8.9): a map key is an expression. The `:`
+                    // after the key is this container's separator, never the
+                    // library view-call separator, so the key parses with the
+                    // ternary-true-branch flag: `map { k: v }` binds `k` as a
+                    // value (a variable reference) instead of dispatching the
+                    // selector call `k:v(..)`.
+                    let Some(key) = s.with_ternary_true_branch(true, |s| s.parse_item())? else {
                         return errf!("{}", err_msg);
                     };
                     key.checkretval()?;
@@ -522,5 +740,27 @@ impl Syntax {
                 }),
             _ => false,
         }
+    }
+}
+
+/// uint width rank for the L1 sideband (`max(W1, W2)` law, plan D4).
+fn uint_rank_of(ty: ValueTy) -> u8 {
+    match ty {
+        ValueTy::U8 => 1,
+        ValueTy::U16 => 2,
+        ValueTy::U32 => 3,
+        ValueTy::U64 => 4,
+        ValueTy::U128 => 5,
+        _ => 0,
+    }
+}
+
+fn rank_ty_of(rank: u8) -> ValueTy {
+    match rank {
+        1 => ValueTy::U8,
+        2 => ValueTy::U16,
+        3 => ValueTy::U32,
+        4 => ValueTy::U64,
+        _ => ValueTy::U128,
     }
 }

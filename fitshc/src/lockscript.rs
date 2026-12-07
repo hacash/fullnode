@@ -22,6 +22,21 @@ pub enum InstanceConst {
 
 /// Compile `name.fitsh` as a lockscript with library addresses backfilled
 /// from `names` and the listed const overrides. Flavor follows `debug_flavor`.
+///
+/// C9 wire-B (plan tasks 4/8): bindings present → the burn law first — the
+/// TEMPLATE compiles with an empty chain (value-less consts on their burn
+/// placeholders), `build_lockscript_burn_plan` pairs the leaf relocation
+/// records with the lockboxes, and `burn_lockscript` patches the lockboxes +
+/// rebuilds the merkle (`finish_lockscript` → new address and proofs, the
+/// C9-prep differential law). Any binding the slots decline falls back to
+/// the full recompile below, with a warning (explicit braces included).
+///
+/// C9 wire-C (plan task 11): the template also compiles with EMPTY library
+/// addresses — bare `library [X]` names sit on their deterministic test-mode
+/// placeholders, and the resolved table (`names.contracts` — the run's
+/// deployment layer — plus the brace lib bindings) burns into the leaves'
+/// `libs` before the merkle rebuild. The wire-B compile-time backfill of the
+/// template pass is retired; the fallback recompile keeps its backfill.
 // P1 exception (clippy::too_many_arguments): fitshc tx-construction / test-front parameter table (toolchain)
 #[allow(clippy::too_many_arguments)]
 pub fn instantiate_lockscript(
@@ -43,12 +58,8 @@ pub fn instantiate_lockscript(
     }
     let source = std::fs::read_to_string(&path)
         .map_err(|e| format!("line {line}: reading {}: {e}", path.display()))?;
-    let mut addr_overrides: Vec<(String, Address)> = Vec::new();
-    for (n, addr) in &names.contracts {
-        addr_overrides.push((n.clone(), *addr));
-    }
-    // The brace wins over `[const]`: `find` keeps the first entry.
-    let mut const_merged: Vec<(String, ConstOverride)> = Vec::new();
+    // The brace layer (wins over `[const]` — plan task 9 priority).
+    let mut explicit: Vec<(String, ConstOverride)> = Vec::new();
     for (cname, bind) in const_overrides {
         let over = match bind {
             InstanceConst::Account(acct) => {
@@ -63,21 +74,145 @@ pub fn instantiate_lockscript(
             InstanceConst::Int(n) => ConstOverride::Int(*n),
             InstanceConst::Address(addr) => ConstOverride::Address(*addr),
         };
-        const_merged.push((cname.clone(), over));
+        explicit.push((cname.clone(), over));
     }
     let toml = crate::fitshcfg::load_for_entry_flavor(&path, crate::fitshcfg::TomlFlavor::Debug)?;
-    const_merged.extend(
-        crate::fitshcfg::const_scalar_overrides(&toml)
-            .map_err(|e| format!("line {line}: lockscript '{script}': {e}"))?,
-    );
-    let cfg = BuildConfig {
+    let chain = crate::fitshcfg::const_scalar_overrides(&toml)
+        .map_err(|e| format!("line {line}: lockscript '{script}': {e}"))?;
+    let effective = crate::testrt_front::merge_bindings(&chain, &explicit);
+    // The recompile fallback's address table (D2/D3 rulings, 2026-12-07):
+    // the value road (`[const]` Address values) is the lowest layer, the
+    // run's deployments (`names.contracts`) are address-specific and win
+    // over it, and the instance braces are highest. Pushing in this order
+    // makes the later entry win in the compiler's bound table.
+    let mut addr_overrides: Vec<(String, Address)> = Vec::new();
+    for (n, v) in &chain {
+        if let ConstOverride::Address(a) = v {
+            addr_overrides.push((n.clone(), *a));
+        }
+    }
+    for (n, addr) in &names.contracts {
+        addr_overrides.push((n.clone(), *addr));
+    }
+    for (n, v) in &explicit {
+        if let ConstOverride::Address(a) = v {
+            addr_overrides.push((n.clone(), *a));
+        }
+    }
+    let base_cfg = BuildConfig {
         emit_artifacts: false,
         require_as_assert,
         debug_flavor,
         assert_lines,
         src_map: toml.src.clone(),
-        const_overrides: const_merged,
         ..Default::default()
+    };
+    let mut fallback_record: Option<crate::burn_wire::BurnRecord> = None;
+    if !effective.is_empty() {
+        // The burn law (plan task 8): template compile → plan → burn. The
+        // template carries NO library addresses (wire-C, task 11): bare
+        // names sit on placeholders and the resolved table burns in.
+        let cfg_t = BuildConfig {
+            const_overrides: Vec::new(),
+            placeholder_missing_consts: true,
+            ..base_cfg.clone()
+        };
+        let tc_t = compile_fitsh_tests_with_calcs(&source, &path, &cfg_t, &[])
+            .map_err(|e| format!("line {line}: lockscript '{script}': {e}"))?;
+        let tests_t = if debug_flavor {
+            &tc_t.tests_debug
+        } else {
+            &tc_t.tests_release
+        };
+        let script_t = tests_t
+            .lockscripts
+            .iter()
+            .find(|s| s.name == script)
+            .ok_or_else(|| {
+                format!(
+                    "line {line}: '{script}' is not a lockscript in {}",
+                    path.display()
+                )
+            })?;
+        let bs = if debug_flavor {
+            &tc_t.burn_debug
+        } else {
+            &tc_t.burn_release
+        };
+        let plan = crate::burn_wire::build_lockscript_burn_plan(script_t, bs)
+            .map_err(|e| format!("line {line}: lockscript '{script}': burn plan: {e}"))?;
+        // The unbound-placeholder gate (plan task 12's law preserved): a
+        // value-less const no binding covers falls back to the real compile,
+        // which answers the directed error.
+        let unbound_placeholder = bs
+            .placeholder_consts
+            .iter()
+            .any(|n| !effective.iter().any(|(bn, _)| bn == n));
+        if !unbound_placeholder {
+            // The braces split against the plan's slot tables (plan task 9:
+            // an unknown brace name is a directed error, a lib slot takes a
+            // contract address) — the same law the contract lane applies.
+            let (exp_values, exp_addrs) =
+                crate::burn_wire::classify_lockscript_explicit_bindings(&plan, &explicit, script)
+                    .map_err(|e| format!("line {line}: lockscript '{script}': {e}"))?;
+            // The run's deployment layer for the lib slots (plan task 9's
+            // "this run's deployments and bindings" rung).
+            let chain_addrs: Vec<(String, Address)> = plan
+                .lib_slots
+                .iter()
+                .filter_map(|s| names.contracts.get(&s.name).map(|a| (s.name.clone(), *a)))
+                .collect();
+            // D3 ruling (2026-12-07): a name-only lib slot no layer covers
+            // is a hard error — the burned merkle must never carry a
+            // template placeholder address. The value road (`[const]` /
+            // brace Address values, already folded into `effective`) counts
+            // as coverage; `exp_addrs` is the brace layer (highest).
+            let unbound = crate::burn_wire::unbound_addr_slot_names(
+                plan.lib_slots
+                    .iter()
+                    .map(|s| (s.name.as_str(), s.default_addr.is_none())),
+                &chain_addrs,
+                &effective,
+            );
+            if !unbound.is_empty() {
+                return Err(crate::burn_wire::unbound_addr_slot_error(script, &unbound));
+            }
+            let mut scratch = std::collections::BTreeSet::new();
+            match crate::burn_wire::burn_lockscript_bindings(
+                script,
+                script_t,
+                &plan,
+                &exp_values,
+                &exp_addrs,
+                &chain,
+                &chain_addrs,
+                &mut scratch,
+            ) {
+                crate::burn_wire::BurnOutcome::Burned { artifact, record } => {
+                    if let Some(mut r) = record {
+                        r.source_sha256 = crate::burn_wire::sha256_hex(source.as_bytes());
+                        crate::testrt_front::burn_record_sink(r);
+                    }
+                    return Ok(artifact);
+                }
+                crate::burn_wire::BurnOutcome::Recompile { reason, record } => {
+                    eprintln!(
+                        "fitshc: warning: lockscript '{script}' at line {line}: the bindings \
+                         did not burn — serving a full recompile ({reason})"
+                    );
+                    fallback_record = Some(record);
+                }
+                crate::burn_wire::BurnOutcome::Invalid { reason } => {
+                    return Err(format!(
+                        "line {line}: lockscript '{script}': invalid binding: {reason}"
+                    ));
+                }
+            }
+        }
+    }
+    let cfg = BuildConfig {
+        const_overrides: effective,
+        ..base_cfg
     };
     let tc = compile_fitsh_tests_with_calcs(&source, &path, &cfg, &addr_overrides)
         .map_err(|e| format!("line {line}: lockscript '{script}': {e}"))?;
@@ -86,7 +221,7 @@ pub fn instantiate_lockscript(
     } else {
         tc.tests_release
     };
-    tests
+    let script = tests
         .lockscripts
         .into_iter()
         .find(|s| s.name == script)
@@ -95,7 +230,17 @@ pub fn instantiate_lockscript(
                 "line {line}: '{script}' is not a lockscript in {}",
                 path.display()
             )
-        })
+        })?;
+    // The recompile-fallback record's output hash fills here (the same law
+    // the contract lane applies).
+    if let Some(mut record) = fallback_record {
+        record.output_sha256 =
+            crate::burn_wire::sha256_hex(&vm::fitshc::lockscript::encode_lockscript_bytes(&script));
+        record.source_sha256 = crate::burn_wire::sha256_hex(source.as_bytes());
+        record.recompiled = true;
+        crate::testrt_front::burn_record_sink(record);
+    }
+    Ok(script)
 }
 
 pub fn lockscript_manifest_json(script: &CompiledLockscript) -> Value {
