@@ -14,7 +14,7 @@ use sys::{Ret, errf};
 use vm::action::P2SHScriptProve;
 use vm::contract::ContractAddrListW1;
 use vm::ir as vir;
-use vm::{Bytecode, CompoItem, ContractAddress, IRNode, TupleItem, Value, calc_func_sign};
+use vm::{Bytecode, CompoItem, ContractAddress, IRNode, Value, calc_func_sign};
 
 use crate::runner::{ExecChain, LogRecord, Receipt};
 use crate::txbuild;
@@ -524,32 +524,9 @@ impl<'a> TestRtHost<'a> {
                 self.mods = Modifiers::default();
                 Ok(Value::Nil)
             }
-            // FIX WP10 F10.1: `test.update(contract, "source stem")` — compile the new
-            // contract object and submit the derived delta as a ContractUpdate.
-            // (The raw-payload `update_payload` form is retired, GP-T456 T5.)
-            "update" => {
-                let target = Self::arg_addr(&args, "test.update")?;
-                let name = self
-                    .names
-                    .contracts
-                    .iter()
-                    .find(|(_, a)| **a == target)
-                    .map(|(n, _)| n.clone())
-                    .unwrap_or_else(|| target.to_readable());
-                if args.len() != 2 {
-                    return Err(
-                        self.fault(&format!("{hook} takes 2 arguments (contract, source stem)"))
-                    );
-                }
-                let payload = match args.get(1) {
-                    Some(Value::Bytes(b)) => match String::from_utf8(b.clone()) {
-                        Ok(stem) => UpdatePayload::Source(stem),
-                        Err(_) => return Err(self.fault("test.update source stem must be UTF-8")),
-                    },
-                    _ => return Err(self.fault("test.update takes (contract, source stem bytes)")),
-                };
-                self.submit_update(&name, target, payload)
-            }
+            // FIX WP10 F10.1: `test.update(contract, "source stem")` (the
+            // raw-payload `update_payload` form is retired, GP-T456 T5).
+            "update" => self.hook_update(hook, &args),
             // FIX WP10 F10.2: `test.attach_transfer*(..)` accumulates same-tx
             // transfers in the envelope draft (declaration order preserved; the
             // `_post` forms sit after the main call). `test.new_tx()` clears them.
@@ -558,123 +535,10 @@ impl<'a> TestRtHost<'a> {
             | "attach_transfer_asset"
             | "attach_transfer_post"
             | "attach_transfer_sat_post"
-            | "attach_transfer_asset_post" => {
-                let post = matches!(
-                    hook,
-                    "attach_transfer_post"
-                        | "attach_transfer_sat_post"
-                        | "attach_transfer_asset_post"
-                );
-                let spec = if matches!(hook, "attach_transfer" | "attach_transfer_post") {
-                    if args.len() >= 3 {
-                        txbuild::TransferSpec::HacFromTo {
-                            from: Self::arg_addr_at(&args, 0, hook)?,
-                            to: Self::arg_addr_at(&args, 1, hook)?,
-                            amount: Self::arg_amount(&args, 2, hook)?,
-                        }
-                    } else {
-                        txbuild::TransferSpec::Hac {
-                            to: Self::arg_addr(&args, hook)?,
-                            amount: Self::arg_amount(&args, 1, hook)?,
-                        }
-                    }
-                } else if matches!(hook, "attach_transfer_sat" | "attach_transfer_sat_post") {
-                    if args.len() >= 3 {
-                        let satoshi = Self::arg_u64(&args, 2, hook)?;
-                        if satoshi > field::SATOSHI_MAX {
-                            return Err(self.fault(&format!(
-                                "{hook}: {satoshi} SAT exceeds the {} ceiling",
-                                field::SATOSHI_MAX
-                            )));
-                        }
-                        txbuild::TransferSpec::SatFromTo {
-                            from: Self::arg_addr_at(&args, 0, hook)?,
-                            to: Self::arg_addr_at(&args, 1, hook)?,
-                            satoshi,
-                        }
-                    } else {
-                        let satoshi = Self::arg_u64(&args, 1, hook)?;
-                        if satoshi > field::SATOSHI_MAX {
-                            return Err(self.fault(&format!(
-                                "{hook}: {satoshi} SAT exceeds the {} ceiling",
-                                field::SATOSHI_MAX
-                            )));
-                        }
-                        txbuild::TransferSpec::Sat {
-                            to: Self::arg_addr(&args, hook)?,
-                            satoshi,
-                        }
-                    }
-                } else if args.len() >= 4 {
-                    txbuild::TransferSpec::AssetFromTo {
-                        from: Self::arg_addr_at(&args, 0, hook)?,
-                        to: Self::arg_addr_at(&args, 1, hook)?,
-                        serial: Self::arg_u64(&args, 2, hook)?,
-                        atoms: Self::arg_u64(&args, 3, hook)?,
-                    }
-                } else {
-                    txbuild::TransferSpec::Asset {
-                        to: Self::arg_addr(&args, hook)?,
-                        serial: Self::arg_u64(&args, 1, hook)?,
-                        atoms: Self::arg_u64(&args, 2, hook)?,
-                    }
-                };
-                if post {
-                    self.mods.transfers_after.push(spec);
-                } else {
-                    self.mods.transfers_before.push(spec);
-                }
-                Ok(Value::Nil)
-            }
-            "deploy" => {
-                let name = match args.first() {
-                    Some(Value::Bytes(b)) => String::from_utf8(b.clone())
-                        .map_err(|_| self.fault("deploy name must be UTF-8"))?,
-                    _ => return Err(self.fault("test.deploy takes a contract name")),
-                };
-                // REFACTOR §2: `deploy(name, construct?)` — the two-argument form
-                // is now the rule; a third argument is a directed error (same
-                // text as the compile-time site pre-check).
-                if args.len() > 2 {
-                    return Err(self.fault("test.deploy takes at most 2 arguments"));
-                }
-                let construct = match args.get(1) {
-                    Some(Value::Bytes(b)) => b.clone(),
-                    None | Some(Value::Nil) => Vec::new(),
-                    _ => return Err(self.fault("test.deploy construct argument must be bytes")),
-                };
-                self.submit_deploy(&name, &construct)
-            }
-            "advance" => {
-                let n = match args.first() {
-                    Some(Value::U8(n)) => *n as u64,
-                    Some(Value::U16(n)) => *n as u64,
-                    Some(Value::U32(n)) => *n as u64,
-                    Some(Value::U64(n)) => *n,
-                    _ => return Err(self.fault("test.advance takes a block count")),
-                };
-                if n == 0 {
-                    return Err(self.fault("test.advance needs at least one block"));
-                }
-                self.submit_advance(n, "test.advance")?;
-                Ok(Value::Nil)
-            }
-            "advance_to" => {
-                // FIX-PLAN WP9b F9.5 (K13): absolute-height sugar over the
-                // relative `test.advance`. The conversion happens here; the
-                // relative advance machinery (segment/height law) is unchanged.
-                let n = Self::arg_u64(&args, 0, "test.advance_to")?;
-                let cur = self.chain.height();
-                if n < cur {
-                    return Err(self.fault(&format!(
-                        "test.advance_to: target height {n} is below the current height {cur}"
-                    )));
-                }
-                if n > cur {
-                    self.submit_advance(n - cur, "test.advance_to")?;
-                }
-                Ok(Value::Nil)
-            }
+            | "attach_transfer_asset_post" => self.hook_attach_transfer(hook, &args),
+            "deploy" => self.hook_deploy(&args),
+            "advance" => self.hook_advance(&args),
+            "advance_to" => self.hook_advance_to(&args),
             "by" => {
                 let addr = Self::arg_addr(&args, "test.by")?;
                 let account = self
@@ -683,77 +547,291 @@ impl<'a> TestRtHost<'a> {
                 self.mods.by = Some(account);
                 Ok(Value::Nil)
             }
-            "signers" => {
-                let list = match args.first() {
-                    Some(Value::Compo(c)) if c.is_list() => c
-                        .list_ref()
-                        .map_err(|e| self.fault(&format!("test.signers: {e}")))?
-                        .iter()
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                    _ => return Err(self.fault("test.signers takes a list of addresses")),
-                };
-                let mut names = Vec::new();
-                for item in list {
-                    let Value::Address(a) = item else {
-                        return Err(self.fault("test.signers takes a list of addresses"));
-                    };
-                    let n = self.account_name_of_addr(&a).map_err(|e| self.fault(&e))?;
-                    names.push(n);
-                }
-                self.mods.signers = names;
+            "signers" => self.hook_signers(&args),
+            "gas" => self.hook_gas(&args),
+            "fee" => self.hook_fee(&args),
+            "message" | "blob" => self.hook_message_blob(hook, &args),
+            "set_hac" | "set_sat" | "set_asset" | "set_diamonds" | "set_storage" => {
+                self.hook_setting(hook, &args)
+            }
+            "storage" => self.hook_storage(&args),
+            "balance_hac" | "balance_sat" | "balance_fungible" | "balance_diamonds" => {
+                self.hook_balance(hook, &args)
+            }
+            "view" => {
+                let target = Self::arg_addr(&args, "test.view")?;
+                let fname = Self::arg_bytes(&args, 1, "test.view")?;
+                self.submit_view(target, &fname, &args[2..])
+            }
+            // BTP T5: the raw-selector sibling — arg 1 is the exact 4-byte
+            // selector, taken verbatim (never a UTF-8 name).
+            "view_raw" => {
+                let target = Self::arg_addr(&args, "test.view_raw")?;
+                let selector = Self::arg_bytes(&args, 1, "test.view_raw")?;
+                self.submit_view_raw(target, &selector, &args[2..])
+            }
+            "height" => Ok(Value::U64(self.chain.height())),
+            "log" => {
+                let parts: Vec<String> = args.iter().map(crate::simexec::value_text).collect();
+                self.live_print(&format!("  [test] log {}", parts.join(" ")));
                 Ok(Value::Nil)
             }
-            "gas" => {
-                // Integer literals take their natural width (99 → u8), so the
-                // hook accepts any unsigned width up to the u8 gas ceiling.
-                let g = Self::arg_u64(&args, 0, "test.gas")?;
-                if g > u8::MAX as u64 {
-                    return Err(self.fault("test.gas exceeds the u8 gas ceiling"));
+            "expect_log" => self.expect_log(&args),
+            // O4 (plan §4.8): the structured failure facts — one arm for all
+            // three hooks (they share the receipt lookup and differ only in
+            // the projected field, see `fail_fact`).
+            "fail_kind" | "fail_code" | "fail_value" => self.fail_fact(hook, &args),
+            "unlock" => self.hook_unlock(&args),
+            "submit" => self.hook_submit(&args),
+            _ => Err(self.fault(&format!(
+                "unknown test hook 0x{} ({})",
+                hex::encode(selector),
+                self.hooks.name_of(selector)
+            ))),
+        }
+    }
+
+    /// FIX WP10 F10.1: `test.update(contract, "source stem")` — compile the new
+    /// contract object and submit the derived delta as a ContractUpdate.
+    /// (The raw-payload `update_payload` form is retired, GP-T456 T5.)
+    fn hook_update(&mut self, hook: &str, args: &[Value]) -> Result<Value, sys::Error> {
+        let target = Self::arg_addr(args, "test.update")?;
+        let name = self
+            .names
+            .contracts
+            .iter()
+            .find(|(_, a)| **a == target)
+            .map(|(n, _)| n.clone())
+            .unwrap_or_else(|| target.to_readable());
+        if args.len() != 2 {
+            return Err(self.fault(&format!("{hook} takes 2 arguments (contract, source stem)")));
+        }
+        let payload = match args.get(1) {
+            Some(Value::Bytes(b)) => match String::from_utf8(b.clone()) {
+                Ok(stem) => UpdatePayload::Source(stem),
+                Err(_) => return Err(self.fault("test.update source stem must be UTF-8")),
+            },
+            _ => return Err(self.fault("test.update takes (contract, source stem bytes)")),
+        };
+        self.submit_update(&name, target, payload)
+    }
+
+    /// FIX WP10 F10.2: `test.attach_transfer*(..)` — same-tx transfers, accumulated
+    /// in the envelope draft in declaration order (`_post` forms sit after the
+    /// main call). `test.new_tx()` clears them.
+    fn hook_attach_transfer(&mut self, hook: &str, args: &[Value]) -> Result<Value, sys::Error> {
+        let post = matches!(
+            hook,
+            "attach_transfer_post" | "attach_transfer_sat_post" | "attach_transfer_asset_post"
+        );
+        let spec = if matches!(hook, "attach_transfer" | "attach_transfer_post") {
+            if args.len() >= 3 {
+                txbuild::TransferSpec::HacFromTo {
+                    from: Self::arg_addr_at(args, 0, hook)?,
+                    to: Self::arg_addr_at(args, 1, hook)?,
+                    amount: Self::arg_amount(args, 2, hook)?,
                 }
-                self.mods.gas = Some(g as u8);
-                Ok(Value::Nil)
-            }
-            "fee" => {
-                // Golden T7 C3 (was BTP T5 / WP9b F9.1 amount TEXT): `test.fee`
-                // takes an Amount VALUE — the same input law as `test.set_hac`
-                // (`zhu_to_hac` / `unit_to_hac` / … bytes, and since C4 the
-                // amount literal directly: `test.fee(1hac)` hands the
-                // literal's canonical Amount bytes to `arg_amount`). The
-                // retired text form (`"1:248"`) gets no directed hint: it
-                // fails `arg_amount`'s decode with the generic shape error,
-                // like any other non-Amount bytes. `test.new_tx()` still
-                // resets the draft to the file default (1:240).
-                let amt = Self::arg_amount(&args, 0, "test.fee")?;
-                if amt.is_negative() {
-                    return Err(self.fault("test.fee: amount is negative"));
+            } else {
+                txbuild::TransferSpec::Hac {
+                    to: Self::arg_addr(args, hook)?,
+                    amount: Self::arg_amount(args, 1, hook)?,
                 }
-                self.mods.fee = Some(amt);
-                Ok(Value::Nil)
             }
-            "message" | "blob" => {
-                let b = Self::arg_bytes(&args, 0, "test.message/blob")?;
-                let (cap, what) = if hook == "message" {
-                    (self.guards.message_max, "test.message")
-                } else {
-                    (self.guards.blob_max, "test.blob")
-                };
-                if b.len() > cap {
+        } else if matches!(hook, "attach_transfer_sat" | "attach_transfer_sat_post") {
+            if args.len() >= 3 {
+                let satoshi = Self::arg_u64(args, 2, hook)?;
+                if satoshi > field::SATOSHI_MAX {
                     return Err(self.fault(&format!(
-                        "{what} size {} exceeds the cap {cap} (guard, not truncation)",
-                        b.len()
+                        "{hook}: {satoshi} SAT exceeds the {} ceiling",
+                        field::SATOSHI_MAX
                     )));
                 }
-                if hook == "message" {
-                    self.mods.messages.push(b);
-                } else {
-                    self.mods.blobs.push(b);
+                txbuild::TransferSpec::SatFromTo {
+                    from: Self::arg_addr_at(args, 0, hook)?,
+                    to: Self::arg_addr_at(args, 1, hook)?,
+                    satoshi,
                 }
-                Ok(Value::Nil)
+            } else {
+                let satoshi = Self::arg_u64(args, 1, hook)?;
+                if satoshi > field::SATOSHI_MAX {
+                    return Err(self.fault(&format!(
+                        "{hook}: {satoshi} SAT exceeds the {} ceiling",
+                        field::SATOSHI_MAX
+                    )));
+                }
+                txbuild::TransferSpec::Sat {
+                    to: Self::arg_addr(args, hook)?,
+                    satoshi,
+                }
             }
+        } else if args.len() >= 4 {
+            txbuild::TransferSpec::AssetFromTo {
+                from: Self::arg_addr_at(args, 0, hook)?,
+                to: Self::arg_addr_at(args, 1, hook)?,
+                serial: Self::arg_u64(args, 2, hook)?,
+                atoms: Self::arg_u64(args, 3, hook)?,
+            }
+        } else {
+            txbuild::TransferSpec::Asset {
+                to: Self::arg_addr(args, hook)?,
+                serial: Self::arg_u64(args, 1, hook)?,
+                atoms: Self::arg_u64(args, 2, hook)?,
+            }
+        };
+        if post {
+            self.mods.transfers_after.push(spec);
+        } else {
+            self.mods.transfers_before.push(spec);
+        }
+        Ok(Value::Nil)
+    }
+
+    /// `test.deploy(name, construct?)`: submit one contract deploy (see
+    /// [`Self::submit_deploy`]).
+    fn hook_deploy(&mut self, args: &[Value]) -> Result<Value, sys::Error> {
+        let name = match args.first() {
+            Some(Value::Bytes(b)) => {
+                String::from_utf8(b.clone()).map_err(|_| self.fault("deploy name must be UTF-8"))?
+            }
+            _ => return Err(self.fault("test.deploy takes a contract name")),
+        };
+        // REFACTOR §2: `deploy(name, construct?)` — the two-argument form
+        // is now the rule; a third argument is a directed error (same
+        // text as the compile-time site pre-check).
+        if args.len() > 2 {
+            return Err(self.fault("test.deploy takes at most 2 arguments"));
+        }
+        let construct = match args.get(1) {
+            Some(Value::Bytes(b)) => b.clone(),
+            None | Some(Value::Nil) => Vec::new(),
+            _ => return Err(self.fault("test.deploy construct argument must be bytes")),
+        };
+        self.submit_deploy(&name, &construct)
+    }
+
+    /// `test.advance(n)`: push n empty blocks (see [`Self::submit_advance`]).
+    fn hook_advance(&mut self, args: &[Value]) -> Result<Value, sys::Error> {
+        let n = match args.first() {
+            Some(Value::U8(n)) => *n as u64,
+            Some(Value::U16(n)) => *n as u64,
+            Some(Value::U32(n)) => *n as u64,
+            Some(Value::U64(n)) => *n,
+            _ => return Err(self.fault("test.advance takes a block count")),
+        };
+        if n == 0 {
+            return Err(self.fault("test.advance needs at least one block"));
+        }
+        self.submit_advance(n, "test.advance")?;
+        Ok(Value::Nil)
+    }
+
+    /// FIX WP9b F9.5 (K13): `test.advance_to(h)` — absolute-height sugar over the
+    /// relative `test.advance`. The conversion happens here; the relative
+    /// advance machinery (segment/height law) is unchanged.
+    fn hook_advance_to(&mut self, args: &[Value]) -> Result<Value, sys::Error> {
+        // FIX-PLAN WP9b F9.5 (K13): absolute-height sugar over the
+        // relative `test.advance`. The conversion happens here; the
+        // relative advance machinery (segment/height law) is unchanged.
+        let n = Self::arg_u64(args, 0, "test.advance_to")?;
+        let cur = self.chain.height();
+        if n < cur {
+            return Err(self.fault(&format!(
+                "test.advance_to: target height {n} is below the current height {cur}"
+            )));
+        }
+        if n > cur {
+            self.submit_advance(n - cur, "test.advance_to")?;
+        }
+        Ok(Value::Nil)
+    }
+
+    /// `test.signers([addr..])`: set the envelope draft's signer list.
+    fn hook_signers(&mut self, args: &[Value]) -> Result<Value, sys::Error> {
+        let list = match args.first() {
+            Some(Value::Compo(c)) if c.is_list() => c
+                .list_ref()
+                .map_err(|e| self.fault(&format!("test.signers: {e}")))?
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            _ => return Err(self.fault("test.signers takes a list of addresses")),
+        };
+        let mut names = Vec::new();
+        for item in list {
+            let Value::Address(a) = item else {
+                return Err(self.fault("test.signers takes a list of addresses"));
+            };
+            let n = self.account_name_of_addr(&a).map_err(|e| self.fault(&e))?;
+            names.push(n);
+        }
+        self.mods.signers = names;
+        Ok(Value::Nil)
+    }
+
+    /// `test.gas(n)`: the envelope draft's per-tx gas ceiling.
+    fn hook_gas(&mut self, args: &[Value]) -> Result<Value, sys::Error> {
+        // Integer literals take their natural width (99 → u8), so the
+        // hook accepts any unsigned width up to the u8 gas ceiling.
+        let g = Self::arg_u64(args, 0, "test.gas")?;
+        if g > u8::MAX as u64 {
+            return Err(self.fault("test.gas exceeds the u8 gas ceiling"));
+        }
+        self.mods.gas = Some(g as u8);
+        Ok(Value::Nil)
+    }
+
+    /// Golden T7 C3 (was BTP T5 / WP9b F9.1 amount TEXT): `test.fee` takes an
+    /// Amount VALUE — the same input law as `test.set_hac`.
+    fn hook_fee(&mut self, args: &[Value]) -> Result<Value, sys::Error> {
+        // Golden T7 C3 (was BTP T5 / WP9b F9.1 amount TEXT): `test.fee`
+        // takes an Amount VALUE — the same input law as `test.set_hac`
+        // (`zhu_to_hac` / `unit_to_hac` / … bytes, and since C4 the
+        // amount literal directly: `test.fee(1hac)` hands the
+        // literal's canonical Amount bytes to `arg_amount`). The
+        // retired text form (`"1:248"`) gets no directed hint: it
+        // fails `arg_amount`'s decode with the generic shape error,
+        // like any other non-Amount bytes. `test.new_tx()` still
+        // resets the draft to the file default (1:240).
+        let amt = Self::arg_amount(args, 0, "test.fee")?;
+        if amt.is_negative() {
+            return Err(self.fault("test.fee: amount is negative"));
+        }
+        self.mods.fee = Some(amt);
+        Ok(Value::Nil)
+    }
+
+    /// `test.message` / `test.blob`: append one entry to the envelope draft
+    /// (append semantics — one tx may carry several), under the §3.4.8 caps.
+    fn hook_message_blob(&mut self, hook: &str, args: &[Value]) -> Result<Value, sys::Error> {
+        let b = Self::arg_bytes(args, 0, "test.message/blob")?;
+        let (cap, what) = if hook == "message" {
+            (self.guards.message_max, "test.message")
+        } else {
+            (self.guards.blob_max, "test.blob")
+        };
+        if b.len() > cap {
+            return Err(self.fault(&format!(
+                "{what} size {} exceeds the cap {cap} (guard, not truncation)",
+                b.len()
+            )));
+        }
+        if hook == "message" {
+            self.mods.messages.push(b);
+        } else {
+            self.mods.blobs.push(b);
+        }
+        Ok(Value::Nil)
+    }
+
+    /// The balance/STORAGE SETTING hooks (`test.set_hac` / `set_sat` /
+    /// `set_asset` / `set_diamonds` / `set_storage`): apply the write to the
+    /// fork and record the lock setting line. One method per hook family —
+    /// the arm set equals the hook names routed here.
+    fn hook_setting(&mut self, hook: &str, args: &[Value]) -> Result<Value, sys::Error> {
+        match hook {
             "set_hac" => {
-                let who = Self::arg_addr(&args, "test.set_hac")?;
-                let amt = Self::arg_amount(&args, 1, "test.set_hac")?;
+                let who = Self::arg_addr(args, "test.set_hac")?;
+                let amt = Self::arg_amount(args, 1, "test.set_hac")?;
                 self.chain
                     .set_hac(&who, &amt)
                     .map_err(|e| self.fault(&format!("test.set_hac: {e}")))?;
@@ -765,8 +843,8 @@ impl<'a> TestRtHost<'a> {
                 Ok(Value::Nil)
             }
             "set_sat" => {
-                let who = Self::arg_addr(&args, "test.set_sat")?;
-                let sat = Self::arg_u64(&args, 1, "test.set_sat")?;
+                let who = Self::arg_addr(args, "test.set_sat")?;
+                let sat = Self::arg_u64(args, 1, "test.set_sat")?;
                 self.chain
                     .set_sat(&who, sat)
                     .map_err(|e| self.fault(&format!("test.set_sat: {e}")))?;
@@ -777,9 +855,9 @@ impl<'a> TestRtHost<'a> {
                 Ok(Value::Nil)
             }
             "set_asset" => {
-                let who = Self::arg_addr(&args, "test.set_asset")?;
-                let serial = Self::arg_u64(&args, 1, "test.set_asset")?;
-                let amt = Self::arg_amount(&args, 2, "test.set_asset")?;
+                let who = Self::arg_addr(args, "test.set_asset")?;
+                let serial = Self::arg_u64(args, 1, "test.set_asset")?;
+                let amt = Self::arg_amount(args, 2, "test.set_asset")?;
                 self.chain
                     .set_asset(&who, serial, &amt)
                     .map_err(|e| self.fault(&format!("test.set_asset: {e}")))?;
@@ -796,7 +874,7 @@ impl<'a> TestRtHost<'a> {
                 Ok(Value::Nil)
             }
             "set_diamonds" => {
-                let who = Self::arg_addr(&args, "test.set_diamonds")?;
+                let who = Self::arg_addr(args, "test.set_diamonds")?;
                 let list = match args.get(1) {
                     Some(Value::Compo(c)) if c.is_list() => c
                         .list_ref()
@@ -827,9 +905,9 @@ impl<'a> TestRtHost<'a> {
                 Ok(Value::Nil)
             }
             "set_storage" => {
-                let contract = Self::arg_addr(&args, "test.set_storage")?;
-                let key = Self::arg_bytes(&args, 1, "test.set_storage")?;
-                let value = Self::arg_bytes(&args, 2, "test.set_storage")?;
+                let contract = Self::arg_addr(args, "test.set_storage")?;
+                let key = Self::arg_bytes(args, 1, "test.set_storage")?;
+                let value = Self::arg_bytes(args, 2, "test.set_storage")?;
                 let cadr = vm::ContractAddress::from_addr(contract)
                     .map_err(|e| self.fault(&format!("test.set_storage: {e}")))?;
                 self.chain
@@ -848,37 +926,47 @@ impl<'a> TestRtHost<'a> {
                 ));
                 Ok(Value::Nil)
             }
-            // T12: `test.storage(target, key)` — the persistent-KV READ symmetric
-            // to `test.set_storage`: same target/key space, same value encoding.
-            // Reads the settled fork disk at the current height, classified the
-            // way the contract-side `storage.get` (`VMState::sload`) sees it:
-            // absent (never written, or rent settled to zero) → Nil; live → the
-            // stored value; recoverable (live credit burnt, recover credit left)
-            // → the directed `StorageNotActive` fault. A pure read: no segment,
-            // no setting line, no receipt — observable state without footprint.
-            "storage" => {
-                let contract = Self::arg_addr(&args, "test.storage")?;
-                let key = Self::arg_bytes(&args, 1, "test.storage")?;
-                let cadr = vm::ContractAddress::from_addr(contract)
-                    .map_err(|e| self.fault(&format!("test.storage: {e}")))?;
-                let read = self
-                    .chain
-                    .chain
-                    .get_contract_kv(&cadr, &Value::Bytes(key))
-                    .map_err(|e| self.fault(&format!("test.storage: {e}")))?;
-                Ok(match read {
-                    ContractKvRead::Active(v) => v,
-                    ContractKvRead::Absent => Value::Nil,
-                    ContractKvRead::Recoverable(_) => {
-                        return Err(self.fault(
-                            "test.storage: storage not active (live credit burnt, \
-                         recover credit remains — the contract-side read faults too)",
-                        ));
-                    }
-                })
+            _ => unreachable!("hook table routes only the set_* hooks here"),
+        }
+    }
+
+    /// T12: `test.storage(target, key)` — the persistent-KV READ symmetric to
+    /// `test.set_storage`: same target/key space, same value encoding.
+    /// Reads the settled fork disk at the current height, classified the
+    /// way the contract-side `storage.get` (`VMState::sload`) sees it:
+    /// absent (never written, or rent settled to zero) → Nil; live → the
+    /// stored value; recoverable (live credit burnt, recover credit left)
+    /// → the directed `StorageNotActive` fault. A pure read: no segment,
+    /// no setting line, no receipt — observable state without footprint.
+    fn hook_storage(&mut self, args: &[Value]) -> Result<Value, sys::Error> {
+        let contract = Self::arg_addr(args, "test.storage")?;
+        let key = Self::arg_bytes(args, 1, "test.storage")?;
+        let cadr = vm::ContractAddress::from_addr(contract)
+            .map_err(|e| self.fault(&format!("test.storage: {e}")))?;
+        let read = self
+            .chain
+            .chain
+            .get_contract_kv(&cadr, &Value::Bytes(key))
+            .map_err(|e| self.fault(&format!("test.storage: {e}")))?;
+        Ok(match read {
+            ContractKvRead::Active(v) => v,
+            ContractKvRead::Absent => Value::Nil,
+            ContractKvRead::Recoverable(_) => {
+                return Err(self.fault(
+                    "test.storage: storage not active (live credit burnt, \
+                 recover credit remains — the contract-side read faults too)",
+                ));
             }
+        })
+    }
+
+    /// The balance READ hooks (`test.balance_hac` / `balance_sat` /
+    /// `balance_fungible` / `balance_diamonds`): pure reads of the settled
+    /// fork state, no receipt, no segment.
+    fn hook_balance(&mut self, hook: &str, args: &[Value]) -> Result<Value, sys::Error> {
+        match hook {
             "balance_hac" => {
-                let who = Self::arg_addr(&args, "test.balance_hac")?;
+                let who = Self::arg_addr(args, "test.balance_hac")?;
                 let balance = self
                     .chain
                     .chain
@@ -888,7 +976,7 @@ impl<'a> TestRtHost<'a> {
                 Ok(Value::Bytes(amt.encode()))
             }
             "balance_sat" => {
-                let who = Self::arg_addr(&args, "test.balance_sat")?;
+                let who = Self::arg_addr(args, "test.balance_sat")?;
                 let balance = self
                     .chain
                     .chain
@@ -898,8 +986,8 @@ impl<'a> TestRtHost<'a> {
                 Ok(Value::U64(sat))
             }
             "balance_fungible" => {
-                let who = Self::arg_addr(&args, "test.balance_fungible")?;
-                let serial = Self::arg_u64(&args, 1, "test.balance_fungible")?;
+                let who = Self::arg_addr(args, "test.balance_fungible")?;
+                let serial = Self::arg_u64(args, 1, "test.balance_fungible")?;
                 let balance = self
                     .chain
                     .chain
@@ -928,7 +1016,7 @@ impl<'a> TestRtHost<'a> {
                 Ok(Value::U128(read))
             }
             "balance_diamonds" => {
-                let who = Self::arg_addr(&args, "test.balance_diamonds")?;
+                let who = Self::arg_addr(args, "test.balance_diamonds")?;
                 // The owned-list record (0x10 || addr) carries the real names —
                 // the same source the lock lines render from.
                 let mut key = vec![0x10u8];
@@ -953,212 +1041,191 @@ impl<'a> TestRtHost<'a> {
                     CompoItem::list(names).map_err(|e| self.fault(&format!("{e}")))?,
                 ))
             }
-            "view" => {
-                let target = Self::arg_addr(&args, "test.view")?;
-                let fname = Self::arg_bytes(&args, 1, "test.view")?;
-                self.submit_view(target, &fname, &args[2..])
-            }
-            // BTP T5: the raw-selector sibling — arg 1 is the exact 4-byte
-            // selector, taken verbatim (never a UTF-8 name).
-            "view_raw" => {
-                let target = Self::arg_addr(&args, "test.view_raw")?;
-                let selector = Self::arg_bytes(&args, 1, "test.view_raw")?;
-                self.submit_view_raw(target, &selector, &args[2..])
-            }
-            "height" => Ok(Value::U64(self.chain.height())),
-            "log" => {
-                let parts: Vec<String> = args.iter().map(crate::simexec::value_text).collect();
-                self.live_print(&format!("  [test] log {}", parts.join(" ")));
-                Ok(Value::Nil)
-            }
-            "expect_log" => self.expect_log(&args),
-            // O4 (plan §4.8): the structured failure facts — one arm for all
-            // three hooks (they share the receipt lookup and differ only in
-            // the projected field, see `fail_fact`).
-            "fail_kind" | "fail_code" | "fail_value" => self.fail_fact(hook, &args),
-            "unlock" => {
-                let addr = Self::arg_addr(&args, "test.unlock")?;
-                let script = self.section.lockscripts.get(&addr).ok_or_else(|| {
-                    self.fault("test.unlock: address is not an instantiated lockscript")
-                })?;
-                let leaf = match args.get(1) {
-                    Some(Value::Bytes(b)) => {
-                        let name = String::from_utf8(b.clone())
-                            .map_err(|_| self.fault("test.unlock leaf name must be UTF-8"))?;
-                        script
-                            .leaves
-                            .iter()
-                            .find(|l| l.name == name)
-                            .ok_or_else(|| {
-                                self.fault(&format!("test.unlock: no leaf named '{name}'"))
-                            })?
-                    }
-                    Some(Value::U8(n)) => script.leaves.get(*n as usize).ok_or_else(|| {
-                        self.fault(&format!("test.unlock: leaf index {n} out of range"))
-                    })?,
-                    Some(Value::U16(n)) => script.leaves.get(*n as usize).ok_or_else(|| {
-                        self.fault(&format!("test.unlock: leaf index {n} out of range"))
-                    })?,
-                    Some(Value::U32(n)) => script.leaves.get(*n as usize).ok_or_else(|| {
-                        self.fault(&format!("test.unlock: leaf index {n} out of range"))
-                    })?,
-                    Some(Value::U64(n)) => {
-                        let idx = usize::try_from(*n).unwrap_or(usize::MAX);
-                        script.leaves.get(idx).ok_or_else(|| {
-                            self.fault(&format!("test.unlock: leaf index {n} out of range"))
-                        })?
-                    }
-                    _ => {
-                        return Err(
-                            self.fault("test.unlock takes (addr, leaf name or index, witness?)")
-                        );
-                    }
-                };
-                let witness = match args.get(2) {
-                    None | Some(Value::Nil) => Vec::new(),
-                    Some(v) => crate::witness::encode_witness(v)
-                        .map_err(|e| self.fault(&format!("test.unlock witness: {e}")))?,
-                };
-                let addrs: Vec<ContractAddress> = leaf
-                    .libs
-                    .iter()
-                    .map(|a| {
-                        ContractAddress::from_addr(*a)
-                            .map_err(|e| self.fault(&format!("test.unlock lib: {e}")))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                let adrlibs = ContractAddrListW1::from(addrs)
-                    .map_err(|e| self.fault(&format!("test.unlock libs: {e}")))?;
-                let mut prove = P2SHScriptProve::new();
-                prove.argvkey = BytesW2::from(witness)
-                    .map_err(|e| self.fault(&format!("test.unlock witness: {e}")))?;
-                prove.adrlibs = adrlibs;
-                prove.codeconf = Uint1::from(leaf.codeconf.raw());
-                prove.lockbox = BytesW2::from(leaf.lockbox.clone())
-                    .map_err(|e| self.fault(&format!("test.unlock lockbox: {e}")))?;
-                prove.merkels = leaf.proof.clone();
-                self.mods.p2sh_proves.push((addr, prove));
-                Ok(Value::Nil)
-            }
-            "submit" => {
-                // F8.10: `test.submit(mc, args, by?, gas?, signers?, message?,
-                // blob?)` — the inline envelope primitive. Unspecified slots
-                // fall back to the envelope DRAFT (the ambient default); given
-                // slots apply to this call only — the draft is never mutated
-                // (the draft form and its reset law stay exactly as they were).
-                // Zero-arg `test.submit()` submits the current envelope without
-                // a user-written maincall.
-                if args.is_empty() {
-                    return self.submit_envelope_only();
-                }
-                let name = match args.first() {
-                    Some(Value::Bytes(b)) => String::from_utf8(b.clone())
-                        .map_err(|_| self.fault("test.submit maincall name must be UTF-8"))?,
-                    _ => {
-                        return Err(self.fault(
-                            "test.submit takes the maincall name as its first argument \
-                         (a string literal), or no arguments for an envelope-only submit",
-                        ));
-                    }
-                };
-                if args.len() > 7 {
-                    return Err(self.fault(
-                        "test.submit takes at most 7 arguments \
-                     (mc, args, by?, gas?, signers?, message?, blob?)",
-                    ));
-                }
-                let call_args: Vec<Value> = match args.get(1) {
-                    None | Some(Value::Nil) => Vec::new(),
-                    Some(Value::Compo(c)) if c.is_list() => c
-                        .list_ref()
-                        .map_err(|e| self.fault(&format!("test.submit: {e}")))?
-                        .iter()
-                        .cloned()
-                        .collect(),
-                    // A single non-list value = the one-argument shorthand (the
-                    // callable params are scalar-typed; there is no list param).
-                    Some(other) => vec![other.clone()],
-                };
-                let mut env = self.mods.clone();
-                match args.get(2) {
-                    None | Some(Value::Nil) => {}
-                    Some(Value::Address(a)) => {
-                        let n = self.account_name_of_addr(a).map_err(|e| self.fault(&e))?;
-                        env.by = Some(n);
-                    }
-                    Some(_) => {
-                        return Err(
-                            self.fault("test.submit 'by' must be a declared account address")
-                        );
-                    }
-                }
-                match args.get(3) {
-                    None | Some(Value::Nil) => {}
-                    Some(_) => {
-                        let g = Self::arg_u64(&args, 3, "test.submit")?;
-                        if g > u8::MAX as u64 {
-                            return Err(self.fault("test.submit gas exceeds the u8 gas ceiling"));
-                        }
-                        env.gas = Some(g as u8);
-                    }
-                }
-                match args.get(4) {
-                    None | Some(Value::Nil) => {}
-                    Some(Value::Compo(c)) if c.is_list() => {
-                        let mut names = Vec::new();
-                        let items = c
-                            .list_ref()
-                            .map_err(|e| self.fault(&format!("test.submit: {e}")))?;
-                        for item in items.iter() {
-                            let Value::Address(a) = item else {
-                                return Err(
-                                    self.fault("test.submit 'signers' takes a list of addresses")
-                                );
-                            };
-                            let n = self.account_name_of_addr(a).map_err(|e| self.fault(&e))?;
-                            names.push(n);
-                        }
-                        env.signers = names;
-                    }
-                    Some(_) => {
-                        return Err(self.fault("test.submit 'signers' takes a list of addresses"));
-                    }
-                }
-                for (idx, cap, what, is_blob) in [
-                    (
-                        5usize,
-                        self.guards.message_max,
-                        "test.submit message",
-                        false,
-                    ),
-                    (6usize, self.guards.blob_max, "test.submit blob", true),
-                ] {
-                    match args.get(idx) {
-                        None | Some(Value::Nil) => {}
-                        Some(Value::Bytes(b)) => {
-                            if b.len() > cap {
-                                return Err(self.fault(&format!(
-                                    "{what} size {} exceeds the cap {cap} (guard, not truncation)",
-                                    b.len()
-                                )));
-                            }
-                            if is_blob {
-                                env.blobs.push(b.clone());
-                            } else {
-                                env.messages.push(b.clone());
-                            }
-                        }
-                        Some(_) => return Err(self.fault(&format!("{what} must be bytes"))),
-                    }
-                }
-                self.submit_run_with(&name, call_args, &env)
-            }
-            _ => Err(self.fault(&format!(
-                "unknown test hook 0x{} ({})",
-                hex::encode(selector),
-                self.hooks.name_of(selector)
-            ))),
+            _ => unreachable!("hook table routes only the balance_* hooks here"),
         }
+    }
+
+    /// `test.unlock(addr, leaf, witness?)`: stage a P2SH unlock proof onto the
+    /// envelope draft (prepended on the next submit).
+    fn hook_unlock(&mut self, args: &[Value]) -> Result<Value, sys::Error> {
+        let addr = Self::arg_addr(args, "test.unlock")?;
+        let script =
+            self.section.lockscripts.get(&addr).ok_or_else(|| {
+                self.fault("test.unlock: address is not an instantiated lockscript")
+            })?;
+        let leaf = match args.get(1) {
+            Some(Value::Bytes(b)) => {
+                let name = String::from_utf8(b.clone())
+                    .map_err(|_| self.fault("test.unlock leaf name must be UTF-8"))?;
+                script
+                    .leaves
+                    .iter()
+                    .find(|l| l.name == name)
+                    .ok_or_else(|| self.fault(&format!("test.unlock: no leaf named '{name}'")))?
+            }
+            Some(Value::U8(n)) => script
+                .leaves
+                .get(*n as usize)
+                .ok_or_else(|| self.fault(&format!("test.unlock: leaf index {n} out of range")))?,
+            Some(Value::U16(n)) => script
+                .leaves
+                .get(*n as usize)
+                .ok_or_else(|| self.fault(&format!("test.unlock: leaf index {n} out of range")))?,
+            Some(Value::U32(n)) => script
+                .leaves
+                .get(*n as usize)
+                .ok_or_else(|| self.fault(&format!("test.unlock: leaf index {n} out of range")))?,
+            Some(Value::U64(n)) => {
+                let idx = usize::try_from(*n).unwrap_or(usize::MAX);
+                script.leaves.get(idx).ok_or_else(|| {
+                    self.fault(&format!("test.unlock: leaf index {n} out of range"))
+                })?
+            }
+            _ => {
+                return Err(self.fault("test.unlock takes (addr, leaf name or index, witness?)"));
+            }
+        };
+        let witness = match args.get(2) {
+            None | Some(Value::Nil) => Vec::new(),
+            Some(v) => crate::witness::encode_witness(v)
+                .map_err(|e| self.fault(&format!("test.unlock witness: {e}")))?,
+        };
+        let addrs: Vec<ContractAddress> = leaf
+            .libs
+            .iter()
+            .map(|a| {
+                ContractAddress::from_addr(*a)
+                    .map_err(|e| self.fault(&format!("test.unlock lib: {e}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let adrlibs = ContractAddrListW1::from(addrs)
+            .map_err(|e| self.fault(&format!("test.unlock libs: {e}")))?;
+        let mut prove = P2SHScriptProve::new();
+        prove.argvkey =
+            BytesW2::from(witness).map_err(|e| self.fault(&format!("test.unlock witness: {e}")))?;
+        prove.adrlibs = adrlibs;
+        prove.codeconf = Uint1::from(leaf.codeconf.raw());
+        prove.lockbox = BytesW2::from(leaf.lockbox.clone())
+            .map_err(|e| self.fault(&format!("test.unlock lockbox: {e}")))?;
+        prove.merkels = leaf.proof.clone();
+        self.mods.p2sh_proves.push((addr, prove));
+        Ok(Value::Nil)
+    }
+
+    /// F8.10: `test.submit(mc, args, by?, gas?, signers?, message?, blob?)` — the
+    /// inline envelope primitive. Unspecified slots fall back to the envelope
+    /// DRAFT (the ambient default); given slots apply to this call only — the
+    /// draft is never mutated (the draft form and its reset law stay exactly
+    /// as they were). Zero-arg `test.submit()` submits the current envelope
+    /// without a user-written maincall.
+    fn hook_submit(&mut self, args: &[Value]) -> Result<Value, sys::Error> {
+        // F8.10: `test.submit(mc, args, by?, gas?, signers?, message?,
+        // blob?)` — the inline envelope primitive. Unspecified slots
+        // fall back to the envelope DRAFT (the ambient default); given
+        // slots apply to this call only — the draft is never mutated
+        // (the draft form and its reset law stay exactly as they were).
+        // Zero-arg `test.submit()` submits the current envelope without
+        // a user-written maincall.
+        if args.is_empty() {
+            return self.submit_envelope_only();
+        }
+        let name = match args.first() {
+            Some(Value::Bytes(b)) => String::from_utf8(b.clone())
+                .map_err(|_| self.fault("test.submit maincall name must be UTF-8"))?,
+            _ => {
+                return Err(self.fault(
+                    "test.submit takes the maincall name as its first argument \
+                 (a string literal), or no arguments for an envelope-only submit",
+                ));
+            }
+        };
+        if args.len() > 7 {
+            return Err(self.fault(
+                "test.submit takes at most 7 arguments \
+             (mc, args, by?, gas?, signers?, message?, blob?)",
+            ));
+        }
+        let call_args: Vec<Value> = match args.get(1) {
+            None | Some(Value::Nil) => Vec::new(),
+            Some(Value::Compo(c)) if c.is_list() => c
+                .list_ref()
+                .map_err(|e| self.fault(&format!("test.submit: {e}")))?
+                .iter()
+                .cloned()
+                .collect(),
+            // A single non-list value = the one-argument shorthand (the
+            // callable params are scalar-typed; there is no list param).
+            Some(other) => vec![other.clone()],
+        };
+        let mut env = self.mods.clone();
+        match args.get(2) {
+            None | Some(Value::Nil) => {}
+            Some(Value::Address(a)) => {
+                let n = self.account_name_of_addr(a).map_err(|e| self.fault(&e))?;
+                env.by = Some(n);
+            }
+            Some(_) => {
+                return Err(self.fault("test.submit 'by' must be a declared account address"));
+            }
+        }
+        match args.get(3) {
+            None | Some(Value::Nil) => {}
+            Some(_) => {
+                let g = Self::arg_u64(args, 3, "test.submit")?;
+                if g > u8::MAX as u64 {
+                    return Err(self.fault("test.submit gas exceeds the u8 gas ceiling"));
+                }
+                env.gas = Some(g as u8);
+            }
+        }
+        match args.get(4) {
+            None | Some(Value::Nil) => {}
+            Some(Value::Compo(c)) if c.is_list() => {
+                let mut names = Vec::new();
+                let items = c
+                    .list_ref()
+                    .map_err(|e| self.fault(&format!("test.submit: {e}")))?;
+                for item in items.iter() {
+                    let Value::Address(a) = item else {
+                        return Err(self.fault("test.submit 'signers' takes a list of addresses"));
+                    };
+                    let n = self.account_name_of_addr(a).map_err(|e| self.fault(&e))?;
+                    names.push(n);
+                }
+                env.signers = names;
+            }
+            Some(_) => {
+                return Err(self.fault("test.submit 'signers' takes a list of addresses"));
+            }
+        }
+        for (idx, cap, what, is_blob) in [
+            (
+                5usize,
+                self.guards.message_max,
+                "test.submit message",
+                false,
+            ),
+            (6usize, self.guards.blob_max, "test.submit blob", true),
+        ] {
+            match args.get(idx) {
+                None | Some(Value::Nil) => {}
+                Some(Value::Bytes(b)) => {
+                    if b.len() > cap {
+                        return Err(self.fault(&format!(
+                            "{what} size {} exceeds the cap {cap} (guard, not truncation)",
+                            b.len()
+                        )));
+                    }
+                    if is_blob {
+                        env.blobs.push(b.clone());
+                    } else {
+                        env.messages.push(b.clone());
+                    }
+                }
+                Some(_) => return Err(self.fault(&format!("{what} must be bytes"))),
+            }
+        }
+        self.submit_run_with(&name, call_args, &env)
     }
 }
 
@@ -1395,7 +1462,11 @@ fn log_pattern_candidates(v: &Value) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// Test-only argv builder (the test suites hand a hook's argv through the
+/// same Nil / 1 / tuple law `unpack_argv` unwraps). No production caller.
+#[cfg(test)]
 pub(super) fn pack_tuple(items: Vec<Value>) -> Value {
+    use vm::TupleItem;
     match items.len() {
         0 => Value::Nil,
         1 => items.into_iter().next().unwrap(),

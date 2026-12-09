@@ -216,7 +216,15 @@ pub fn convert_and_check(
         }
     };
     if bytecodes.len() > cap.function_size {
-        return itr_err_code!(CodeTooLong);
+        // DEF-h11-2 (hard-b5): name the exceeded cap instead of a bare
+        // `CodeTooLong(12): ` — the chain cap is the deciding number here.
+        return itr_err_fmt!(
+            CodeTooLong,
+            "code is {} bytes, over this chain's function cap of {} bytes \
+             (SpaceCap::function_size)",
+            bytecodes.len(),
+            cap.function_size
+        );
     }
     verify_bytecodes_for_cap(&bytecodes, cap.value_size, registry)
 }

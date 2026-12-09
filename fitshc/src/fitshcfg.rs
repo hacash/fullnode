@@ -19,6 +19,7 @@
 //!
 //! [toolchain]
 //! rustc = "1.85.0"             # exact major.minor.patch; checked at build
+//! strict = false               # rebuild core/compiler_builtins
 //!
 //! [body]
 //! foo = "src/foo_v2.fi"        # like --body foo=path (CLI wins by name)
@@ -33,9 +34,6 @@
 //! require_as_assert = false    # rewrite require <code>, cond → assert cond
 //! assert_as_require_line = false
 //! target = "target"            # artifact directory; default <toml dir>/target
-//!
-//! [toolchain]
-//! strict = false               # rebuild core/compiler_builtins
 //!
 //! [header]
 //! paths = ["libs", "vendor/fitsh"]  # searched after [src], before the entry dir
@@ -423,127 +421,72 @@ fn discover_named(dir: &Path, name: &str) -> Option<PathBuf> {
     }
 }
 
+/// Overlay merge for an `Option` slot: `Some` in the overlay replaces the
+/// base value, `None` keeps the base.
+fn override_if_some<T>(dst: &mut Option<T>, over: Option<T>) {
+    if over.is_some() {
+        *dst = over;
+    }
+}
+
+/// Append overlay list items not already present. EVERY merged list dedupes
+/// (entries, test_files, header_paths, signers and the payment lists): the
+/// lockscript pays each entry, so an overlay repeating a base entry must
+/// not silently double it.
+fn append_unique<T: PartialEq>(dst: &mut Vec<T>, extra: impl IntoIterator<Item = T>) {
+    for item in extra {
+        if !dst.contains(&item) {
+            dst.push(item);
+        }
+    }
+}
+
 fn merge_toml(mut base: FitshToml, over: FitshToml) -> FitshToml {
     if over.main.is_some() {
         base.main = over.main;
         base.main_unit = over.main_unit;
     }
-    append_unique_targets(&mut base.entries, over.entries);
-    if over.rustc.is_some() {
-        base.rustc = over.rustc;
-    }
-    if over.toolchain_strict.is_some() {
-        base.toolchain_strict = over.toolchain_strict;
-    }
+    append_unique(&mut base.entries, over.entries);
+    override_if_some(&mut base.rustc, over.rustc);
+    override_if_some(&mut base.toolchain_strict, over.toolchain_strict);
     base.body.extend(over.body);
-    if over.target.is_some() {
-        base.target = over.target;
-    }
-    if over.test_state.is_some() {
-        base.test_state = over.test_state;
-    }
-    if over.test_guard_level.is_some() {
-        base.test_guard_level = over.test_guard_level;
-    }
-    for p in over.test_files {
-        if !base.test_files.contains(&p) {
-            base.test_files.push(p);
-        }
-    }
-    if over.build_require_as_assert.is_some() {
-        base.build_require_as_assert = over.build_require_as_assert;
-    }
-    if over.build_assert_as_require_line.is_some() {
-        base.build_assert_as_require_line = over.build_assert_as_require_line;
-    }
-    for p in over.header_paths {
-        if !base.header_paths.contains(&p) {
-            base.header_paths.push(p);
-        }
-    }
-    if over.node_api.is_some() {
-        base.node_api = over.node_api;
-    }
-    if over.deploy_fee.is_some() {
-        base.deploy_fee = over.deploy_fee;
-    }
-    if over.deploy_nonce.is_some() {
-        base.deploy_nonce = over.deploy_nonce;
-    }
-    if over.deploy_construct_argv.is_some() {
-        base.deploy_construct_argv = over.deploy_construct_argv;
-    }
-    if over.deploy_periods.is_some() {
-        base.deploy_periods = over.deploy_periods;
-    }
-    if over.deploy_protocol_cost.is_some() {
-        base.deploy_protocol_cost = over.deploy_protocol_cost;
-    }
-    if over.deploy_by.is_some() {
-        base.deploy_by = over.deploy_by;
-    }
-    if over.deploy_gas_max.is_some() {
-        base.deploy_gas_max = over.deploy_gas_max;
-    }
-    for signer in over.unlock_signers {
-        if !base.unlock_signers.contains(&signer) {
-            base.unlock_signers.push(signer);
-        }
-    }
-    if over.unlock_by.is_some() {
-        base.unlock_by = over.unlock_by;
-    }
-    if over.unlock_fee.is_some() {
-        base.unlock_fee = over.unlock_fee;
-    }
-    if over.unlock_gas_max.is_some() {
-        base.unlock_gas_max = over.unlock_gas_max;
-    }
-    if over.unlock_unit.is_some() {
-        base.unlock_unit = over.unlock_unit;
-    }
-    if over.unlock_leaf.is_some() {
-        base.unlock_leaf = over.unlock_leaf;
-    }
-    if over.unlock_witness.is_some() {
-        base.unlock_witness = over.unlock_witness;
-    }
-    // Payments dedupe like every other appended list (entries, test_files,
-    // header_paths, signers): the lockscript pays each entry, so an overlay
-    // repeating a base payment must not silently double the spend.
-    for pay in over.unlock_hac {
-        if !base.unlock_hac.contains(&pay) {
-            base.unlock_hac.push(pay);
-        }
-    }
-    for pay in over.unlock_sat {
-        if !base.unlock_sat.contains(&pay) {
-            base.unlock_sat.push(pay);
-        }
-    }
-    for pay in over.unlock_asset {
-        if !base.unlock_asset.contains(&pay) {
-            base.unlock_asset.push(pay);
-        }
-    }
-    for pay in over.unlock_diamond {
-        if !base.unlock_diamond.contains(&pay) {
-            base.unlock_diamond.push(pay);
-        }
-    }
+    override_if_some(&mut base.target, over.target);
+    override_if_some(&mut base.test_state, over.test_state);
+    override_if_some(&mut base.test_guard_level, over.test_guard_level);
+    append_unique(&mut base.test_files, over.test_files);
+    override_if_some(
+        &mut base.build_require_as_assert,
+        over.build_require_as_assert,
+    );
+    override_if_some(
+        &mut base.build_assert_as_require_line,
+        over.build_assert_as_require_line,
+    );
+    append_unique(&mut base.header_paths, over.header_paths);
+    override_if_some(&mut base.node_api, over.node_api);
+    override_if_some(&mut base.deploy_fee, over.deploy_fee);
+    override_if_some(&mut base.deploy_nonce, over.deploy_nonce);
+    override_if_some(&mut base.deploy_construct_argv, over.deploy_construct_argv);
+    override_if_some(&mut base.deploy_periods, over.deploy_periods);
+    override_if_some(&mut base.deploy_protocol_cost, over.deploy_protocol_cost);
+    override_if_some(&mut base.deploy_by, over.deploy_by);
+    override_if_some(&mut base.deploy_gas_max, over.deploy_gas_max);
+    append_unique(&mut base.unlock_signers, over.unlock_signers);
+    override_if_some(&mut base.unlock_by, over.unlock_by);
+    override_if_some(&mut base.unlock_fee, over.unlock_fee);
+    override_if_some(&mut base.unlock_gas_max, over.unlock_gas_max);
+    override_if_some(&mut base.unlock_unit, over.unlock_unit);
+    override_if_some(&mut base.unlock_leaf, over.unlock_leaf);
+    override_if_some(&mut base.unlock_witness, over.unlock_witness);
+    append_unique(&mut base.unlock_hac, over.unlock_hac);
+    append_unique(&mut base.unlock_sat, over.unlock_sat);
+    append_unique(&mut base.unlock_asset, over.unlock_asset);
+    append_unique(&mut base.unlock_diamond, over.unlock_diamond);
     base.addr.extend(over.addr);
     base.src.extend(over.src);
     base.consts.extend(over.consts);
     base.overlay_path = over.path;
     base
-}
-
-fn append_unique_targets(dst: &mut Vec<BuildTarget>, extra: Vec<BuildTarget>) {
-    for t in extra {
-        if !dst.iter().any(|e| e.file == t.file && e.unit == t.unit) {
-            dst.push(t);
-        }
-    }
 }
 
 /// `[project] main` for the no-file-argument CLI forms (PLAN T8): the first
@@ -576,452 +519,78 @@ pub fn arg_claims_file(arg: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn parse(path: &Path) -> Result<FitshToml, String> {
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    let raw: RawDoc = toml::from_str(&text).map_err(|e| serde_err(path, &text, e))?;
-    let base_dir = path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
+/// One parse context: the toml file (error locations), its text (the line
+/// scans behind [`err_at`]) and the anchor every relative path resolves
+/// against. Shared by the per-section parsers below.
+struct Ctx<'a> {
+    path: &'a Path,
+    text: &'a str,
+    base_dir: PathBuf,
+}
 
-    let resolve = |section: &str, key: &str, raw: &str| -> Result<PathBuf, String> {
+impl Ctx<'_> {
+    /// Resolve one path value against the toml directory; an empty path is
+    /// a directed error.
+    fn resolve(&self, section: &str, key: &str, raw: &str) -> Result<PathBuf, String> {
         if raw.trim().is_empty() {
-            return Err(err_at(
-                path,
-                &text,
-                section,
-                key,
-                "path must not be empty".to_string(),
-            ));
+            return Err(self.err_at(section, key, "path must not be empty".to_string()));
         }
         let p = Path::new(raw);
         Ok(if p.is_absolute() {
             p.to_path_buf()
         } else {
-            base_dir.join(p)
+            self.base_dir.join(p)
         })
+    }
+
+    /// Semantic error anchored at the offending `key =` line.
+    fn err_at(&self, section: &str, key: &str, msg: String) -> String {
+        err_at(self.path, self.text, section, key, msg)
+    }
+}
+
+fn parse(path: &Path) -> Result<FitshToml, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let raw: RawDoc = toml::from_str(&text).map_err(|e| serde_err(path, &text, e))?;
+    let cx = Ctx {
+        path,
+        text: &text,
+        base_dir: path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf(),
     };
 
-    let project = raw.project;
-    let mut main_unit = None;
-    let main = if let Some(m) = project.as_ref().and_then(|s| s.main.clone()) {
-        let (file, unit) = m.parts();
-        main_unit = unit;
-        Some(resolve("project", "main", &file)?)
-    } else {
-        None
-    };
-    let mut entries = Vec::new();
-    if let Some(list) = project.and_then(|s| s.entries) {
-        for e in list {
-            let (file, unit) = e.parts();
-            entries.push(BuildTarget {
-                file: resolve("project", "entries", &file)?,
-                unit,
-            });
-        }
-    }
-    let rustc = raw
-        .toolchain
-        .as_ref()
-        .and_then(|s| s.rustc.clone())
-        .map(|v| {
-            if is_exact_version(&v) {
-                Ok(v)
-            } else {
-                Err(err_at(
-                    path,
-                    &text,
-                    "toolchain",
-                    "rustc",
-                    format!(
-                        "rustc must be an exact major.minor.patch version (e.g. \"1.85.0\"), got \"{v}\""
-                    ),
-                ))
-            }
-        })
-        .transpose()?;
-    let mut body = BTreeMap::new();
-    for (name, val) in raw.body.unwrap_or_default() {
-        body.insert(name, resolve("body", "<key>", &val)?);
-    }
-    let test_sec = raw.test;
-    let mut test_files = Vec::new();
-    if let Some(list) = test_sec.as_ref().and_then(|s| s.files.clone()) {
-        for e in list {
-            test_files.push(resolve("test", "files", &e)?);
-        }
-    }
-    let build_require_as_assert = raw.build.as_ref().and_then(|s| s.require_as_assert);
-    let build_assert_as_require_line = raw.build.as_ref().and_then(|s| s.assert_as_require_line);
-    let toolchain_strict = raw.toolchain.as_ref().and_then(|s| s.strict);
-    let mut addr = BTreeMap::new();
-    for (name, raw_addr) in raw.addr.unwrap_or_default() {
-        let a = Address::from_readable(&raw_addr).map_err(|e| {
-            err_at(
-                path,
-                &text,
-                "addr",
-                &name,
-                format!("invalid address \"{raw_addr}\": {e}"),
-            )
-        })?;
-        if !a.is_contract() {
-            return Err(err_at(
-                path,
-                &text,
-                "addr",
-                &name,
-                format!("address {raw_addr} must be CONTRACT type"),
-            ));
-        }
-        addr.insert(name, a);
-    }
-    let mut src = BTreeMap::new();
-    for (name, val) in raw.src.unwrap_or_default() {
-        src.insert(name, resolve("src", "<key>", &val)?);
-    }
-    let mut consts = BTreeMap::new();
-    for (name, val) in raw.consts.unwrap_or_default() {
-        let s = match val {
-            toml::Value::String(s) => s,
-            toml::Value::Integer(n) => n.to_string(),
-            toml::Value::Boolean(b) => b.to_string(),
-            other => {
-                return Err(err_at(
-                    path,
-                    &text,
-                    "const",
-                    &name,
-                    format!("const value must be a string or integer, got {other}"),
-                ));
-            }
-        };
-        parse_const_scalar(&name, &s)?;
-        consts.insert(name, s);
-    }
-    let test_state = test_sec
-        .as_ref()
-        .and_then(|s| s.state.clone())
-        .map(|v| resolve("test", "state", &v))
-        .transpose()?;
+    // The checks below run in source order and that order IS the diagnostic
+    // precedence for a file with several bad keys — the per-section parsers
+    // must stay called in exactly this sequence.
+    let project = parse_project(&cx, raw.project)?;
+    let (rustc, toolchain_strict) = parse_toolchain(&cx, raw.toolchain)?;
+    let body = parse_body_map(&cx, raw.body)?;
+    let test_files = parse_test_files(&cx, raw.test.as_ref())?;
+    let (build_require_as_assert, build_assert_as_require_line) =
+        parse_build_flags(raw.build.as_ref());
+    let addr = parse_addr_map(&cx, raw.addr)?;
+    let src = parse_src_map(&cx, raw.src)?;
+    let consts = parse_const_map(&cx, raw.consts)?;
+    let test_state = parse_test_state(&cx, raw.test.as_ref())?;
     // CHANGES C4 / C7: `[test] guard_level` — the test track's compile level
     // (`--guard-level` CLI wins at the caller; absent → compiler default L2).
-    let test_guard_level = test_sec
-        .as_ref()
-        .and_then(|s| s.guard_level.clone())
-        .map(|v| {
-            vm::lang::syntax::GuardLevel::parse(&v).ok_or_else(|| {
-                err_at(
-                    path,
-                    &text,
-                    "test",
-                    "guard_level",
-                    format!("guard_level expects 0-3 or L0-L3, got \"{v}\""),
-                )
-            })
-        })
-        .transpose()?;
+    let test_guard_level = parse_test_guard(&cx, raw.test.as_ref())?;
 
-    let target = raw
-        .build
-        .as_ref()
-        .and_then(|b| b.target.clone())
-        .map(|v| resolve("build", "target", &v))
-        .transpose()?;
-    let mut header_paths = Vec::new();
-    if let Some(list) = raw.header.and_then(|h| h.paths) {
-        for (i, p) in list.into_iter().enumerate() {
-            header_paths.push(resolve("header", &format!("paths[{i}]"), &p)?);
-        }
-    }
-    let node_api = raw
-        .node
-        .and_then(|n| n.api)
-        .map(|api| {
-            // IA-DEPLOY-01: the deploy quote fetch (`deploy::http_get`) speaks
-            // plain HTTP only, so an `https://` api would load here and then be
-            // guaranteed to fail at run time. Reject the scheme at load with a
-            // directed message instead of deferring the failure.
-            if api.starts_with("https://") {
-                return Err(err_at(
-                    path,
-                    &text,
-                    "node",
-                    "api",
-                    format!("api quotes only support http:// URLs, got \"{api}\""),
-                ));
-            }
-            if api.starts_with("http://") {
-                Ok(api.trim_end_matches('/').to_string())
-            } else {
-                Err(err_at(
-                    path,
-                    &text,
-                    "node",
-                    "api",
-                    format!("api must be an http:// URL, got \"{api}\""),
-                ))
-            }
-        })
-        .transpose()?;
-    let deploy = raw.deploy;
-    let deploy_fee = deploy.as_ref().and_then(|d| d.fee.clone());
-    if let Some(fee) = &deploy_fee {
-        Amount::from(fee.as_str()).map_err(|e| {
-            err_at(
-                path,
-                &text,
-                "deploy",
-                "fee",
-                format!("invalid amount \"{fee}\": {e}"),
-            )
-        })?;
-    }
-    let deploy_nonce = deploy.as_ref().and_then(|d| d.nonce);
-    let deploy_construct_argv = deploy.as_ref().and_then(|d| d.construct_argv.clone());
-    if let Some(raw_argv) = &deploy_construct_argv {
-        let hexpart = raw_argv
-            .strip_prefix("0x")
-            .or_else(|| raw_argv.strip_prefix("0X"))
-            .ok_or_else(|| {
-                err_at(
-                    path,
-                    &text,
-                    "deploy",
-                    "construct_argv",
-                    format!("construct_argv must be 0x-prefixed bytes, got \"{raw_argv}\""),
-                )
-            })?;
-        hex::decode(hexpart).map_err(|e| {
-            err_at(
-                path,
-                &text,
-                "deploy",
-                "construct_argv",
-                format!("construct_argv is not valid hex: {e}"),
-            )
-        })?;
-    }
-    let deploy_periods = deploy.as_ref().and_then(|d| d.periods);
-    if deploy_periods == Some(0) {
-        return Err(err_at(
-            path,
-            &text,
-            "deploy",
-            "periods",
-            "periods must be at least 1".into(),
-        ));
-    }
-    let deploy_protocol_cost = deploy
-        .as_ref()
-        .and_then(|d| d.protocol_cost.clone())
-        .map(|v| {
-            Amount::from(v.as_str()).map_err(|e| {
-                err_at(
-                    path,
-                    &text,
-                    "deploy",
-                    "protocol_cost",
-                    format!("invalid amount \"{v}\": {e}"),
-                )
-            })
-        })
-        .transpose()?;
-    let deploy_by = deploy.as_ref().and_then(|d| d.by.clone());
-    if let Some(by) = &deploy_by {
-        Address::from_readable(by).map_err(|e| {
-            err_at(
-                path,
-                &text,
-                "deploy",
-                "by",
-                format!("invalid address \"{by}\": {e}"),
-            )
-        })?;
-    }
-    let deploy_gas_max = deploy.as_ref().and_then(|d| d.gas_max);
-    let unlock = raw.unlock;
-    let unlock_by = unlock.as_ref().and_then(|u| u.by.clone());
-    if let Some(by) = &unlock_by {
-        Address::from_readable(by).map_err(|e| {
-            err_at(
-                path,
-                &text,
-                "unlock",
-                "by",
-                format!("invalid address \"{by}\": {e}"),
-            )
-        })?;
-    }
-    let unlock_fee = unlock.as_ref().and_then(|u| u.fee.clone());
-    if let Some(fee) = &unlock_fee {
-        Amount::from(fee.as_str()).map_err(|e| {
-            err_at(
-                path,
-                &text,
-                "unlock",
-                "fee",
-                format!("invalid amount \"{fee}\": {e}"),
-            )
-        })?;
-    }
-    let unlock_gas_max = unlock.as_ref().and_then(|u| u.gas_max);
-    let unlock_unit = unlock.as_ref().and_then(|u| u.unit.clone());
-    let unlock_leaf = unlock.as_ref().and_then(|u| u.leaf.clone());
-    if unlock
-        .as_ref()
-        .is_some_and(|u| u.witness.is_some() && u.argv.is_some())
-    {
-        return Err(err_at(
-            path,
-            &text,
-            "unlock",
-            "witness",
-            "set witness or argv, not both".into(),
-        ));
-    }
-    let unlock_witness = unlock
-        .as_ref()
-        .and_then(|u| u.witness.clone().or(u.argv.clone()));
-    if let Some(raw) = &unlock_witness {
-        crate::witness::parse_witness_text(raw)
-            .map_err(|e| err_at(path, &text, "unlock", "witness", e))?;
-    }
-    let mut unlock_signers = Vec::new();
-    if let Some(list) = unlock.as_ref().and_then(|u| u.signers.clone()) {
-        for raw_addr in list {
-            Address::from_readable(&raw_addr).map_err(|e| {
-                err_at(
-                    path,
-                    &text,
-                    "unlock",
-                    "signers",
-                    format!("invalid address \"{raw_addr}\": {e}"),
-                )
-            })?;
-            if unlock_signers.contains(&raw_addr) {
-                return Err(err_at(
-                    path,
-                    &text,
-                    "unlock",
-                    "signers",
-                    format!("signer {raw_addr} is listed twice"),
-                ));
-            }
-            unlock_signers.push(raw_addr);
-        }
-    }
-    let pay_to = |label: &str, to: &str| -> Result<String, String> {
-        Address::from_readable(to).map_err(|e| {
-            err_at(
-                path,
-                &text,
-                "unlock",
-                label,
-                format!("invalid address \"{to}\": {e}"),
-            )
-        })?;
-        Ok(to.to_string())
-    };
-    let amount_text = |value: &toml::Value| -> String {
-        match value {
-            toml::Value::String(s) => s.clone(),
-            toml::Value::Integer(n) => n.to_string(),
-            other => other.to_string(),
-        }
-    };
-    let mut unlock_hac = Vec::new();
-    for pay in unlock
-        .as_ref()
-        .and_then(|u| u.hac.clone())
-        .unwrap_or_default()
-    {
-        pay_to("hac", &pay.to)?;
-        let amount = amount_text(&pay.amount);
-        Amount::from(amount.as_str()).map_err(|e| {
-            err_at(
-                path,
-                &text,
-                "unlock",
-                "hac",
-                format!("invalid amount \"{amount}\": {e}"),
-            )
-        })?;
-        unlock_hac.push(UnlockPay { to: pay.to, amount });
-    }
-    let mut unlock_sat = Vec::new();
-    for pay in unlock
-        .as_ref()
-        .and_then(|u| u.sat.clone())
-        .unwrap_or_default()
-    {
-        pay_to("sat", &pay.to)?;
-        let amount = amount_text(&pay.amount);
-        amount.parse::<u64>().map_err(|_| {
-            err_at(
-                path,
-                &text,
-                "unlock",
-                "sat",
-                format!("amount must be an integer, got \"{amount}\""),
-            )
-        })?;
-        unlock_sat.push(UnlockPay { to: pay.to, amount });
-    }
-    let mut unlock_asset = Vec::new();
-    for pay in unlock
-        .as_ref()
-        .and_then(|u| u.asset.clone())
-        .unwrap_or_default()
-    {
-        pay_to("asset", &pay.to)?;
-        unlock_asset.push(UnlockAsset {
-            to: pay.to,
-            serial: pay.serial,
-            amount: pay.amount,
-        });
-    }
-    let mut unlock_diamond = Vec::new();
-    for pay in unlock
-        .as_ref()
-        .and_then(|u| u.diamond.clone())
-        .unwrap_or_default()
-    {
-        pay_to("diamond", &pay.to)?;
-        if pay.names.is_empty() {
-            return Err(err_at(
-                path,
-                &text,
-                "unlock",
-                "diamond",
-                "names must not be empty".into(),
-            ));
-        }
-        for name in &pay.names {
-            field::DiamondName::from_readable(name).map_err(|e| {
-                err_at(
-                    path,
-                    &text,
-                    "unlock",
-                    "diamond",
-                    format!("invalid diamond \"{name}\": {e}"),
-                )
-            })?;
-        }
-        unlock_diamond.push(UnlockDiamonds {
-            to: pay.to,
-            names: pay.names,
-        });
-    }
+    let target = parse_build_target(&cx, raw.build.as_ref())?;
+    let header_paths = parse_header_paths(&cx, raw.header)?;
+    let node_api = parse_node_api(&cx, raw.node)?;
+    let deploy = parse_deploy(&cx, raw.deploy)?;
+    let unlock = parse_unlock(&cx, raw.unlock)?;
 
     Ok(FitshToml {
         path: Some(path.to_path_buf()),
-        base_dir,
-        main,
-        main_unit,
-        entries,
+        base_dir: cx.base_dir,
+        main: project.main,
+        main_unit: project.main_unit,
+        entries: project.entries,
         rustc,
         toolchain_strict,
         body,
@@ -1033,28 +602,462 @@ fn parse(path: &Path) -> Result<FitshToml, String> {
         target,
         header_paths,
         node_api,
-        deploy_fee,
-        deploy_nonce,
-        deploy_construct_argv,
-        deploy_periods,
-        deploy_protocol_cost,
-        deploy_by,
-        deploy_gas_max,
-        unlock_by,
-        unlock_fee,
-        unlock_gas_max,
-        unlock_unit,
-        unlock_leaf,
-        unlock_witness,
-        unlock_signers,
-        unlock_hac,
-        unlock_sat,
-        unlock_asset,
-        unlock_diamond,
+        deploy_fee: deploy.fee,
+        deploy_nonce: deploy.nonce,
+        deploy_construct_argv: deploy.construct_argv,
+        deploy_periods: deploy.periods,
+        deploy_protocol_cost: deploy.protocol_cost,
+        deploy_by: deploy.by,
+        deploy_gas_max: deploy.gas_max,
+        unlock_by: unlock.by,
+        unlock_fee: unlock.fee,
+        unlock_gas_max: unlock.gas_max,
+        unlock_unit: unlock.unit,
+        unlock_leaf: unlock.leaf,
+        unlock_witness: unlock.witness,
+        unlock_signers: unlock.signers,
+        unlock_hac: unlock.hac,
+        unlock_sat: unlock.sat,
+        unlock_asset: unlock.asset,
+        unlock_diamond: unlock.diamond,
         overlay_path: None,
         addr,
         src,
         consts,
+    })
+}
+
+/// `[project]`: the `main` entry (a path or `{ file, unit }`) plus the
+/// The parsed `[project]` section.
+struct ProjectSection {
+    main: Option<PathBuf>,
+    main_unit: Option<String>,
+    entries: Vec<BuildTarget>,
+}
+
+/// `--all` pack entries and the default `main` entry.
+fn parse_project(cx: &Ctx, project: Option<RawProject>) -> Result<ProjectSection, String> {
+    let mut main_unit = None;
+    let main = if let Some(m) = project.as_ref().and_then(|s| s.main.clone()) {
+        let (file, unit) = m.parts();
+        main_unit = unit;
+        Some(cx.resolve("project", "main", &file)?)
+    } else {
+        None
+    };
+    let mut entries = Vec::new();
+    if let Some(list) = project.and_then(|s| s.entries) {
+        for e in list {
+            let (file, unit) = e.parts();
+            entries.push(BuildTarget {
+                file: cx.resolve("project", "entries", &file)?,
+                unit,
+            });
+        }
+    }
+    Ok(ProjectSection {
+        main,
+        main_unit,
+        entries,
+    })
+}
+
+/// `[toolchain]`: the exact rustc version pin and the strict flag.
+fn parse_toolchain(
+    cx: &Ctx,
+    toolchain: Option<RawToolchain>,
+) -> Result<(Option<String>, Option<bool>), String> {
+    let rustc = toolchain
+        .as_ref()
+        .and_then(|s| s.rustc.clone())
+        .map(|v| {
+            if is_exact_version(&v) {
+                Ok(v)
+            } else {
+                Err(cx.err_at(
+                    "toolchain",
+                    "rustc",
+                    format!(
+                        "rustc must be an exact major.minor.patch version (e.g. \"1.85.0\"), got \"{v}\""
+                    ),
+                ))
+            }
+        })
+        .transpose()?;
+    let strict = toolchain.as_ref().and_then(|s| s.strict);
+    Ok((rustc, strict))
+}
+
+/// `[body]`: function name → body file, resolved against the toml dir.
+fn parse_body_map(
+    cx: &Ctx,
+    body: Option<BTreeMap<String, String>>,
+) -> Result<BTreeMap<String, PathBuf>, String> {
+    let mut out = BTreeMap::new();
+    for (name, val) in body.unwrap_or_default() {
+        out.insert(name, cx.resolve("body", "<key>", &val)?);
+    }
+    Ok(out)
+}
+
+/// `[test] files` — pack test entries for `fitshc test`.
+fn parse_test_files(cx: &Ctx, test: Option<&RawTest>) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    if let Some(list) = test.and_then(|s| s.files.clone()) {
+        for e in list {
+            out.push(cx.resolve("test", "files", &e)?);
+        }
+    }
+    Ok(out)
+}
+
+/// `[build]` boolean flags (no validation — a wrong type is a serde error).
+fn parse_build_flags(build: Option<&RawBuild>) -> (Option<bool>, Option<bool>) {
+    (
+        build.and_then(|s| s.require_as_assert),
+        build.and_then(|s| s.assert_as_require_line),
+    )
+}
+
+/// `[addr]`: inherit/library name → CONTRACT address.
+fn parse_addr_map(
+    cx: &Ctx,
+    addr: Option<BTreeMap<String, String>>,
+) -> Result<BTreeMap<String, Address>, String> {
+    let mut out = BTreeMap::new();
+    for (name, raw_addr) in addr.unwrap_or_default() {
+        let a = Address::from_readable(&raw_addr).map_err(|e| {
+            cx.err_at(
+                "addr",
+                &name,
+                format!("invalid address \"{raw_addr}\": {e}"),
+            )
+        })?;
+        if !a.is_contract() {
+            return Err(cx.err_at(
+                "addr",
+                &name,
+                format!("address {raw_addr} must be CONTRACT type"),
+            ));
+        }
+        out.insert(name, a);
+    }
+    Ok(out)
+}
+
+/// `[src]`: name → source path (headers, implicit deploy).
+fn parse_src_map(
+    cx: &Ctx,
+    src: Option<BTreeMap<String, String>>,
+) -> Result<BTreeMap<String, PathBuf>, String> {
+    let mut out = BTreeMap::new();
+    for (name, val) in src.unwrap_or_default() {
+        out.insert(name, cx.resolve("src", "<key>", &val)?);
+    }
+    Ok(out)
+}
+
+/// `[const]`: raw literal text per name, validated through the ONE literal
+/// grammar at load (see [`parse_const_scalar`]).
+fn parse_const_map(
+    cx: &Ctx,
+    consts: Option<BTreeMap<String, toml::Value>>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for (name, val) in consts.unwrap_or_default() {
+        let s = match val {
+            toml::Value::String(s) => s,
+            toml::Value::Integer(n) => n.to_string(),
+            toml::Value::Boolean(b) => b.to_string(),
+            other => {
+                return Err(cx.err_at(
+                    "const",
+                    &name,
+                    format!("const value must be a string or integer, got {other}"),
+                ));
+            }
+        };
+        parse_const_scalar(&name, &s)?;
+        out.insert(name, s);
+    }
+    Ok(out)
+}
+
+/// `[test] state` — the default `--state` path.
+fn parse_test_state(cx: &Ctx, test: Option<&RawTest>) -> Result<Option<PathBuf>, String> {
+    test.and_then(|s| s.state.clone())
+        .map(|v| cx.resolve("test", "state", &v))
+        .transpose()
+}
+
+/// `[test] guard_level` through the ONE level grammar (`0`-`3` / `L0`-`L3`).
+fn parse_test_guard(
+    cx: &Ctx,
+    test: Option<&RawTest>,
+) -> Result<Option<vm::lang::syntax::GuardLevel>, String> {
+    test.and_then(|s| s.guard_level.clone())
+        .map(|v| {
+            vm::lang::syntax::GuardLevel::parse(&v).ok_or_else(|| {
+                cx.err_at(
+                    "test",
+                    "guard_level",
+                    format!("guard_level expects 0-3 or L0-L3, got \"{v}\""),
+                )
+            })
+        })
+        .transpose()
+}
+
+/// `[build] target` — the artifact directory.
+fn parse_build_target(cx: &Ctx, build: Option<&RawBuild>) -> Result<Option<PathBuf>, String> {
+    build
+        .and_then(|b| b.target.clone())
+        .map(|v| cx.resolve("build", "target", &v))
+        .transpose()
+}
+
+/// `[header] paths` — directories searched for `<Name>.fitsh`.
+fn parse_header_paths(cx: &Ctx, header: Option<RawHeader>) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    if let Some(list) = header.and_then(|h| h.paths) {
+        for (i, p) in list.into_iter().enumerate() {
+            out.push(cx.resolve("header", &format!("paths[{i}]"), &p)?);
+        }
+    }
+    Ok(out)
+}
+
+/// `[node] api` — the fullnode HTTP base for `fitshc deploy`.
+fn parse_node_api(cx: &Ctx, node: Option<RawNode>) -> Result<Option<String>, String> {
+    node.and_then(|n| n.api)
+        .map(|api| {
+            // IA-DEPLOY-01: the deploy quote fetch (`deploy::http_get`) speaks
+            // plain HTTP only, so an `https://` api would load here and then be
+            // guaranteed to fail at run time. Reject the scheme at load with a
+            // directed message instead of deferring the failure.
+            if api.starts_with("https://") {
+                return Err(cx.err_at(
+                    "node",
+                    "api",
+                    format!("api quotes only support http:// URLs, got \"{api}\""),
+                ));
+            }
+            if api.starts_with("http://") {
+                Ok(api.trim_end_matches('/').to_string())
+            } else {
+                Err(cx.err_at(
+                    "node",
+                    "api",
+                    format!("api must be an http:// URL, got \"{api}\""),
+                ))
+            }
+        })
+        .transpose()
+}
+
+/// The validated `[deploy]` section.
+struct DeploySection {
+    fee: Option<String>,
+    nonce: Option<u32>,
+    construct_argv: Option<String>,
+    periods: Option<u64>,
+    protocol_cost: Option<Amount>,
+    by: Option<String>,
+    gas_max: Option<u8>,
+}
+
+fn parse_deploy(cx: &Ctx, deploy: Option<RawDeploy>) -> Result<DeploySection, String> {
+    let deploy = deploy.as_ref();
+    let fee = deploy.and_then(|d| d.fee.clone());
+    if let Some(fee) = &fee {
+        Amount::from(fee.as_str())
+            .map_err(|e| cx.err_at("deploy", "fee", format!("invalid amount \"{fee}\": {e}")))?;
+    }
+    let nonce = deploy.and_then(|d| d.nonce);
+    let construct_argv = deploy.and_then(|d| d.construct_argv.clone());
+    if let Some(raw_argv) = &construct_argv {
+        let hexpart = raw_argv
+            .strip_prefix("0x")
+            .or_else(|| raw_argv.strip_prefix("0X"))
+            .ok_or_else(|| {
+                cx.err_at(
+                    "deploy",
+                    "construct_argv",
+                    format!("construct_argv must be 0x-prefixed bytes, got \"{raw_argv}\""),
+                )
+            })?;
+        hex::decode(hexpart).map_err(|e| {
+            cx.err_at(
+                "deploy",
+                "construct_argv",
+                format!("construct_argv is not valid hex: {e}"),
+            )
+        })?;
+    }
+    let periods = deploy.and_then(|d| d.periods);
+    if periods == Some(0) {
+        return Err(cx.err_at("deploy", "periods", "periods must be at least 1".into()));
+    }
+    let protocol_cost = deploy
+        .and_then(|d| d.protocol_cost.clone())
+        .map(|v| {
+            Amount::from(v.as_str()).map_err(|e| {
+                cx.err_at(
+                    "deploy",
+                    "protocol_cost",
+                    format!("invalid amount \"{v}\": {e}"),
+                )
+            })
+        })
+        .transpose()?;
+    let by = deploy.and_then(|d| d.by.clone());
+    if let Some(by) = &by {
+        Address::from_readable(by)
+            .map_err(|e| cx.err_at("deploy", "by", format!("invalid address \"{by}\": {e}")))?;
+    }
+    let gas_max = deploy.and_then(|d| d.gas_max);
+    Ok(DeploySection {
+        fee,
+        nonce,
+        construct_argv,
+        periods,
+        protocol_cost,
+        by,
+        gas_max,
+    })
+}
+
+/// The validated `[unlock]` section (all fields, payments included).
+struct UnlockSection {
+    by: Option<String>,
+    fee: Option<String>,
+    gas_max: Option<u8>,
+    unit: Option<String>,
+    leaf: Option<String>,
+    witness: Option<String>,
+    signers: Vec<String>,
+    hac: Vec<UnlockPay>,
+    sat: Vec<UnlockPay>,
+    asset: Vec<UnlockAsset>,
+    diamond: Vec<UnlockDiamonds>,
+}
+
+fn parse_unlock(cx: &Ctx, unlock: Option<RawUnlock>) -> Result<UnlockSection, String> {
+    let unlock = unlock.as_ref();
+    let by = unlock.and_then(|u| u.by.clone());
+    if let Some(by) = &by {
+        Address::from_readable(by)
+            .map_err(|e| cx.err_at("unlock", "by", format!("invalid address \"{by}\": {e}")))?;
+    }
+    let fee = unlock.and_then(|u| u.fee.clone());
+    if let Some(fee) = &fee {
+        Amount::from(fee.as_str())
+            .map_err(|e| cx.err_at("unlock", "fee", format!("invalid amount \"{fee}\": {e}")))?;
+    }
+    let gas_max = unlock.and_then(|u| u.gas_max);
+    let unit = unlock.and_then(|u| u.unit.clone());
+    let leaf = unlock.and_then(|u| u.leaf.clone());
+    if unlock.is_some_and(|u| u.witness.is_some() && u.argv.is_some()) {
+        return Err(cx.err_at("unlock", "witness", "set witness or argv, not both".into()));
+    }
+    let witness = unlock.and_then(|u| u.witness.clone().or(u.argv.clone()));
+    if let Some(raw) = &witness {
+        crate::witness::parse_witness_text(raw).map_err(|e| cx.err_at("unlock", "witness", e))?;
+    }
+    let mut signers = Vec::new();
+    if let Some(list) = unlock.and_then(|u| u.signers.clone()) {
+        for raw_addr in list {
+            Address::from_readable(&raw_addr).map_err(|e| {
+                cx.err_at(
+                    "unlock",
+                    "signers",
+                    format!("invalid address \"{raw_addr}\": {e}"),
+                )
+            })?;
+            if signers.contains(&raw_addr) {
+                return Err(cx.err_at(
+                    "unlock",
+                    "signers",
+                    format!("signer {raw_addr} is listed twice"),
+                ));
+            }
+            signers.push(raw_addr);
+        }
+    }
+    let pay_to = |label: &str, to: &str| -> Result<String, String> {
+        Address::from_readable(to)
+            .map_err(|e| cx.err_at("unlock", label, format!("invalid address \"{to}\": {e}")))?;
+        Ok(to.to_string())
+    };
+    let amount_text = |value: &toml::Value| -> String {
+        match value {
+            toml::Value::String(s) => s.clone(),
+            toml::Value::Integer(n) => n.to_string(),
+            other => other.to_string(),
+        }
+    };
+    let mut hac = Vec::new();
+    for pay in unlock.and_then(|u| u.hac.clone()).unwrap_or_default() {
+        pay_to("hac", &pay.to)?;
+        let amount = amount_text(&pay.amount);
+        Amount::from(amount.as_str())
+            .map_err(|e| cx.err_at("unlock", "hac", format!("invalid amount \"{amount}\": {e}")))?;
+        hac.push(UnlockPay { to: pay.to, amount });
+    }
+    let mut sat = Vec::new();
+    for pay in unlock.and_then(|u| u.sat.clone()).unwrap_or_default() {
+        pay_to("sat", &pay.to)?;
+        let amount = amount_text(&pay.amount);
+        amount.parse::<u64>().map_err(|_| {
+            cx.err_at(
+                "unlock",
+                "sat",
+                format!("amount must be an integer, got \"{amount}\""),
+            )
+        })?;
+        sat.push(UnlockPay { to: pay.to, amount });
+    }
+    let mut asset = Vec::new();
+    for pay in unlock.and_then(|u| u.asset.clone()).unwrap_or_default() {
+        pay_to("asset", &pay.to)?;
+        asset.push(UnlockAsset {
+            to: pay.to,
+            serial: pay.serial,
+            amount: pay.amount,
+        });
+    }
+    let mut diamond = Vec::new();
+    for pay in unlock.and_then(|u| u.diamond.clone()).unwrap_or_default() {
+        pay_to("diamond", &pay.to)?;
+        if pay.names.is_empty() {
+            return Err(cx.err_at("unlock", "diamond", "names must not be empty".into()));
+        }
+        for name in &pay.names {
+            field::DiamondName::from_readable(name).map_err(|e| {
+                cx.err_at(
+                    "unlock",
+                    "diamond",
+                    format!("invalid diamond \"{name}\": {e}"),
+                )
+            })?;
+        }
+        diamond.push(UnlockDiamonds {
+            to: pay.to,
+            names: pay.names,
+        });
+    }
+    Ok(UnlockSection {
+        by,
+        fee,
+        gas_max,
+        unit,
+        leaf,
+        witness,
+        signers,
+        hac,
+        sat,
+        asset,
+        diamond,
     })
 }
 
@@ -1266,17 +1269,6 @@ pub fn parse_const_scalar(name: &str, raw: &str) -> Result<vm::fitshc::ConstOver
     ))
 }
 
-/// Address entries of [`const_scalar_overrides`].
-pub fn const_addr_overrides(toml: &FitshToml) -> Vec<(String, Address)> {
-    toml.consts
-        .iter()
-        .filter_map(|(n, raw)| match parse_const_scalar(n, raw) {
-            Ok(vm::fitshc::ConstOverride::Address(a)) => Some((n.clone(), a)),
-            _ => None,
-        })
-        .collect()
-}
-
 /// Exactly three dot-separated non-empty numeric components.
 pub fn is_exact_version(v: &str) -> bool {
     let parts: Vec<&str> = v.split('.').collect();
@@ -1403,7 +1395,7 @@ mod tests {
     use super::*;
 
     fn tmp(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("fitshc-toml-{tag}"));
+        let dir = std::env::temp_dir().join(format!("fitshc-toml-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

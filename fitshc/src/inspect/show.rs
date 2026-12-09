@@ -372,12 +372,8 @@ fn show_blob(
     };
     let rendered = match view {
         "hex" => hex_text(&bytes, offsets),
-        "raw" => match kind {
-            FileKind::BlobIr => vm::lang::asm::disassemble_bytecode_raw(&bytes)
-                .map_err(|e| format!("raw disassembly: {e}"))?,
-            _ => vm::lang::asm::disassemble_bytecode_raw(&bytes)
-                .map_err(|e| format!("raw disassembly: {e}"))?,
-        },
+        "raw" => vm::lang::asm::disassemble_bytecode_raw(&bytes)
+            .map_err(|e| format!("raw disassembly: {e}"))?,
         "asm" => match &ircodes {
             Some(ir) => vm::lang::asm::disassemble_ircode_asm(ir).map_err(|e| e.to_string())?,
             None => vm::lang::asm::disassemble_bytecode_asm(&bytes).map_err(|e| e.to_string())?,

@@ -5,6 +5,7 @@
 //! annotation-erasure parity.
 
 use super::compile;
+use super::tests_common::{compile_err_var_pin as compile_err, compile_ok_var_pin as compile_ok};
 use crate::rt::calc_func_sign;
 
 fn fn_bytes_from_contract(contract: crate::contract::Contract, fn_name: &str) -> Vec<u8> {
@@ -22,19 +23,6 @@ fn compile_fn_bytes(src: &str, fn_name: &str) -> Vec<u8> {
     let (contract, _, _) =
         compile(src).unwrap_or_else(|e| panic!("compile failed for {fn_name}: {e}"));
     fn_bytes_from_contract(contract, fn_name)
-}
-
-fn compile_err(src: &str) -> String {
-    match compile(src) {
-        Ok(_) => panic!("expected compile error, but source compiled successfully:\n{src}"),
-        Err(e) => e.to_string(),
-    }
-}
-
-fn compile_ok(src: &str) {
-    if let Err(e) = compile(src) {
-        panic!("expected source to compile, got error: {e}\nsource:\n{src}");
-    }
 }
 
 // =========================================================================

@@ -85,7 +85,13 @@ fn verify_bytecodes_with_limits(
         return itr_err_code!(CodeEmpty);
     }
     if cl > u16::MAX as usize {
-        return itr_err_code!(CodeTooLong);
+        // DEF-h11-2 (hard-b5): this was a bare `CodeTooLong(12): ` with no
+        // human copy — the numbers are the location this layer has.
+        return itr_err_fmt!(
+            CodeTooLong,
+            "compiled code is {cl} bytes, over the 65535-byte (u16) code \
+             segment ceiling — split the function into smaller functions"
+        );
     }
     let (instable, jumpdests) = verify_valid_instruction(codes, max_push_buf_len, registry)?;
     // check jump dests

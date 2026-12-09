@@ -15,54 +15,46 @@ pub const DEFAULT_GAS_MAX: u8 = 17;
 /// fixed hashes).
 pub const DEFAULT_BASE_TIMESTAMP: u64 = 1735689600; // 2025-01-01T00:00:00Z
 
-/// Protocol-cost estimate for a simulated deploy — the same full-price
-/// iterative estimator the `build` command uses, so test deploys pay what
-/// real ones would (the chain checks sufficiency, not the exact figure).
-pub fn estimate_deploy_cost(
-    sto: &vm::contract::ContractSto,
+/// The shared full-price fixed-point loop behind both estimators: price
+/// `charge_bytes` of billable storage at the `period_floor` deposit plus 3%
+/// headroom, iterating `protocol_cost` until `settlement_amount` settles.
+/// `mk_action` builds the priced action for the current protocol-cost
+/// candidate (fee purity depends on the fee amount's unit, so the pricing
+/// transaction is built inline, exactly like the CLI estimator).
+fn estimate_full_price(
+    charge_bytes: u128,
     fee: &Amount,
-    nonce: u32,
-    argv: &[u8],
+    mut mk_action: impl FnMut(Amount) -> base::ActionRef,
 ) -> Amount {
     const SAFETY_NUM: u128 = 103;
     const SAFETY_DEN: u128 = 100;
     const MAX_ITERS: usize = 6;
-    let charge_bytes = vm::action::contract_deploy_charge_bytes(sto) as u128;
     if charge_bytes == 0 {
         return Amount::zero();
     }
-    // Pin (T6 pinned semantics): simulated deploys pay the minimum lawful deposit -
-    // the `period_floor` (10) storage periods — plus the same 3% headroom
-    // the CLI estimator uses. Full-price (10000-period) deposits would ask
-    // tens of thousands of HAC for small test contracts; tests that care
-    // about rent semantics use `advance` and the recover branch instead.
+    // Pin (T6 pinned semantics): simulated deploys/updates pay the minimum
+    // lawful deposit — the `period_floor` (10) storage periods — plus the
+    // same 3% headroom the CLI estimator uses. Full-price (10000-period)
+    // deposits would ask tens of thousands of HAC for small test contracts;
+    // tests that care about rent semantics use `advance` and the recover
+    // branch instead.
     let periods = hacash_params::MAINNET_PARAMS
         .protocol
         .vm
         .contract_storage_fee
         .period_floor as u128;
+    let acc = sys::Account::create_by_password("123456").unwrap();
+    let addr = Address::from_readable("1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9").unwrap();
     let mut cur = Amount::unit232(1);
     let mut best_need: u128 = 0;
     for _ in 0..MAX_ITERS {
-        let act = vm::action::ContractDeploy {
-            protocol_cost: cur.clone(),
-            nonce: field::Uint4::from(nonce),
-            construct_argv: field::BytesW2::from(argv.to_vec()).unwrap_or_default(),
-            contract: sto.clone(),
-            ..Default::default()
-        };
-
-        // Build the pricing transaction inline (fee purity depends on the
-        // fee amount's unit), exactly like the CLI estimator.
-        let acc = sys::Account::create_by_password("123456").unwrap();
-        let addr = Address::from_readable("1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9").unwrap();
         let mut pricing_tx = protocol::tx_std::StdTransaction::new_by(
             hacash_params::TX_TYPE_3,
             addr,
             fee.clone(),
             0,
         );
-        pricing_tx.push_action_in(std::sync::Arc::new(act));
+        pricing_tx.push_action_in(mk_action(cur.clone()));
         pricing_tx.gas_max = field::Uint1::from(8);
         pricing_tx.fill_sign_account(&acc).unwrap();
         let fee_purity = hacash_params::MAINNET_PARAMS
@@ -89,6 +81,27 @@ pub fn estimate_deploy_cost(
     cur
 }
 
+/// Protocol-cost estimate for a simulated deploy — the same full-price
+/// iterative estimator the `build` command uses, so test deploys pay what
+/// real ones would (the chain checks sufficiency, not the exact figure).
+pub fn estimate_deploy_cost(
+    sto: &vm::contract::ContractSto,
+    fee: &Amount,
+    nonce: u32,
+    argv: &[u8],
+) -> Amount {
+    let charge_bytes = vm::action::contract_deploy_charge_bytes(sto) as u128;
+    estimate_full_price(charge_bytes, fee, |cur| {
+        std::sync::Arc::new(vm::action::ContractDeploy {
+            protocol_cost: cur,
+            nonce: field::Uint4::from(nonce),
+            construct_argv: field::BytesW2::from(argv.to_vec()).unwrap_or_default(),
+            contract: sto.clone(),
+            ..Default::default()
+        })
+    })
+}
+
 /// Protocol-cost estimate for a simulated contract update (FIX WP10 F10.1).
 ///
 /// Same iterative full-price estimator as [`estimate_deploy_cost`] — the chain
@@ -102,61 +115,14 @@ pub fn estimate_update_cost(
     address: Address,
     fee: &Amount,
 ) -> Amount {
-    const SAFETY_NUM: u128 = 103;
-    const SAFETY_DEN: u128 = 100;
-    const MAX_ITERS: usize = 6;
     let charge_bytes = field::Encode::size(edit) as u128;
-    if charge_bytes == 0 {
-        return Amount::zero();
-    }
-    // Same pin as the deploy estimator: the simulated update pays the minimum
-    // lawful deposit (the `period_floor` storage periods) plus 3% headroom.
-    let periods = hacash_params::MAINNET_PARAMS
-        .protocol
-        .vm
-        .contract_storage_fee
-        .period_floor as u128;
-    let mut cur = Amount::unit232(1);
-    let mut best_need: u128 = 0;
-    for _ in 0..MAX_ITERS {
+    estimate_full_price(charge_bytes, fee, |cur| {
         let mut act = vm::action::ContractUpdate::new();
-        act.protocol_cost = cur.clone();
+        act.protocol_cost = cur;
         act.address = address;
         act.edit = edit.clone();
-
-        let acc = sys::Account::create_by_password("123456").unwrap();
-        let addr = Address::from_readable("1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9").unwrap();
-        let mut pricing_tx = protocol::tx_std::StdTransaction::new_by(
-            hacash_params::TX_TYPE_3,
-            addr,
-            fee.clone(),
-            0,
-        );
-        pricing_tx.push_action_in(std::sync::Arc::new(act));
-        pricing_tx.gas_max = field::Uint1::from(8);
-        pricing_tx.fill_sign_account(&acc).unwrap();
-        let fee_purity = hacash_params::MAINNET_PARAMS
-            .protocol
-            .vm
-            .effective_fee_purity(0, pricing_tx.type3_fee_purity())
-            as u128;
-        let mut need = fee_purity
-            .saturating_mul(charge_bytes)
-            .saturating_mul(periods);
-        need = need
-            .saturating_mul(SAFETY_NUM)
-            .saturating_add(SAFETY_DEN - 1)
-            / SAFETY_DEN;
-        if need > best_need {
-            best_need = need;
-        }
-        let next = base::settlement_amount(best_need.max(1));
-        if next == cur {
-            break;
-        }
-        cur = next;
-    }
-    cur
+        std::sync::Arc::new(act)
+    })
 }
 
 #[cfg(test)]

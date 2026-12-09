@@ -11,18 +11,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use field::Address;
 use vm::{Value, calc_func_sign};
 
 use crate::plan::DEFAULT_BASE_TIMESTAMP;
 use crate::runner::ExecChain;
 use crate::simexec::SimExec;
 use crate::testrt_front;
-use crate::testrt_front::PreparedSection;
 
 use super::backend::run_root;
 use super::dispatch::pack_tuple;
 use super::fault::GuardConfig;
+use super::testharness::host_lib_table;
 
 use super::*;
 
@@ -201,7 +200,7 @@ debug hooks {
 // ---------------------------------------------------------------------------
 
 fn scratch_dir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("testrt-failhooks-{name}"));
+    let d = std::env::temp_dir().join(format!("testrt-failhooks-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     d
 }
@@ -235,30 +234,6 @@ fn prepare_in(dir_name: &str) -> (PathBuf, testrt_front::PreparedFile, SimExec) 
     )
     .expect("prelude steps");
     (entry, prepared, exec)
-}
-
-fn host_lib_table(sec: &PreparedSection, root: &str) -> Vec<Address> {
-    let root_p = sec
-        .roots
-        .iter()
-        .find(|r| r.name == root)
-        .unwrap_or_else(|| panic!("root '{root}' not found"));
-    debug_assert!(
-        root_p.libs.iter().all(|(n, sl)| matches!(
-            (n.as_str(), *sl),
-            ("__main__", 0)
-                | ("test", crate::testrt_front::TEST_LIB_SLOT)
-                | ("main", crate::testrt_front::MAIN_LIB_SLOT)
-        )),
-        "root lib projection carries only the dummy + the injected pair: {:?}",
-        root_p.libs
-    );
-    // plan §domain-table: slot 0 is the addrlist dummy; the injected `test` (254) /
-    // `main` (255) slots answer through the host redirect BEFORE any
-    // lib_table lookup, so they carry no table entry (injected slots never
-    // enter an addr table; any other slot is the deterministic
-    // CallLibIdxOverflow, never an OOB read).
-    vec![Address::default()]
 }
 
 /// Run ONE root through the full backend path and return its outcome.

@@ -1,4 +1,19 @@
-use super::compile_body::{CompiledCode, compile_body_with_macros};
+//! Declaration grammar of the vm-side fitshc parser: `function`,
+//! `function inline`, `function rv64im`, and `abstract` hook declarations —
+//! modifiers and their conflicts (§7.2/§3.2.5), signatures and the
+//! parameter/return type grammar (scalars, `list<T>` / `map<K, V>` flat
+//! containers, value-form and `ref` struct shapes — plan §3.6 D9, §8.2),
+//! body acquisition (inline `{ .. }` vs the T2 externally supplied `.fi`
+//! body), untyped-parameter preludes, lockscript leaf laws, and the body
+//! compile hand-off to [`super::compile_body`].
+//!
+//! Dependency direction: this module sits between [`super::parse_top`]
+//! (the sequential caller) and [`super::compile_body`] (the shared body
+//! pipeline); type-position helpers ([`type_token_to_ty`], [`parse_type`])
+//! are shared with [`super::collect`]'s lenient pre-scans so the two can
+//! never disagree.
+
+use super::compile_body::{CompiledCode, StructEnv, compile_body_with_macros};
 use super::state::ParseState;
 use crate::Token::*;
 use crate::contract::Func;
@@ -463,6 +478,72 @@ pub(super) fn parse_rv64im_function(state: &mut ParseState) -> Ret<(Func, String
         .take_ident_name()
         .ok_or_else(|| state.expected_ident_error("rv64im function name"))?;
 
+    let (param_types, arg_name, param_schema) = parse_rv64im_params(state, &name)?;
+    match param_types.as_slice() {
+        [] | [ValueTy::Bytes] => {}
+        _ => {
+            return errf!(
+                "{}rv64im function '{}' params must be empty or one bytes",
+                state.pos_here(),
+                name
+            );
+        }
+    }
+
+    if matches!(state.current(), Some(Keyword(KwTy::Arrow))) {
+        state.advance();
+        let mut wrapped = false;
+        if matches!(state.current(), Some(Partition('('))) {
+            state.advance();
+            wrapped = true;
+        }
+        let ty = parse_type(state)?;
+        if ty != Some(ValueTy::Bytes) {
+            return errf!(
+                "{}rv64im function '{}' return type must be bytes",
+                state.pos_here(),
+                name
+            );
+        }
+        if wrapped {
+            state.eat_partition(')')?;
+        }
+    }
+
+    let raw_bytes = take_rv64im_raw_bytes(state, &name, arg_name.as_deref(), param_schema)?;
+
+    let mut func = Func::new(&name)?;
+    func = func.types(Some(ValueTy::Bytes), param_types);
+    func = if raw_bytes.starts_with(b"\x7fELF") {
+        // Minimum memory that still fits the image, the guard, the 2 KiB
+        // minimum stack and the declared IO regions: a kernel is not charged
+        // for memory it never touches.
+        func.rv64im_elf_min_mem_with_cap(
+            &raw_bytes,
+            1024,
+            1024,
+            &super::kernel::format_space_cap(),
+        )?
+    } else {
+        func.rv64im_container_bytes_with_cap(raw_bytes, &super::kernel::format_space_cap())?
+    };
+    Ok((func, name))
+}
+
+/// One rv64im kernel parameter list's parse output: the wire types, the
+/// first parameter's name (the call-data binding), and the declared
+/// value-form struct schema, if any (C3-B3 R5).
+type Rv64imParams = (
+    Vec<ValueTy>,
+    Option<String>,
+    Option<std::rc::Rc<crate::ir::StructSchema>>,
+);
+
+/// Parameter-list phase of [`parse_rv64im_function`]: `(name: ty, ..)`
+/// with the C3-B3 R5 value-form struct schema sideband. Returns the
+/// parameter types, the first parameter's name (the kernel's call-data
+/// binding) and the declared struct schema, if any.
+fn parse_rv64im_params(state: &mut ParseState, name: &str) -> Ret<Rv64imParams> {
     let mut param_types = Vec::new();
     let mut arg_name: Option<String> = None;
     // C3-B3 R5: the parameter's value-form schema (None = a plain `bytes`
@@ -502,7 +583,7 @@ pub(super) fn parse_rv64im_function(state: &mut ParseState) -> Ret<(Func, String
             } else {
                 return errf!("{}expected ':' after arg name", state.pos_here());
             }
-            let (aty, schema) = parse_rv64im_param_type(state, &name)?;
+            let (aty, schema) = parse_rv64im_param_type(state, name)?;
             if schema.is_some() {
                 // the ABI law caps the parameter list at one — so does the
                 // schema sideband
@@ -514,38 +595,20 @@ pub(super) fn parse_rv64im_function(state: &mut ParseState) -> Ret<(Func, String
             }
         }
     }
-    match param_types.as_slice() {
-        [] | [ValueTy::Bytes] => {}
-        _ => {
-            return errf!(
-                "{}rv64im function '{}' params must be empty or one bytes",
-                state.pos_here(),
-                name
-            );
-        }
-    }
+    Ok((param_types, arg_name, param_schema))
+}
 
-    if matches!(state.current(), Some(Keyword(KwTy::Arrow))) {
-        state.advance();
-        let mut wrapped = false;
-        if matches!(state.current(), Some(Partition('('))) {
-            state.advance();
-            wrapped = true;
-        }
-        let ty = parse_type(state)?;
-        if ty != Some(ValueTy::Bytes) {
-            return errf!(
-                "{}rv64im function '{}' return type must be bytes",
-                state.pos_here(),
-                name
-            );
-        }
-        if wrapped {
-            state.eat_partition(')')?;
-        }
-    }
-
-    let raw_bytes = if matches!(state.current(), Some(Keyword(KwTy::Assign))) {
+/// Container-bytes phase of [`parse_rv64im_function`]: `= 0x…` literal,
+/// `= CONST` (a D5 non-burnable bake), a native `{ .. }` kernel body
+/// lowered here (or pre-lowered bytes injected via `external_rv64im`), or
+/// a purely external entry.
+fn take_rv64im_raw_bytes(
+    state: &mut ParseState,
+    name: &str,
+    arg_name: Option<&str>,
+    param_schema: Option<std::rc::Rc<crate::ir::StructSchema>>,
+) -> Ret<Vec<u8>> {
+    let raw = if matches!(state.current(), Some(Keyword(KwTy::Assign))) {
         state.advance();
         match state.current().cloned() {
             Some(Bytes(bytes)) => {
@@ -600,18 +663,18 @@ pub(super) fn parse_rv64im_function(state: &mut ParseState) -> Ret<(Func, String
         // consume the tokens and use those bytes; otherwise this is the pure
         // library path and the body lowers here with default metadata.
         let (body_tokens, body_spans) = parse_func_body_tokens_spans(state)?;
-        match state.external_rv64im.get(&name) {
+        match state.external_rv64im.get(name) {
             Some(bytes) => bytes.clone(),
-            None => crate::fitshc::kernel::compile_rv64im_body_kernel_at(
-                &name,
+            None => super::kernel::compile_rv64im_body_kernel_at(
+                name,
                 body_tokens,
                 &body_spans,
-                arg_name.as_deref(),
+                arg_name,
                 &state.libs,
                 &state.consts,
                 &state.macros,
-                &crate::fitshc::kernel::Rv64imBodyMeta::default(),
-                &crate::fitshc::kernel::format_space_cap(),
+                &super::kernel::Rv64imBodyMeta::default(),
+                &super::kernel::format_space_cap(),
                 state.file.as_deref(),
                 // C3-R2: the scope's struct table reaches the kernel body
                 // (mainline passed no table — the C3 root cause ①). The
@@ -631,30 +694,14 @@ pub(super) fn parse_rv64im_function(state: &mut ParseState) -> Ret<(Func, String
             )?,
         }
     } else {
-        state.external_rv64im.get(&name).cloned().ok_or_else(|| {
+        state.external_rv64im.get(name).cloned().ok_or_else(|| {
             format!(
                 "rv64im function '{}' requires '= 0x...' container bytes or an external_rv64im entry",
                 name
             )
         })?
     };
-
-    let mut func = Func::new(&name)?;
-    func = func.types(Some(ValueTy::Bytes), param_types);
-    func = if raw_bytes.starts_with(b"\x7fELF") {
-        // Minimum memory that still fits the image, the guard, the 2 KiB
-        // minimum stack and the declared IO regions: a kernel is not charged
-        // for memory it never touches.
-        func.rv64im_elf_min_mem_with_cap(
-            &raw_bytes,
-            1024,
-            1024,
-            &crate::fitshc::kernel::format_space_cap(),
-        )?
-    } else {
-        func.rv64im_container_bytes_with_cap(raw_bytes, &crate::fitshc::kernel::format_space_cap())?
-    };
-    Ok((func, name))
+    Ok(raw)
 }
 
 /// WP-C (TESTRT §3.2.5): `function inline name(params) -> T { body }` — the
@@ -823,26 +870,13 @@ pub fn parse_function(state: &mut ParseState, consume_kw: bool) -> Ret<(Func, So
     }
 
     let (name, args, ret_ty) = parse_func_sig(state)?;
-    // T2: a declaration without `{ ... }` takes its body from an externally
-    // supplied text (the CLI's `.fi` file). An inline body always wins; a
-    // signature followed by anything that cannot end a declaration is a
-    // missing-`{` typo and falls through to the inline parser for the
-    // pre-T2 `expected '{' but got …` diagnostic.
-    let (mut body_tokens, mut body_spans, body_file): (Vec<_>, Vec<_>, Option<String>) =
-        if matches!(state.current(), Some(Partition('{'))) {
-            let (tokens, spans) = parse_func_body_tokens_spans(state)?;
-            (tokens, spans, state.file.clone())
-        } else if super::collect::ends_bodyless_decl(state.current()) {
-            let (tokens, spans, file) = take_external_body(state, decl_start, &name, false)?;
-            (tokens, spans, Some(file))
-        } else {
-            let (tokens, spans) = parse_func_body_tokens_spans(state)?;
-            (tokens, spans, state.file.clone())
-        };
-    let body_file = body_file.as_deref(); // errors inside the body carry its positions
+    let (mut body, body_file): ((Vec<_>, Vec<_>), Option<String>) = {
+        let (tokens, spans, file) = take_decl_body_tokens(state, decl_start, &name, false)?;
+        ((tokens, spans), file)
+    };
 
     if state.in_lockscript {
-        check_lockscript_leaf_params(state, &name, &args, &body_tokens, is_raw_bytecode)?;
+        check_lockscript_leaf_params(state, &name, &args, &body.0, is_raw_bytecode)?;
     }
 
     // Setup Func
@@ -851,18 +885,107 @@ pub fn parse_function(state: &mut ParseState, consume_kw: bool) -> Ret<(Func, So
         func = func.external();
     }
 
-    // Parameters that omit their type compile to the `()` signature plus a
-    // `param { .. }` prelude injected in front of the body — the exact path a
-    // hand-written `param` block takes, so the emitted code is byte-identical.
-    // A single untyped parameter binds the whole call data (scalar or tuple);
-    // several untyped parameters unpack it (the UNPACK instruction constrains
-    // the count). Mixing typed and untyped parameters is rejected: the `()`
-    // signature would silently drop the declared type checks.
-    // Lockscript leaves take the P2SH transfer tuple
-    // `(witness, kind, to, p1, p2)`. A declared prefix is enough: inject
-    // `param { .. }` padded to 5 locals so UNPACK of the 5-tuple fits.
-    // Zero-param leaves keep the empty prelude (POP argv). Empty ABI.
-    const P2SH_ENTRY_ARITY: usize = 5;
+    let (func, compile_args) = bind_function_params(
+        state,
+        func,
+        &name,
+        &args,
+        ret_ty,
+        is_raw_bytecode,
+        &mut body,
+    )?;
+
+    // Contract-table entries are framed boundaries; whether the boundary is
+    // GUARDED is level policy (see `build_sig_struct_env`).
+    let struct_env = build_sig_struct_env(state, args.len(), is_external, &name);
+
+    compile_function_body(
+        state,
+        ParsedFunction {
+            func,
+            name,
+            body_tokens: body.0,
+            body_spans: body.1,
+            body_file,
+            compile_args,
+            is_ircode,
+            is_raw_bytecode,
+            struct_env,
+        },
+    )
+}
+
+/// T2 body acquisition shared by `parse_function` and the abstract hook
+/// (`parse_top::parse_abstract_hook_item`): a declaration without
+/// `{ ... }` takes its body from an externally supplied text (the CLI's
+/// `.fi` file). An inline body always wins; a signature followed by
+/// anything that cannot end a declaration is a missing-`{` typo and falls
+/// through to the inline parser for the pre-T2 `expected '{' but got …`
+/// diagnostic.
+pub(super) fn take_decl_body_tokens(
+    state: &mut ParseState,
+    decl_start: usize,
+    name: &str,
+    is_abstract: bool,
+) -> Ret<(Vec<Token>, Vec<TokenSpan>, Option<String>)> {
+    if matches!(state.current(), Some(Partition('{'))) {
+        let (tokens, spans) = parse_func_body_tokens_spans(state)?;
+        Ok((tokens, spans, state.file.clone()))
+    } else if super::collect::ends_bodyless_decl(state.current()) {
+        let (tokens, spans, file) = take_external_body(state, decl_start, name, is_abstract)?;
+        Ok((tokens, spans, Some(file)))
+    } else {
+        let (tokens, spans) = parse_func_body_tokens_spans(state)?;
+        Ok((tokens, spans, state.file.clone()))
+    }
+}
+
+/// The P2SH entry leaf's transfer-tuple arity `(witness, kind, to, p1, p2)`;
+/// a declared prefix is padded to this many locals so UNPACK of the
+/// 5-tuple fits.
+const P2SH_ENTRY_ARITY: usize = 5;
+
+/// The parsed declaration face of one `function` item, ready for the body
+/// compile: the partially built `Func` (kind/type bindings applied), the
+/// acquired body tokens/spans/file, the parameter-bound compile args, and
+/// the signature's struct environment. Consumed by
+/// [`compile_function_body`].
+struct ParsedFunction {
+    func: Func,
+    name: String,
+    body_tokens: Vec<Token>,
+    body_spans: Vec<TokenSpan>,
+    body_file: Option<String>,
+    compile_args: Vec<(String, ValueTy)>,
+    is_ircode: bool,
+    is_raw_bytecode: bool,
+    struct_env: StructEnv,
+}
+
+/// Parameter binding phase of [`parse_function`]: apply the signature's
+/// type bindings to `func` and decide the compile-time argument list.
+///
+/// Parameters that omit their type compile to the `()` signature plus a
+/// `param { .. }` prelude injected in front of the body — the exact path a
+/// hand-written `param` block takes, so the emitted code is byte-identical.
+/// A single untyped parameter binds the whole call data (scalar or tuple);
+/// several untyped parameters unpack it (the UNPACK instruction constrains
+/// the count). Mixing typed and untyped parameters is rejected: the `()`
+/// signature would silently drop the declared type checks.
+/// Lockscript leaves take the P2SH transfer tuple
+/// `(witness, kind, to, p1, p2)`. A declared prefix is enough: inject
+/// `param { .. }` padded to 5 locals so UNPACK of the 5-tuple fits.
+/// Zero-param leaves keep the empty prelude (POP argv). Empty ABI.
+fn bind_function_params(
+    state: &ParseState,
+    mut func: Func,
+    name: &str,
+    args: &[(String, Option<ValueTy>)],
+    ret_ty: Option<ValueTy>,
+    is_raw_bytecode: bool,
+    body: &mut (Vec<Token>, Vec<TokenSpan>),
+) -> Ret<(Func, Vec<(String, ValueTy)>)> {
+    let (body_tokens, body_spans): (&mut Vec<_>, &mut Vec<_>) = (&mut body.0, &mut body.1);
     let untyped_names: Vec<String> = args
         .iter()
         .filter(|&(_n, t)| t.is_none())
@@ -877,7 +1000,7 @@ pub fn parse_function(state: &mut ParseState, consume_kw: bool) -> Ret<(Func, So
             while names.len() < P2SH_ENTRY_ARITY {
                 names.push(format!("__p{}", names.len()));
             }
-            inject_param_prelude(&mut body_tokens, &mut body_spans, &names);
+            inject_param_prelude(body_tokens, body_spans, &names);
             Vec::new()
         }
     } else if untyped_names.is_empty() {
@@ -905,21 +1028,32 @@ pub fn parse_function(state: &mut ParseState, consume_kw: bool) -> Ret<(Func, So
             );
         }
         func = func.types(ret_ty, Vec::new());
-        inject_param_prelude(&mut body_tokens, &mut body_spans, &untyped_names);
+        inject_param_prelude(body_tokens, body_spans, &untyped_names);
         Vec::new()
     };
+    Ok((func, compile_args))
+}
 
-    // Compile body using shared compile function
-    // A function-level `bytecode` modifier makes the body a complete assembly
-    // stream, so no FitSH parameter prelude or local-slot allocation is added.
-    // Contract-table entries are framed boundaries; whether the boundary is
-    // GUARDED is level policy (CHANGES C4, plan §2.4 — registration table
-    // C①): L2 arms `function external` only (state isolation —
-    // instance-internal callers are not an unenumerable edge, ruling II-2),
-    // L3 arms the whole framed table (insurance tier, C⑦), L0/L1 arm
-    // nothing. `external` rides along so the exit-guard dispatcher can see
-    // the contract boundary.
-    let mut struct_env = state.struct_env_for_sig(args.len());
+/// Signature struct-environment phase of [`parse_function`]: the L1
+/// sidebands of the declared types, the boundary guard arming, and the
+/// D13-a loud warning.
+///
+/// A function-level `bytecode` modifier makes the body a complete assembly
+/// stream, so no FitSH parameter prelude or local-slot allocation is added.
+/// Contract-table entries are framed boundaries; whether the boundary is
+/// GUARDED is level policy (CHANGES C4, plan §2.4 — registration table
+/// C①): L2 arms `function external` only (state isolation —
+/// instance-internal callers are not an unenumerable edge, ruling II-2),
+/// L3 arms the whole framed table (insurance tier, C⑦), L0/L1 arm
+/// nothing. `external` rides along so the exit-guard dispatcher can see
+/// the contract boundary.
+fn build_sig_struct_env(
+    state: &mut ParseState,
+    args_len: usize,
+    is_external: bool,
+    fname: &str,
+) -> StructEnv {
+    let mut struct_env = state.struct_env_for_sig(args_len);
     struct_env.external = is_external;
     struct_env.framed_entry = state.guard_level.framed_entry_arming(is_external);
     // D13-a loud warning (extended to L0/L1, three-round ladder): an
@@ -955,9 +1089,32 @@ pub fn parse_function(state: &mut ParseState, consume_kw: bool) -> Ret<(Func, So
         state.warnings.push(format!(
             "guard level {}: 'function external {}' exposes struct/container types in its              signature but external boundary decode guards are OFF at this level              (plan §2.4/D13-a; guard rail 4: cross-level interop expects >= L2 for              contracts exposing struct parameters)",
             state.guard_level.name(),
-            name
+            fname
         ));
     }
+    struct_env
+}
+
+/// Body-compile phase of [`parse_function`]: raw-assembly bodies assemble
+/// directly; everything else goes through the shared
+/// `compile_body_with_macros` (warnings, C9 burn-record claim, the
+/// DEF-h11-2 CodeTooLong naming) and lands on `func`.
+fn compile_function_body(
+    state: &mut ParseState,
+    parsed: ParsedFunction,
+) -> Ret<(Func, SourceMap, String)> {
+    let ParsedFunction {
+        mut func,
+        name,
+        body_tokens,
+        body_spans,
+        body_file,
+        compile_args,
+        is_ircode,
+        is_raw_bytecode,
+        struct_env,
+    } = parsed;
+    let body_file = body_file.as_deref(); // errors inside the body carry its positions
     let source_map = if is_raw_bytecode {
         let codes = raw_bytecode_function(&body_tokens)?;
         func = func.bytecode(codes)?;
@@ -979,11 +1136,8 @@ pub fn parse_function(state: &mut ParseState, consume_kw: bool) -> Ret<(Func, So
         if state.in_lockscript {
             state.lockscript_last_libs = libs_for_leaf.iter().map(|(_, a)| *a).collect();
         }
-        let libs_some: Vec<super::compile_body::LibSlotEntry> = libs_for_leaf
-            .iter()
-            .enumerate()
-            .map(|(i, (n, a))| (n.clone(), i as u8, Some(*a)))
-            .collect();
+        let libs_some: Vec<super::compile_body::LibSlotEntry> =
+            super::compile_body::libs_to_slot_entries(&libs_for_leaf);
         let (irnodes, compiled, source_map) = compile_body_with_macros(
             body_tokens,
             compile_args,
@@ -1002,7 +1156,19 @@ pub fn parse_function(state: &mut ParseState, consume_kw: bool) -> Ret<(Func, So
             state.assert_lines,
             state.require_as_assert,
             &struct_env,
-        )?;
+        )
+        .map_err(|e| {
+            // DEF-h11-2 (hard-b5): the bytecode/verify layer only knows byte
+            // counts — when a body's compiled code lands over the u16
+            // ceiling, name the function it belongs to (the best `location`
+            // this stage has; the error text itself now carries the sizes).
+            // Every other fault already names its own law; leave it.
+            if e.to_string().contains("CodeTooLong") {
+                Error::fault(format!("function '{name}': {e}"))
+            } else {
+                e
+            }
+        })?;
         state.warnings.extend(warnings);
         // C9 wire-A (plan task 2): claim this body's relocation record. The
         // compile lane records contract functions (userfuncs) under their
@@ -1031,16 +1197,28 @@ pub fn parse_function(state: &mut ParseState, consume_kw: bool) -> Ret<(Func, So
                 let sign = crate::rt::calc_func_sign(&name);
                 state.burn_records.push((
                     state.contract_name.clone(),
-                    crate::fitshc::burn::FuncCodeTarget::UserFunc(sign),
+                    super::burn::FuncCodeTarget::UserFunc(sign),
                     rec,
                 ));
             }
         }
 
         func = match compiled {
-            CompiledCode::IrCode(_) => func.irnode(irnodes)?,
-            CompiledCode::Bytecode(bts) => func.bytecode(bts)?,
-        };
+            CompiledCode::IrCode(_) => func.irnode(irnodes),
+            CompiledCode::Bytecode(bts) => func.bytecode(bts),
+        }
+        .map_err(|e| {
+            // DEF-h11-2 (hard-b5): the bytecode layer only knows byte
+            // counts — when a body's compiled code lands over the ceiling,
+            // name the function it belongs to (the best `location` this
+            // stage has). Every other verifier fault is a compiler-bug
+            // class face that already carries its own law text; leave it.
+            if e.to_string().contains("CodeTooLong") {
+                Error::fault(format!("function '{name}': {e}"))
+            } else {
+                e
+            }
+        })?;
         source_map
     };
 
@@ -1130,7 +1308,6 @@ fn check_lockscript_leaf_params(
     body: &[Token],
     raw_bytecode: bool,
 ) -> Ret<()> {
-    const P2SH_ENTRY_ARITY: usize = 5;
     if args.len() > P2SH_ENTRY_ARITY {
         return errf!(
             "{}lockscript leaf '{}': at most {} parameters (witness, kind, to, and two asset slots)",

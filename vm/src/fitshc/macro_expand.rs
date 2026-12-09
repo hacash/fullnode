@@ -1,3 +1,15 @@
+//! `define` macro expansion over a body-level token stream (plan
+//! §preprocess): `$param` substitution, local hygiene renaming against an
+//! occupied-name set, recursive expansion of chained invocations, and the
+//! total-expansion / recursion-depth caps.
+//!
+//! Dependency direction: consumed by [`super::compile_body`]
+//! (`compile_body_with_macros` — the contract domain expands inside the
+//! body compile) and by the fitshc test frontend (segment-level expansion,
+//! `fitshc/src/testrt_front`); definitions are collected per block by
+//! [`super::parse_top`] (`collect_block_macros`). No other fitshc module
+//! may expand macros.
+
 use super::state::MacroDef;
 use crate::rt::Token::*;
 use crate::rt::{KwTy, Token, TokenSpan};
@@ -15,18 +27,8 @@ const MAX_EXPANSIONS: usize = 256;
 /// cap.
 const MAX_EXPANSION_DEPTH: usize = 32;
 
-#[allow(dead_code)]
-pub fn expand_macros(
-    tokens: Vec<Token>,
-    macros: &[MacroDef],
-    reserved_names: &[String],
-) -> Ret<Vec<Token>> {
-    expand_macros_with_spans(tokens, &[], macros, reserved_names).map(|(t, _)| t)
-}
-
 /// P2-D03 T1: expansion with the parallel span table. Expanded (substituted)
 /// tokens inherit the invocation site's span; untouched tokens keep theirs.
-/// The token output is byte-identical to [`expand_macros`].
 ///
 /// CHANGES C7: public — the test domain expands at the SEGMENT level now
 /// (the frontend expands every section function body once, before the role

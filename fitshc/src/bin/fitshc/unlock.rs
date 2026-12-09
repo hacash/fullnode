@@ -1,4 +1,8 @@
 //! `fitshc unlock`: unsigned lockscript unlock transaction.
+//!
+//! Reads the build's `<target>/<flavor>/<unit>.lockscript.json` manifest
+//! (or the `<address>.lockscript.json` archive via `--address`) and writes
+//! `<unit>.<leaf>.tx` + `<unit>.unlock.json` into the same directory.
 
 use super::*;
 use field::*;
@@ -94,11 +98,7 @@ pub(super) fn cmd_unlock(args: &[String]) -> Result<(), String> {
     if let Some(name) = &unit {
         check_path_safe_name("unit name", name)?;
     }
-    let flavor = if debug {
-        fitshcfg::TomlFlavor::Debug
-    } else {
-        fitshcfg::TomlFlavor::Release
-    };
+    let flavor = flavor_of(debug);
     let fcfg = fitshcfg::load_flavored(&cwd, flavor)?;
     let leaf = leaf
         .or(fcfg.unlock_leaf.clone())
@@ -114,7 +114,11 @@ pub(super) fn cmd_unlock(args: &[String]) -> Result<(), String> {
             .or(fcfg.main_unit.clone())
         {
             Some(name) => name,
-            None => sole_lock_unit(&flavor_dir)?,
+            // `<address>.lockscript.json` is the archive. A unit file is the
+            // latest build of a source name.
+            None => sole_stem(&flavor_dir, ".lockscript.json", |stem| {
+                Address::from_readable(stem).is_err()
+            })?,
         };
         flavor_dir.join(format!("{unit}.lockscript.json"))
     };
@@ -342,34 +346,4 @@ fn parse_hac_pay(raw: &str) -> Result<(Address, Amount), String> {
     let (addr, text) = parse_pay_raw(raw)?;
     let amount = Amount::from(text.as_str()).map_err(|e| format!("amount: {e}"))?;
     Ok((addr, amount))
-}
-
-fn sole_lock_unit(dir: &Path) -> Result<String, String> {
-    let mut names = Vec::new();
-    if dir.is_dir() {
-        for ent in fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
-            let ent = ent.map_err(|e| format!("read {}: {e}", dir.display()))?;
-            let name = ent.file_name().to_string_lossy().into_owned();
-            if let Some(stem) = name.strip_suffix(".lockscript.json") {
-                // `<address>.lockscript.json` is the archive. A unit file is
-                // the latest build of a source name.
-                if Address::from_readable(stem).is_err() {
-                    names.push(stem.to_string());
-                }
-            }
-        }
-    }
-    names.sort();
-    match names.len() {
-        1 => Ok(names.remove(0)),
-        0 => Err(format!(
-            "no .lockscript.json in {} — run fitshc build first, or pass --unit",
-            dir.display()
-        )),
-        _ => Err(format!(
-            "pass --unit Name ({} contains {})",
-            dir.display(),
-            names.join(", ")
-        )),
-    }
 }

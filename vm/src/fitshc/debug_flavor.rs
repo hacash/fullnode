@@ -30,6 +30,7 @@
 
 use sys::{Ret, errf};
 
+use super::state::span_pos_prefix;
 use crate::Token::*;
 use crate::rt::{KwTy, OpTy, Token, TokenSpan};
 
@@ -93,7 +94,7 @@ pub fn strip_for_flavor_files(
     file: Option<&str>,
     files: &[String],
 ) -> Ret<(Vec<Token>, Vec<TokenSpan>, FlavorInfo)> {
-    let mut sx = Stripper {
+    let mut stripper = Stripper {
         toks: tokens,
         spans,
         out: Vec::new(),
@@ -105,10 +106,10 @@ pub fn strip_for_flavor_files(
         marked: Vec::new(),
         contract: String::new(),
     };
-    sx.run()?;
-    let info = std::mem::take(&mut sx.info);
-    let out = std::mem::take(&mut sx.out);
-    let out_spans = std::mem::take(&mut sx.out_spans);
+    stripper.run()?;
+    let info = std::mem::take(&mut stripper.info);
+    let out = std::mem::take(&mut stripper.out);
+    let out_spans = std::mem::take(&mut stripper.out_spans);
     Ok((out, out_spans, info))
 }
 
@@ -212,17 +213,7 @@ impl Stripper {
 
     fn pos(&self, i: usize) -> String {
         match self.spans.get(i) {
-            Some(s) if s.known() => {
-                let named = self
-                    .files
-                    .get(s.file as usize)
-                    .cloned()
-                    .or_else(|| self.file.clone());
-                match named {
-                    Some(f) => format!("{f}:{s}: "),
-                    None => format!("{s}: "),
-                }
-            }
+            Some(s) if s.known() => span_pos_prefix(*s, &self.files, self.file.as_deref()),
             _ => String::new(),
         }
     }
@@ -624,6 +615,43 @@ impl Stripper {
         }
     }
 
+    /// A `{ .. }` group of body statements: the `{` pushed, the inner
+    /// statements recursed through [`Self::scan_body_statement`], the `}`
+    /// pushed; returns the index after `}`. Shared verbatim by the
+    /// function-body face ([`Self::scan_funcbody`]) and the plain nested
+    /// block face ([`Self::emit_block_contents`]) — only the unclosed-brace
+    /// diagnostic differs (both texts are pinned), so the caller passes it.
+    fn emit_braced_statements(&mut self, i: usize, unclosed: &str) -> Ret<usize> {
+        self.push(i); // '{'
+        let mut j = i + 1;
+        while j < self.n() {
+            match self.tk(j) {
+                Some(Partition('}')) => {
+                    self.push(j);
+                    return Ok(j + 1);
+                }
+                Some(Partition(',')) => {
+                    self.push(j);
+                    j += 1;
+                }
+                _ => j = self.scan_body_statement(j, true)?,
+            }
+        }
+        errf!("{}{}", self.pos(j), unclosed)
+    }
+
+    /// The zero-extent belt (pinned by
+    /// `zero_extent_statement_is_a_directed_error_not_a_hang`): a boundary
+    /// partition at statement position — the stranded-`)` shape any extent
+    /// desync would produce — must fail the strip with a directed error
+    /// instead of spinning the body loop forever.
+    fn zero_extent_error(&self, i: usize) -> sys::Error {
+        sys::Error::fault(format!(
+            "{}statement scan did not advance (extent desync at statement position)",
+            self.pos(i)
+        ))
+    }
+
     /// `function debug Name` / `function debug external Name`: the marker is
     /// followed by the name or a modifier. A function actually *named*
     /// debug/release is followed by `(`; `rv64im` kernels never take markers
@@ -645,29 +673,12 @@ impl Stripper {
     /// A `{ .. }` function/abstract body with statement-level marker
     /// processing. Returns the index after the closing `}`.
     fn scan_funcbody(&mut self, i: usize) -> Ret<usize> {
-        self.push(i); // '{'
-        let mut i = i + 1;
-        while i < self.n() {
-            match self.tk(i) {
-                Some(Partition('}')) => {
-                    self.push(i);
-                    return Ok(i + 1);
-                }
-                Some(Partition(',')) => {
-                    self.push(i);
-                    i += 1;
-                }
-                _ => {
-                    i = self.scan_body_statement(i, true)?;
-                }
-            }
-        }
         // Same user-facing diagnostic as the parse phase (parse_func's body
         // scan) — the T7 flavor scan is a second walker over the same braces
         // and must not report the same EOF under a different label.
-        errf!(
-            "{}bracket mismatch: function body not closed (missing '}}')",
-            self.pos(i)
+        self.emit_braced_statements(
+            i,
+            "bracket mismatch: function body not closed (missing '}')",
         )
     }
 
@@ -715,13 +726,7 @@ impl Stripper {
         if !emit {
             let end = self.scan_statement_end(i)?;
             if end == i {
-                // Zero-extent statement (a boundary partition at statement
-                // position): every caller advances by this result, so
-                // reporting the desync beats spinning the body loop forever.
-                return errf!(
-                    "{}statement scan did not advance (extent desync at statement position)",
-                    self.pos(i)
-                );
+                return Err(self.zero_extent_error(i));
             }
             return Ok(end);
         }
@@ -733,10 +738,7 @@ impl Stripper {
             _ => {
                 let end = self.scan_statement_end(i)?;
                 if end == i {
-                    return errf!(
-                        "{}statement scan did not advance (extent desync at statement position)",
-                        self.pos(i)
-                    );
+                    return Err(self.zero_extent_error(i));
                 }
                 for k in i..end {
                     self.push(k);
@@ -772,14 +774,21 @@ impl Stripper {
         )
     }
 
-    fn emit_if(&mut self, mut i: usize) -> Ret<usize> {
-        self.push(i); // if
-        i += 1;
+    /// Emit the condition tokens of an if/while head (`i` at the first
+    /// condition token); returns the index of the block's `{`. Shared by
+    /// [`Self::emit_if`] and [`Self::emit_while`].
+    fn emit_condition(&mut self, i: usize) -> Ret<usize> {
         let cond_end = self.scan_expr_end(i, ExprCtx::IfWhileHead)?;
         for k in i..cond_end {
             self.push(k);
         }
-        i = cond_end;
+        Ok(cond_end)
+    }
+
+    fn emit_if(&mut self, mut i: usize) -> Ret<usize> {
+        self.push(i); // if
+        i += 1;
+        i = self.emit_condition(i)?;
         if !matches!(self.tk(i), Some(Partition('{'))) {
             return errf!("{}if statement missing '{{' block", self.pos(i));
         }
@@ -802,11 +811,7 @@ impl Stripper {
     fn emit_while(&mut self, mut i: usize) -> Ret<usize> {
         self.push(i); // while
         i += 1;
-        let cond_end = self.scan_expr_end(i, ExprCtx::IfWhileHead)?;
-        for k in i..cond_end {
-            self.push(k);
-        }
-        i = cond_end;
+        i = self.emit_condition(i)?;
         if !matches!(self.tk(i), Some(Partition('{'))) {
             return errf!("{}while statement missing '{{' block", self.pos(i));
         }
@@ -816,22 +821,7 @@ impl Stripper {
     /// Emit `{` .. `}` recursing into the inner statements. Returns the index
     /// after `}`.
     fn emit_block_contents(&mut self, i: usize) -> Ret<usize> {
-        self.push(i); // '{'
-        let mut j = i + 1;
-        while j < self.n() {
-            match self.tk(j) {
-                Some(Partition('}')) => {
-                    self.push(j);
-                    return Ok(j + 1);
-                }
-                Some(Partition(',')) => {
-                    self.push(j);
-                    j += 1;
-                }
-                _ => j = self.scan_body_statement(j, true)?,
-            }
-        }
-        errf!("{}block not closed (missing '}}')", self.pos(j))
+        self.emit_braced_statements(i, "block not closed (missing '}')")
     }
 
     /// Extent (exclusive end) of one statement starting at `i`, no emission.
@@ -953,66 +943,12 @@ impl Stripper {
                 // name stranded, ending the extent mid-conversion and
                 // desynchronizing the statement scan.
                 Some(Keyword(KwTy::Is)) => {
-                    i += 1;
-                    if matches!(self.tk(i), Some(Keyword(KwTy::Not))) {
-                        i += 1;
-                    }
-                    if matches!(self.tk(i), Some(Keyword(KwTy::Ref))) {
-                        i += 1;
-                    }
-                    // Exactly ONE type token follows (two for `ref Name`):
-                    // `list` / `map` / `nil`, a scalar type keyword, or an
-                    // identifier-shaped name (`ValueTy::from_name` —
-                    // `lang/syntax/expr.rs`; struct names since M2). No
-                    // `<...>` tail here: the parse's `is` arm never accepts a
-                    // parameterized container (`is list<T>` is a directed
-                    // error, plan §3.6 D9), and a `<` after the type belongs
-                    // to the expression level (comparison). The angle-group
-                    // skip that used to sit below misfired on `is u64 < n`
-                    // shapes exactly like the `as` one did.
-                    if is_type_name_token(self.tk(i))
-                        || matches!(self.tk(i), Some(Identifier(_)) | Some(RawIdentifier(_)))
-                    {
-                        i += 1;
-                    }
+                    i = self.scan_is_tail(i);
                     expect_operand = false;
                     continue;
                 }
                 Some(Keyword(KwTy::As)) => {
-                    i += 1;
-                    // `as` takes one type token (two for `ref Name`, or a
-                    // `<...>` container annotation tail): a scalar type
-                    // keyword, a container type, or an identifier-shaped name
-                    // (the struct decode target, mirroring the `is` branch and
-                    // the parser's struct-type positions). Leaving the name
-                    // unconsumed would desynchronize the extent scan and
-                    // strand the following `)`. §7.3.1: a raw identifier
-                    // (escaped keyword-named struct) counts too.
-                    if matches!(self.tk(i), Some(Keyword(KwTy::Ref))) {
-                        i += 1;
-                    }
-                    if is_type_name_token(self.tk(i))
-                        || matches!(self.tk(i), Some(Identifier(_)) | Some(RawIdentifier(_)))
-                    {
-                        // Mirror the parse's cast arm (`lang/syntax/expr.rs`):
-                        // only `as list<..>` / `as map<..>` / `as tuple<..>`
-                        // take a `<...>` container-annotation tail. After a
-                        // scalar or struct type a `<` is an ordinary
-                        // comparison operator (`assert x as u16 < 10000`, the
-                        // defi flashloan/cpmm construct bodies): reading it as
-                        // an annotation made skip_angle_group run ahead for a
-                        // `>` that never comes and strand the next statement's
-                        // `)` as a zero-extent statement, spinning the body
-                        // loop forever.
-                        let head_container = matches!(
-                            self.tk(i),
-                            Some(Keyword(KwTy::List | KwTy::Map | KwTy::Tuple))
-                        );
-                        i += 1;
-                        if head_container && matches!(self.tk(i), Some(Operator(OpTy::LT))) {
-                            i = self.skip_angle_group(i);
-                        }
-                    }
+                    i = self.scan_as_tail(i);
                     expect_operand = false;
                     continue;
                 }
@@ -1114,6 +1050,75 @@ impl Stripper {
             i += 1;
         }
         Ok(i)
+    }
+
+    /// WA defect 1 + plan R4: the `is [not] [ref] <type>` operand tail. The
+    /// type name is the operand's tail, so consuming it here marks the
+    /// operand complete: the `{` of `if a is u8 {` then starts the block
+    /// instead of being read as a map literal. `ref <Name>` is a TWO-token
+    /// tail (`l as ref Point`, plan D7) — consuming only `ref` used to leave
+    /// the name stranded, ending the extent mid-conversion and
+    /// desynchronizing the statement scan. Exactly ONE type token follows
+    /// the head (two for `ref Name`): `list` / `map` / `nil`, a scalar type
+    /// keyword, or an identifier-shaped name (`ValueTy::from_name` —
+    /// `lang/syntax/expr.rs`; struct names since M2). No `<...>` tail here:
+    /// the parse's `is` arm never accepts a parameterized container
+    /// (`is list<T>` is a directed error, plan §3.6 D9), and a `<` after the
+    /// type belongs to the expression level (comparison). The angle-group
+    /// skip that used to sit below misfired on `is u64 < n` shapes exactly
+    /// like the `as` one did.
+    ///
+    /// Returns the index after the consumed tail.
+    fn scan_is_tail(&self, i: usize) -> usize {
+        let mut i = i + 1; // `is`
+        if matches!(self.tk(i), Some(Keyword(KwTy::Not))) {
+            i += 1;
+        }
+        if matches!(self.tk(i), Some(Keyword(KwTy::Ref))) {
+            i += 1;
+        }
+        if is_type_name_token(self.tk(i))
+            || matches!(self.tk(i), Some(Identifier(_)) | Some(RawIdentifier(_)))
+        {
+            i += 1;
+        }
+        i
+    }
+
+    /// The `as <type>` cast operand tail: one type token (two for
+    /// `ref Name`, plus a `<...>` container annotation tail for container
+    /// heads) — a scalar type keyword, a container type, or an
+    /// identifier-shaped name (the struct decode target, mirroring the `is`
+    /// branch and the parser's struct-type positions). Leaving the name
+    /// unconsumed would desynchronize the extent scan and strand the
+    /// following `)`. §7.3.1: a raw identifier (escaped keyword-named
+    /// struct) counts too. Returns the index after the consumed tail.
+    fn scan_as_tail(&self, i: usize) -> usize {
+        let mut i = i + 1; // `as`
+        if matches!(self.tk(i), Some(Keyword(KwTy::Ref))) {
+            i += 1;
+        }
+        if is_type_name_token(self.tk(i))
+            || matches!(self.tk(i), Some(Identifier(_)) | Some(RawIdentifier(_)))
+        {
+            // Mirror the parse's cast arm (`lang/syntax/expr.rs`): only
+            // `as list<..>` / `as map<..>` / `as tuple<..>` take a `<...>`
+            // container-annotation tail. After a scalar or struct type a `<`
+            // is an ordinary comparison operator (`assert x as u16 < 10000`,
+            // the defi flashloan/cpmm construct bodies): reading it as an
+            // annotation made skip_angle_group run ahead for a `>` that
+            // never comes and strand the next statement's `)` as a
+            // zero-extent statement, spinning the body loop forever.
+            let head_container = matches!(
+                self.tk(i),
+                Some(Keyword(KwTy::List | KwTy::Map | KwTy::Tuple))
+            );
+            i += 1;
+            if head_container && matches!(self.tk(i), Some(Operator(OpTy::LT))) {
+                i = self.skip_angle_group(i);
+            }
+        }
+        i
     }
 
     /// Skip a balanced `<...>` container type-argument group starting at

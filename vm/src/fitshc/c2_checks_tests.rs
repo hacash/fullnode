@@ -7,27 +7,8 @@
 //! [`crate::fitshc::compile`] (default posture) and
 //! [`compile_at_level`] for per-level runs (G2's unarmed-level proofs).
 
+use super::tests_common::compile_at_level;
 use crate::lang::syntax::GuardLevel;
-
-/// Compile `src` at guard level `level` (no headers, no addr overrides —
-/// the vm-internal test shape `compile_with_rv64im_flavor_at_opts` exists for).
-fn compile_at_level(level: GuardLevel, src: &str) -> Result<(), String> {
-    crate::fitshc::compiler::compile_with_rv64im_flavor_at_opts(
-        Some("c2_checks.fitsh"),
-        src,
-        &[],
-        &[],
-        &[],
-        false,
-        &[],
-        false,
-        level,
-        false,
-        &[],
-    )
-    .map(|_| ())
-    .map_err(|e| e.to_string())
-}
 
 fn compile_err_at_level(level: GuardLevel, src: &str) -> String {
     match compile_at_level(level, src) {

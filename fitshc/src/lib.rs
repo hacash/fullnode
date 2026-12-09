@@ -52,7 +52,6 @@ mod burn_wire_tests;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde_json::json;
 use vm::calc::SpaceCap;
 use vm::calc::container::CalcContainer;
 use vm::fitshc::compiler::FitshCompileOutput;
@@ -84,10 +83,14 @@ pub struct BuildConfig {
     /// Never read or write the shared cache (release pipelines). Retained
     /// but currently not wired: there is no shared cache to bypass.
     pub no_cache: bool,
-    /// Write `<name>.hcf1` / `<name>.calc.manifest.json` next to the fitsh
-    /// (or into `artifact_dir`). Defaults on for normal builds.
+    /// Accepted and ignored (the compile itself writes no files): the CLI's
+    /// build command stages `<name>.hcf1` + the manifest itself through
+    /// `publish::Publish` after the compile returns, so the flag's on/off
+    /// state never changes what a compile produces. Every
+    /// [`KernelArtifact::hcf1_path`] stays `None`.
     pub emit_artifacts: bool,
-    /// Optional directory for the side artifacts (defaults: the fitsh dir).
+    /// Accepted and ignored (see [`BuildConfig::emit_artifacts`]): the side
+    /// artifacts are staged by the caller, not by the compile.
     pub artifact_dir: Option<PathBuf>,
     /// `[toolchain] rustc` from fitsh.toml: exact `major.minor.patch`. When
     /// set, kernel builds run under `RUSTUP_TOOLCHAIN=<version>` and the
@@ -195,6 +198,9 @@ pub struct KernelArtifact {
     /// Cache/build directory (rust-source kernels only).
     pub build_dir: Option<PathBuf>,
     /// Where the packed `.hcf1` was written (when artifacts are emitted).
+    /// Always `None` today: the compile writes no artifacts (see
+    /// [`BuildConfig::emit_artifacts`]); the CLI build stages the `.hcf1`
+    /// itself and reads this field only to honor its never-overwrite law.
     pub hcf1_path: Option<PathBuf>,
 }
 
@@ -206,15 +212,8 @@ pub struct KernelArtifact {
 ///
 /// Returns the texts (fed to `compile_with_rv64im_at` as `external_bodies`)
 /// and, per declaration, `(name, is_abstract, source_file)` for contractmap
-/// bookkeeping.
-pub fn resolve_body_files(
-    source: &str,
-    fitsh_path: &Path,
-    overrides: &BTreeMap<String, PathBuf>,
-) -> BodyFilesResolved {
-    resolve_body_files_tokens(source, &[], &[], fitsh_path, overrides)
-}
-
+/// bookkeeping. Every caller holds the token stream (the compile reuses it
+/// for the kernel scan), so the token entry is the only one.
 pub fn resolve_body_files_tokens(
     source: &str,
     tokens: &[vm::Token],
@@ -372,10 +371,42 @@ pub type FitshFlavorCompileResult = Result<
     String,
 >;
 
-/// External-body scan result shared by the two `resolve_body_files*` entry
-/// points.
+/// External-body scan result of [`resolve_body_files_tokens`].
 pub type BodyFilesResolved =
     Result<(Vec<vm::fitshc::ExternalBody>, Vec<(String, bool, String)>), String>;
+
+/// The [`KernelArtifact`] of an already-decoded container (prebuilt `.hcf1`,
+/// packed `.elf`, or a lowered fitsh kernel body): never a cache hit, no
+/// toolchain provenance, no build dir.
+fn decoded_artifact(
+    name: &str,
+    origin: &'static str,
+    source: PathBuf,
+    c: &CalcContainer,
+    container_bytes: Vec<u8>,
+) -> KernelArtifact {
+    KernelArtifact {
+        name: name.to_string(),
+        origin,
+        source: Some(source),
+        profile_byte: c.profile,
+        input_max: c.input_max,
+        output_max: c.output_max,
+        mem_kib: c.mem_kib,
+        image_len: container_bytes.len(),
+        code_len: c.exec_filesz(),
+        rodata_len: c.ro_filesz(),
+        init_len: c.rw_filesz(),
+        image_id: hex::encode(c.image_id()),
+        cache_hit: false,
+        rustc_version: None,
+        cargo_version: None,
+        recipe: None,
+        container_bytes,
+        build_dir: None,
+        hcf1_path: None,
+    }
+}
 
 pub fn compile_fitsh_with_calcs(
     source: &str,
@@ -485,6 +516,128 @@ pub fn compile_fitsh_tests_with_calcs(
     )
 }
 
+/// Build one rust-source kernel: the build-engine call plus its
+/// provenance-rich [`KernelArtifact`] face. Returns `(artifact, container
+/// bytes)`.
+fn build_rs_kernel(
+    name: &str,
+    origin: &'static str,
+    path: PathBuf,
+    meta: &crate::meta::KernelMeta,
+    has_input: bool,
+    cfg: &BuildConfig,
+    cap: &SpaceCap,
+) -> Result<(KernelArtifact, Vec<u8>), String> {
+    let req = KernelBuildRequest {
+        name,
+        source_path: &path,
+        meta,
+        has_input,
+        cap,
+        strict: cfg.strict,
+        cache_root: cfg.cache_root.clone(),
+        no_cache: cfg.no_cache,
+        rustc_pin: cfg.rustc_pin.clone(),
+    };
+    let built = req.build()?;
+    let artifact = KernelArtifact {
+        name: name.to_string(),
+        origin,
+        source: Some(path),
+        profile_byte: built.container.profile,
+        input_max: built.container.input_max,
+        output_max: built.container.output_max,
+        mem_kib: built.container.mem_kib,
+        image_len: built.container_bytes.len(),
+        code_len: built.container.exec_filesz(),
+        rodata_len: built.container.ro_filesz(),
+        init_len: built.container.rw_filesz(),
+        image_id: hex::encode(built.container.image_id()),
+        cache_hit: built.cache_hit,
+        rustc_version: Some(built.versions.0.clone()),
+        cargo_version: Some(built.versions.1.clone()),
+        recipe: Some(meta.profile.as_str().to_string()),
+        container_bytes: built.container_bytes.clone(),
+        // Private build dirs are deleted before returning; do
+        // not record a path that no longer exists.
+        build_dir: built.build_dir_retained.then_some(built.build_dir),
+        hcf1_path: None,
+    };
+    Ok((artifact, built.container_bytes))
+}
+
+/// Lower one native fitsh kernel body to container bytes — the ONE
+/// `compile_rv64im_body_kernel_at` call shape (no extra closures or
+/// headers, the fitsh file as the source label), shared by the resolution
+/// loop and [`single_body_kernel`].
+fn lower_fitsh_body_kernel(
+    name: &str,
+    req: &CalcRequest,
+    meta: &vm::fitshc::Rv64imBodyMeta,
+    cap: &SpaceCap,
+    fitsh_display: &str,
+    kernel_structs: &vm::fitshc::compile_body::StructEnv,
+) -> Result<Vec<u8>, String> {
+    vm::fitshc::compile_rv64im_body_kernel_at(
+        name,
+        req.body.clone().unwrap_or_default(),
+        &req.body_spans,
+        req.arg_name.as_deref(),
+        &[],
+        &[],
+        &[],
+        meta,
+        cap,
+        Some(fitsh_display),
+        kernel_structs,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// The final pass's bound-address table: `cfg.addr_overrides` plus, in
+/// tests mode, the caller's placeholder table (a later entry wins).
+fn merged_addr_bindings(
+    cfg: &BuildConfig,
+    addr_overrides: Option<&[(String, field::Address)]>,
+) -> Vec<(String, field::Address)> {
+    let mut bound: BTreeMap<String, field::Address> = cfg.addr_overrides.iter().cloned().collect();
+    if let Some(extra) = addr_overrides {
+        for (n, a) in extra {
+            bound.insert(n.clone(), *a);
+        }
+    }
+    bound.into_iter().collect()
+}
+
+/// T2: per-function source files for the contractmap — body-file functions
+/// point at their `.fi`, includes at `include::<path>`, inline ones at the
+/// entry `.fitsh`.
+fn contractmap_sources(
+    body_sources: Vec<(String, bool, String)>,
+    output: &FitshCompileOutput,
+    fitsh_display: &str,
+) -> Vec<(String, String)> {
+    let mut func_sources: Vec<(String, String)> = body_sources
+        .into_iter()
+        .map(|(name, is_abstract, path)| {
+            (
+                if is_abstract {
+                    format!("abstract::{name}")
+                } else {
+                    name
+                },
+                path,
+            )
+        })
+        .collect();
+    for (key, _) in &output.1 {
+        if !func_sources.iter().any(|(k, _)| k == key) {
+            func_sources.push((key.clone(), fitsh_display.to_string()));
+        }
+    }
+    func_sources
+}
+
 /// `addr_overrides == Some(..)` selects the T6 tests entry (tests-only files
 /// allowed, sim addrlist, debug sections collected back); `None` keeps the
 /// plain strict compile of `fitshc build`.
@@ -549,99 +702,19 @@ pub(crate) fn compile_fitsh_calcs_inner(
                 meta,
                 has_input,
             } => {
-                let req = KernelBuildRequest {
-                    name: &name,
-                    source_path: &path,
-                    meta: &meta,
-                    has_input,
-                    cap,
-                    strict: cfg.strict,
-                    cache_root: cfg.cache_root.clone(),
-                    no_cache: cfg.no_cache,
-                    rustc_pin: cfg.rustc_pin.clone(),
-                };
-                let built = req.build()?;
-                warnings.extend(kernel_warnings(
-                    &name,
-                    &built.container,
-                    built.container_bytes.len(),
-                    cap,
-                ));
-                artifacts.push(KernelArtifact {
-                    name: name.clone(),
-                    origin,
-                    source: Some(path),
-                    profile_byte: built.container.profile,
-                    input_max: built.container.input_max,
-                    output_max: built.container.output_max,
-                    mem_kib: built.container.mem_kib,
-                    image_len: built.container_bytes.len(),
-                    code_len: built.container.exec_filesz(),
-                    rodata_len: built.container.ro_filesz(),
-                    init_len: built.container.rw_filesz(),
-                    image_id: hex::encode(built.container.image_id()),
-                    cache_hit: built.cache_hit,
-                    rustc_version: Some(built.versions.0.clone()),
-                    cargo_version: Some(built.versions.1.clone()),
-                    recipe: Some(meta.profile.as_str().to_string()),
-                    container_bytes: built.container_bytes.clone(),
-                    // Private build dirs are deleted before returning; do
-                    // not record a path that no longer exists.
-                    build_dir: built.build_dir_retained.then_some(built.build_dir),
-                    hcf1_path: None,
-                });
-                pairs.push((name, built.container_bytes));
+                let (artifact, bytes) =
+                    build_rs_kernel(&name, origin, path, &meta, has_input, cfg, cap)?;
+                artifacts.push(artifact);
+                pairs.push((name, bytes));
             }
             Resolution::Container(path) => {
                 let (c, bytes) = crate::resolve::load_container_file(&path, cap)?;
-                warnings.extend(kernel_warnings(&name, &c, bytes.len(), cap));
-                artifacts.push(KernelArtifact {
-                    name: name.clone(),
-                    origin,
-                    source: Some(path.clone()),
-                    profile_byte: c.profile,
-                    input_max: c.input_max,
-                    output_max: c.output_max,
-                    mem_kib: c.mem_kib,
-                    image_len: bytes.len(),
-                    code_len: c.exec_filesz(),
-                    rodata_len: c.ro_filesz(),
-                    init_len: c.rw_filesz(),
-                    image_id: hex::encode(c.image_id()),
-                    cache_hit: false,
-                    rustc_version: None,
-                    cargo_version: None,
-                    recipe: None,
-                    container_bytes: bytes.clone(),
-                    build_dir: None,
-                    hcf1_path: None,
-                });
+                artifacts.push(decoded_artifact(&name, origin, path, &c, bytes.clone()));
                 pairs.push((name, bytes));
             }
             Resolution::Elf(path) => {
                 let (c, bytes) = crate::resolve::pack_elf_file(&path, &cfg.elf_defaults, cap)?;
-                warnings.extend(kernel_warnings(&name, &c, bytes.len(), cap));
-                artifacts.push(KernelArtifact {
-                    name: name.clone(),
-                    origin,
-                    source: Some(path),
-                    profile_byte: c.profile,
-                    input_max: c.input_max,
-                    output_max: c.output_max,
-                    mem_kib: c.mem_kib,
-                    image_len: bytes.len(),
-                    code_len: c.exec_filesz(),
-                    rodata_len: c.ro_filesz(),
-                    init_len: c.rw_filesz(),
-                    image_id: hex::encode(c.image_id()),
-                    cache_hit: false,
-                    rustc_version: None,
-                    cargo_version: None,
-                    recipe: None,
-                    container_bytes: bytes.clone(),
-                    build_dir: None,
-                    hcf1_path: None,
-                });
+                artifacts.push(decoded_artifact(&name, origin, path, &c, bytes.clone()));
                 pairs.push((name, bytes));
             }
             Resolution::FitshBody { req } => {
@@ -660,50 +733,22 @@ pub(crate) fn compile_fitsh_calcs_inner(
                     cfg.guard_level,
                 )
                 .map_err(|e| e.to_string())?;
-                let bytes = vm::fitshc::compile_rv64im_body_kernel_at(
+                let bytes = lower_fitsh_body_kernel(
                     &req.name,
-                    req.body.clone().unwrap_or_default(),
-                    &req.body_spans,
-                    req.arg_name.as_deref(),
-                    &[],
-                    &[],
-                    &[],
+                    &req,
                     &meta,
                     cap,
-                    Some(&fitsh_path.display().to_string()),
+                    &fitsh_path.display().to_string(),
                     &kernel_structs,
-                )
-                .map_err(|e| e.to_string())?;
+                )?;
                 let c = vm::fitshc::kernel::decode_container(&bytes).map_err(|e| e.to_string())?;
-                // fitsh bodies are stackless by construction (no calls, no
-                // spills — the frame is bank/frame registers): the
-                // small-stack heuristic never applies to them
-                warnings.extend(
-                    kernel_warnings(&name, &c, bytes.len(), cap)
-                        .into_iter()
-                        .filter(|w| !w.contains("B of stack remain")),
-                );
-                artifacts.push(KernelArtifact {
-                    name: name.clone(),
+                artifacts.push(decoded_artifact(
+                    &name,
                     origin,
-                    source: Some(fitsh_path.to_path_buf()),
-                    profile_byte: c.profile,
-                    input_max: c.input_max,
-                    output_max: c.output_max,
-                    mem_kib: c.mem_kib,
-                    image_len: bytes.len(),
-                    code_len: c.exec_filesz(),
-                    rodata_len: c.ro_filesz(),
-                    init_len: c.rw_filesz(),
-                    image_id: hex::encode(c.image_id()),
-                    cache_hit: false,
-                    rustc_version: None,
-                    cargo_version: None,
-                    recipe: None,
-                    container_bytes: bytes.clone(),
-                    build_dir: None,
-                    hcf1_path: None,
-                });
+                    fitsh_path.to_path_buf(),
+                    &c,
+                    bytes.clone(),
+                ));
                 pairs.push((name, bytes));
             }
         }
@@ -720,13 +765,7 @@ pub(crate) fn compile_fitsh_calcs_inner(
     // (tests-only files, placeholder addresses) and hands back the whole
     // FlavorCompile; the plain build keeps the strict entry and only uses
     // the release artifact.
-    let mut bound: BTreeMap<String, field::Address> = cfg.addr_overrides.iter().cloned().collect();
-    if let Some(extra) = addr_overrides {
-        for (n, a) in extra {
-            bound.insert(n.clone(), *a);
-        }
-    }
-    let bound: Vec<(String, field::Address)> = bound.into_iter().collect();
+    let bound = merged_addr_bindings(cfg, addr_overrides);
     let tests_mode = addr_overrides.is_some();
     let fc = vm::fitshc::compile_with_rv64im_flavor_loaded_template(
         Some(&fitsh_path.display().to_string()),
@@ -775,40 +814,11 @@ pub(crate) fn compile_fitsh_calcs_inner(
     };
     warnings.extend(compile_warnings);
 
-    // T2: per-function source files for the contractmap — split bodies point
-    // at their `.fi` file, inline ones at the entry `.fitsh`.
-    let mut func_sources: Vec<(String, String)> = body_sources
-        .into_iter()
-        .map(|(name, is_abstract, path)| {
-            (
-                if is_abstract {
-                    format!("abstract::{name}")
-                } else {
-                    name
-                },
-                path,
-            )
-        })
-        .collect();
-    for (key, _) in &output.1 {
-        if !func_sources.iter().any(|(k, _)| k == key) {
-            func_sources.push((key.clone(), fitsh_path.display().to_string()));
-        }
-    }
+    let func_sources =
+        contractmap_sources(body_sources, &output, &fitsh_path.display().to_string());
 
     let _ = cfg.emit_artifacts;
     Ok((output, flavor, artifacts, warnings, func_sources))
-}
-
-fn kernel_warnings(
-    _name: &str,
-    _c: &CalcContainer,
-    _encoded_len: usize,
-    _cap: &SpaceCap,
-) -> Vec<String> {
-    // Container layout is a kernel property. Deploy-time capacity is not
-    // decided here.
-    Vec::new()
 }
 
 fn scan_tokens_for(
@@ -849,55 +859,6 @@ fn scan_tokens_for(
 /// `vm::fitshc::kernel`.
 pub fn format_space_cap() -> SpaceCap {
     vm::fitshc::kernel::format_space_cap()
-}
-
-/// Write the per-kernel deploy artifacts into `dir`: `<name>.hcf1` (the
-/// packed container) and `<name>.calc.manifest.json` (build record).
-/// Returns the written container path. A prebuilt container that already is
-/// the destination file is left untouched (no self-overwrite).
-pub fn write_kernel_artifacts(
-    dir: &Path,
-    artifact: &KernelArtifact,
-    cap: &SpaceCap,
-) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let hcf1 = dir.join(format!("{}.hcf1", artifact.name));
-    let same_file = artifact.source.as_ref().is_some_and(|s| s == &hcf1);
-    if !same_file {
-        std::fs::write(&hcf1, &artifact.container_bytes)
-            .map_err(|e| format!("write {}: {e}", hcf1.display()))?;
-    }
-    let manifest = dir.join(format!("{}.calc.manifest.json", artifact.name));
-    let doc = json!({
-        "kernel": artifact.name,
-        "origin": artifact.origin,
-        "source": artifact.source.as_ref().map(|p| p.display().to_string()),
-        "profile_byte": artifact.profile_byte,
-        "input_max": artifact.input_max,
-        "output_max": artifact.output_max,
-        "mem_kib": artifact.mem_kib,
-        "image": {
-            "code": artifact.code_len,
-            "rodata": artifact.rodata_len,
-            "init": artifact.init_len,
-            "total": artifact.image_len,
-            "id": artifact.image_id,
-        },
-        "cap": {
-            "call_data_size": cap.call_data_size,
-            "value_size": cap.value_size,
-            "calc_mem_kib_max": cap.calc_mem_kib_max,
-            "calc_image_max": cap.calc_image_max,
-        },
-        "cache_hit": artifact.cache_hit,
-        "build_dir": artifact.build_dir.as_ref().map(|p| p.display().to_string()),
-    });
-    std::fs::write(
-        &manifest,
-        serde_json::to_string_pretty(&doc).unwrap_or_default(),
-    )
-    .map_err(|e| format!("write {}: {e}", manifest.display()))?;
-    Ok(hcf1)
 }
 
 /// Compile the single native fitsh kernel body of a contract (`run` /
@@ -941,20 +902,14 @@ pub fn single_body_kernel(
     let kernel_structs =
         vm::fitshc::parse_top::kernel_struct_env_for_kernel(&kernel_tokens, &req.name, guard_level)
             .map_err(|e| e.to_string())?;
-    let bytes = vm::fitshc::compile_rv64im_body_kernel_at(
+    let bytes = lower_fitsh_body_kernel(
         &req.name,
-        req.body.clone().unwrap_or_default(),
-        &req.body_spans,
-        req.arg_name.as_deref(),
-        &[],
-        &[],
-        &[],
+        req,
         &meta,
         cap,
-        Some(&fitsh_path.display().to_string()),
+        &fitsh_path.display().to_string(),
         &kernel_structs,
-    )
-    .map_err(|e| e.to_string())?;
+    )?;
     Ok((req.name.clone(), bytes))
 }
 

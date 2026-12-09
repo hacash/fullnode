@@ -185,9 +185,9 @@ fn deploy_map_duplicate_keys_and_retired_gas_are_directed() {
     // is the lockscript instance map's — account name / integer / bool /
     // address); builtins keep winning by match order.
     let s = parse("deploy A = { to: alice, FLAG: true }").expect("non-built-in keys are bindings");
-    let crate::testrt_front::StepRt::Deploy(dep) = &s.steps[0] else {
-        panic!("the deploy step")
-    };
+    // `StepRt` carries the deploy step alone — the pattern is irrefutable,
+    // so the binding needs no `else` arm.
+    let crate::testrt_front::StepRt::Deploy(dep) = &s.steps[0];
     assert_eq!(
         dep.bindings,
         vec![
@@ -468,7 +468,7 @@ function root() {
 // ------------------------------------------------------------------
 
 fn include_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("fitshc-inc-tests-{}", tag));
+    let dir = std::env::temp_dir().join(format!("fitshc-inc-tests-{}-{}", std::process::id(), tag));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

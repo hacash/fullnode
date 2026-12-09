@@ -581,7 +581,10 @@ mod parse_test_args_tests {
     /// guard_level` layer, which wins over the compiler default L2.
     #[test]
     fn guard_level_resolution_cli_beats_toml_beats_default() {
-        let dir = std::env::temp_dir().join("fitshc-test-guard-level-resolve");
+        let dir = std::env::temp_dir().join(format!(
+            "fitshc-test-guard-level-resolve-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let entry = dir.join("g.test.fitsh");
         std::fs::write(&entry, "pragma fitsh 1.0.0\n").unwrap();
@@ -599,7 +602,10 @@ mod parse_test_args_tests {
         );
         // No toml, no CLI → L2 (a dir OUTSIDE the toml-carrying one — the
         // discovery walks upward).
-        let bare = std::env::temp_dir().join("fitshc-test-guard-level-bare");
+        let bare = std::env::temp_dir().join(format!(
+            "fitshc-test-guard-level-bare-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&bare).unwrap();
         let bare_entry = bare.join("g.test.fitsh");
         std::fs::write(&bare_entry, "pragma fitsh 1.0.0\n").unwrap();
@@ -615,6 +621,7 @@ mod parse_test_args_tests {
 /// PLAN §value (B2): `test --addr` / `--const` parse through the same laws as
 /// build (`--addr` CONTRACT-only; `--const` through the ONE literal
 /// grammar; a repeated `--const` replaces by name).
+#[cfg(test)]
 #[test]
 fn test_addr_and_const_flags_parse_with_contract_check() {
     use vm::fitshc::ConstOverride;
@@ -648,6 +655,7 @@ fn test_addr_and_const_flags_parse_with_contract_check() {
     assert!(parse_test_args(&targs(&["--const", "X=nope"])).is_err());
 }
 
+#[cfg(test)]
 fn targs(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
 }

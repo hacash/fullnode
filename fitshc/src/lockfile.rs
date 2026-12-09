@@ -151,15 +151,6 @@ impl LockEntry {
     pub fn change_storage(&mut self, contract: &str, key: &str, from: &str, to: &str) {
         self.push(format!("storage {contract} {key} = {from} -> {to}"));
     }
-
-    /// `hac carol = 8:248` — direct setting (no `->`).
-    pub fn setting(&mut self, kind: &str, who: &str, value: &str) {
-        self.push(format!("{kind} {who} = {value}"));
-    }
-
-    pub fn setting_storage(&mut self, contract: &str, key: &str, value: &str) {
-        self.push(format!("storage {contract} {key} = {value}"));
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

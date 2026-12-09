@@ -422,11 +422,18 @@ fn scan_fmt_tokens(text: &str) -> Result<Vec<FTok>, String> {
         }
         // partitions
         if matches!(c, '{' | '}' | '(' | ')' | '[' | ']' | '?' | ',' | ';') {
+            // DEF-h8-01 (hard-b5): `;` renders as `,` (the vm tokenizer
+            // folds `;` and `,` into the same `Partition(',')` token), so
+            // the space class must follow the PRINTED text, not the source
+            // char. Classifying the printed `,` by its source `;` landed in
+            // the Op arm (spaces on both sides): pass 1 emitted `) ,` while
+            // a real `,` renders `), ` — fmt(fmt(x)) != fmt(x) until the
+            // second pass.
             let text_ch = if c == ';' { "," } else { &c.to_string() };
-            let class = match c {
-                '{' | '}' => FClass::Brace,
-                '(' | '[' => FClass::Open,
-                ')' | ']' | ',' => FClass::Attach,
+            let class = match text_ch {
+                "{" | "}" => FClass::Brace,
+                "(" | "[" => FClass::Open,
+                ")" | "]" | "," => FClass::Attach,
                 _ => FClass::Op, // `?`
             };
             let t = text_ch.to_string();

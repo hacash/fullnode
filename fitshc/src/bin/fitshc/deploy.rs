@@ -1,4 +1,8 @@
 //! `fitshc deploy`: the unsigned contract deploy transaction.
+//!
+//! Reads the build's `<target>/<flavor>/<unit>.code` and writes
+//! `<unit>.tx` + `<unit>.submit.json` into the same directory (one staged
+//! `publish::Publish` commit).
 
 use super::*;
 use field::*;
@@ -65,17 +69,13 @@ pub(super) fn cmd_deploy(args: &[String]) -> Result<(), String> {
     if let Some(name) = &unit {
         check_path_safe_name("unit name", name)?;
     }
-    let flavor = if debug {
-        fitshcfg::TomlFlavor::Debug
-    } else {
-        fitshcfg::TomlFlavor::Release
-    };
+    let flavor = flavor_of(debug);
     let fcfg = fitshcfg::load_flavored(&cwd, flavor)?;
     let flavor_dir = artifact_dir(&fcfg, target_dir.as_deref(), debug)?;
     let flavor_name = if debug { "debug" } else { "release" };
     let unit = match unit.or(fcfg.main_unit.clone()) {
         Some(name) => name,
-        None => sole_code_unit(&flavor_dir)?,
+        None => sole_stem(&flavor_dir, ".code", |_| true)?,
     };
     let code_path = flavor_dir.join(format!("{unit}.code"));
     let bytes = fs::read(&code_path).map_err(|e| {
@@ -230,30 +230,4 @@ pub(super) fn cmd_deploy(args: &[String]) -> Result<(), String> {
     println!("Generated: {}/{unit}.tx", flavor_dir.display());
     println!("Sign hash: {sign_hash}");
     Ok(())
-}
-
-fn sole_code_unit(dir: &Path) -> Result<String, String> {
-    let mut names = Vec::new();
-    if dir.is_dir() {
-        for ent in fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
-            let ent = ent.map_err(|e| format!("read {}: {e}", dir.display()))?;
-            let name = ent.file_name().to_string_lossy().into_owned();
-            if let Some(stem) = name.strip_suffix(".code") {
-                names.push(stem.to_string());
-            }
-        }
-    }
-    names.sort();
-    match names.len() {
-        1 => Ok(names.remove(0)),
-        0 => Err(format!(
-            "no .code in {} — run fitshc build first, or pass --unit",
-            dir.display()
-        )),
-        _ => Err(format!(
-            "pass --unit Name ({} contains {})",
-            dir.display(),
-            names.join(", ")
-        )),
-    }
 }

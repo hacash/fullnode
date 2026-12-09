@@ -19,20 +19,7 @@
 //! - `Dynamic` permanent residents (storage_load etc.) keep the same two-sided
 //!   behavior with desc "dynamic" (regression-pinned below).
 
-use crate::fitshc::compile;
-
-fn compile_err(src: &str) -> String {
-    match compile(src) {
-        Ok(_) => panic!("expected compile failure, but succeeded for:\n{src}"),
-        Err(e) => e.to_string(),
-    }
-}
-
-fn compile_ok(src: &str) {
-    if let Err(e) = compile(src) {
-        panic!("expected compile ok, got:\n{e}\nfor:\n{src}");
-    }
-}
+use super::tests_common::{compile_err, compile_ok_l1 as compile_ok};
 
 const POINT_DECL: &str = "struct Point { x: u64, y: u64 }";
 

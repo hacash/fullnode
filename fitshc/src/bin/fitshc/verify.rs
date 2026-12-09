@@ -13,30 +13,13 @@ use std::fs;
 /// differences, they never decide the exit code). On mismatch the first
 /// differing section is named in contract-section order (metas / inherit /
 /// library / function by signature). Exit 0 on identity, 1 otherwise.
+/// All compared faces live under `<target>/<flavor>/` where `build` wrote
+/// them (`--code` names an arbitrary file instead).
 pub(super) fn cmd_verify(args: &[String]) -> Result<(), String> {
     let common = CommonArgs::parse(args, "verify")?;
     let debug_flavor = common.flavor_debug.unwrap_or(false);
-    let flavor = if debug_flavor {
-        fitshcfg::TomlFlavor::Debug
-    } else {
-        fitshcfg::TomlFlavor::Release
-    };
-    let (file_path, fcfg): (String, FitshToml) = match common.rest.first() {
-        Some(f) => {
-            let fcfg = fitshcfg::load_for_entry_flavor(Path::new(f), flavor)?;
-            (f.clone(), fcfg)
-        }
-        None => {
-            let cwd = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
-            let fcfg = fitshcfg::load_flavored(&cwd, flavor)?;
-            let main = fcfg.main.clone().ok_or_else(|| {
-                "missing <file.fitsh> and no [project] main in a fitsh.toml above the cwd \
-                 (try --help)"
-                    .to_string()
-            })?;
-            (main.display().to_string(), fcfg)
-        }
-    };
+    let flavor = flavor_of(debug_flavor);
+    let (file_path, fcfg) = resolve_entry_file(common.rest.first(), flavor)?;
     // WP4: build.json / contractmap live next to the artifacts, under
     // `<target>/<flavor>/` — the build writes them there, never beside the
     // source.
@@ -49,9 +32,8 @@ pub(super) fn cmd_verify(args: &[String]) -> Result<(), String> {
         fcfg.build_require_as_assert,
         fcfg.build_assert_as_require_line,
     )?;
-    let mut header_paths = fcfg.header_paths.clone();
-    header_paths.extend(common.header_paths.iter().cloned());
-    let strict = common.strict || fcfg.toolchain_strict.unwrap_or(false);
+    let header_paths = merge_header_paths(&fcfg, &common.header_paths);
+    let strict = resolve_strict(common.strict, &fcfg);
     // C9 wire-C (plan task 12): `--unit Unit@instance` selects the unit by
     // its name and names the INSTANCE artifact the build's burn wrote
     // (`<target>/<flavor>/<Unit>@<instance>.code|.lockscript`).
@@ -80,10 +62,7 @@ pub(super) fn cmd_verify(args: &[String]) -> Result<(), String> {
         Some(spec) => {
             let p = flavor_dir.join(format!("{spec}.burn.json"));
             match fs::read_to_string(&p) {
-                Ok(text) => Some(super::burn::record_bindings_from_json(
-                    &p.display().to_string(),
-                    &text,
-                )?),
+                Ok(text) => Some(record_bindings_from_json(&p.display().to_string(), &text)?),
                 Err(_) => None,
             }
         }
@@ -92,52 +71,17 @@ pub(super) fn cmd_verify(args: &[String]) -> Result<(), String> {
     // The unified binding chain, low → high: toml < state.json < CLI < the
     // burn record. Address-specific layers outrank value-road Address
     // values (the D2 order every lane shares).
-    let mut chain_consts = fitshcfg::const_scalar_overrides(&fcfg)?;
-    let mut state = None;
     // `verify` takes the state layer only when EXPLICITLY asked (`--state`).
     // The toml `[test] state` default belongs to the test track; silently
     // applying it here would change the plain verify baseline.
-    if let Some(state_path) = &common.state {
-        let state_path = state_path.clone();
-        let text =
-            fs::read_to_string(&state_path).map_err(|e| format!("reading {state_path}: {e}"))?;
-        let parsed = fitshc::teststate::parse_state_json(&text)
-            .map_err(|e| format!("parsing {state_path}: {e}"))?;
-        for (n, v) in fitshc::testrt_front::state_const_layer(&parsed) {
-            super::burn::upsert(&mut chain_consts, n, v);
-        }
-        state = Some(parsed);
-    }
-    for (n, v) in &common.consts {
-        super::burn::upsert(&mut chain_consts, n.clone(), v.clone());
-    }
-    let mut chain_addrs: Vec<(String, Address)> = Vec::new();
-    for (n, v) in &chain_consts {
-        if let vm::fitshc::ConstOverride::Address(a) = v {
-            super::burn::upsert_addr(&mut chain_addrs, n.clone(), *a);
-        }
-    }
-    for (n, a) in &fcfg.addr {
-        super::burn::upsert_addr(&mut chain_addrs, n.clone(), *a);
-    }
-    if let Some(state) = &state {
-        for w in &state.addr {
-            if let fitshc::teststate::WorldAddrForm::Anchor(a) = &w.form
-                && vm::ContractAddress::from_addr(*a).is_ok()
-            {
-                super::burn::upsert_addr(&mut chain_addrs, w.name.clone(), *a);
-            }
-        }
-    }
-    for (n, a) in &common.addrs {
-        super::burn::upsert_addr(&mut chain_addrs, n.clone(), *a);
-    }
+    let (mut chain_consts, state) = fold_const_chain(&fcfg, &common.consts, common.state.clone())?;
+    let mut chain_addrs = fold_addr_chain(&chain_consts, &fcfg.addr, state.as_ref(), &common.addrs);
     if let Some((rec_consts, rec_addrs)) = &record_bindings {
         for (n, v) in rec_consts {
-            super::burn::upsert(&mut chain_consts, n.clone(), v.clone());
+            upsert(&mut chain_consts, n.clone(), v.clone());
         }
         for (n, a) in rec_addrs {
-            super::burn::upsert_addr(&mut chain_addrs, n.clone(), *a);
+            upsert_addr(&mut chain_addrs, n.clone(), *a);
         }
     }
     let cfg = BuildConfig {
@@ -207,33 +151,10 @@ pub(super) fn cmd_verify(args: &[String]) -> Result<(), String> {
         }
     };
     if principal.is_lockscript() {
-        let script = tests
-            .lockscripts
-            .iter()
-            .find(|s| s.name == principal.name())
-            .ok_or_else(|| format!("lockscript '{}' missing after compile", principal.name()))?;
-        let rebuilt = vm::fitshc::lockscript::encode_lockscript_bytes(script);
-        let recorded = fs::read(&code_arg).map_err(|e| format!("reading {code_arg}: {e}"))?;
-        if rebuilt == recorded {
-            println!(
-                "Verified: {code_arg} is byte-identical to the freshly compiled lockscript '{}' ({} bytes, {}).",
-                script.name,
-                recorded.len(),
-                script.address.to_readable()
-            );
-            return Ok(());
-        }
-        let at = rebuilt
-            .iter()
-            .zip(recorded.iter())
-            .position(|(a, b)| a != b);
-        println!(
-            "Mismatch: {code_arg} differs from lockscript '{}' (rebuilt {} B, file {} B, first byte {at:?}).",
-            script.name,
-            rebuilt.len(),
-            recorded.len()
-        );
-        std::process::exit(1);
+        compare_lockscript(&code_arg, &tests, principal)?;
+        // The lockscript arm ends here: `compare_lockscript` either verified
+        // (return) or already exited 1 on a mismatch.
+        return Ok(());
     }
     let contract = tests
         .contracts
@@ -260,40 +181,7 @@ pub(super) fn cmd_verify(args: &[String]) -> Result<(), String> {
     // WP4: it lives under `<target>/<flavor>/` named by the unit (where
     // `build` writes it), not beside the source.
     let build_json = flavor_dir.join(format!("{}.build.json", principal.name()));
-    if let Ok(text) = fs::read_to_string(&build_json)
-        && let Ok(doc) = serde_json::from_str::<Value>(&text)
-    {
-        let this = env!("CARGO_PKG_VERSION");
-        if let Some(recorded) = doc.get("fitshc").and_then(|v| v.as_str())
-            && recorded != this
-        {
-            println!(
-                "Note: {} records fitshc {recorded}; this fitshc is {this} — comparing bytes anyway.",
-                build_json.display()
-            );
-        }
-        if let Some(list) = doc.get("kernels").and_then(|v| v.as_array()) {
-            for k in list {
-                let name = k.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                // Non-rust kernels record rustc: null — nothing to compare.
-                let rustc = match k.get("rustc").and_then(|v| v.as_str()) {
-                    Some(s) if !s.is_empty() => s,
-                    _ => continue,
-                };
-                let now = artifacts
-                    .iter()
-                    .find(|a| a.name == name)
-                    .and_then(|a| a.rustc_version.clone());
-                if let Some(now_line) = now
-                    && now_line != rustc
-                {
-                    println!(
-                        "Note: kernel '{name}' was built with `{rustc}`; recompiled with `{now_line}` — comparing bytes anyway."
-                    );
-                }
-            }
-        }
-    }
+    print_toolchain_drift_notes(&build_json, &artifacts);
 
     if rebuilt_bytes == code_bytes {
         println!(
@@ -307,11 +195,109 @@ pub(super) fn cmd_verify(args: &[String]) -> Result<(), String> {
     // recompiled source maps; the .code only carries signatures. A function
     // the source no longer declares (deleted since the .code was built) keeps
     // its name through the sibling contractmap the same build wrote.
+    let names = collect_function_names(&smaps, &flavor_dir, principal.name());
+    let detail = first_difference_detail(&rebuilt_sto, &rebuilt_bytes, &code_bytes, &names);
+    println!("Mismatch: {code_arg} differs from the freshly compiled contract: {detail}");
+    // C9 wire-B (plan task 10): a burned artifact differs from a plain
+    // recompile exactly when the build's bindings exceeded this command's
+    // chain — the build.json burn record names them (informational, the
+    // bytes still decide).
+    print_burn_record_note(&build_json);
+    std::process::exit(1);
+}
+
+/// The lockscript arm of verify: encode the freshly compiled script and
+/// compare against `code_arg`; on mismatch the first differing byte is
+/// reported and the command exits 1.
+fn compare_lockscript(
+    code_arg: &str,
+    tests: &vm::fitshc::TopLevelTests,
+    principal: &vm::fitshc::Principal,
+) -> Result<(), String> {
+    let script = tests
+        .lockscripts
+        .iter()
+        .find(|s| s.name == principal.name())
+        .ok_or_else(|| format!("lockscript '{}' missing after compile", principal.name()))?;
+    let rebuilt = vm::fitshc::lockscript::encode_lockscript_bytes(script);
+    let recorded = fs::read(code_arg).map_err(|e| format!("reading {code_arg}: {e}"))?;
+    if rebuilt == recorded {
+        println!(
+            "Verified: {code_arg} is byte-identical to the freshly compiled lockscript '{}' ({} bytes, {}).",
+            script.name,
+            recorded.len(),
+            script.address.to_readable()
+        );
+        return Ok(());
+    }
+    let at = rebuilt
+        .iter()
+        .zip(recorded.iter())
+        .position(|(a, b)| a != b);
+    println!(
+        "Mismatch: {code_arg} differs from lockscript '{}' (rebuilt {} B, file {} B, first byte {at:?}).",
+        script.name,
+        rebuilt.len(),
+        recorded.len()
+    );
+    std::process::exit(1);
+}
+
+/// The build.json toolchain-drift notes: the fitshc version and every rust
+/// kernel's recorded rustc line, compared against this run's. Informational
+/// only — they explain differences, they never decide the exit code.
+fn print_toolchain_drift_notes(build_json: &Path, artifacts: &[fitshc::KernelArtifact]) {
+    let Ok(text) = fs::read_to_string(build_json) else {
+        return;
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+        return;
+    };
+    let this = env!("CARGO_PKG_VERSION");
+    if let Some(recorded) = doc.get("fitshc").and_then(|v| v.as_str())
+        && recorded != this
+    {
+        println!(
+            "Note: {} records fitshc {recorded}; this fitshc is {this} — comparing bytes anyway.",
+            build_json.display()
+        );
+    }
+    if let Some(list) = doc.get("kernels").and_then(|v| v.as_array()) {
+        for k in list {
+            let name = k.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            // Non-rust kernels record rustc: null — nothing to compare.
+            let rustc = match k.get("rustc").and_then(|v| v.as_str()) {
+                Some(s) if !s.is_empty() => s,
+                _ => continue,
+            };
+            let now = artifacts
+                .iter()
+                .find(|a| a.name == name)
+                .and_then(|a| a.rustc_version.clone());
+            if let Some(now_line) = now
+                && now_line != rustc
+            {
+                println!(
+                    "Note: kernel '{name}' was built with `{rustc}`; recompiled with `{now_line}` — comparing bytes anyway."
+                );
+            }
+        }
+    }
+}
+
+/// Signature → source-name table for the mismatch report: the recompiled
+/// source maps first, then the sibling contractmap (a function deleted from
+/// the source keeps its name through the map the same build wrote).
+fn collect_function_names(
+    smaps: &[(String, vm::SourceMap)],
+    flavor_dir: &Path,
+    unit: &str,
+) -> BTreeMap<[u8; 4], String> {
     let mut names: BTreeMap<[u8; 4], String> = smaps
         .iter()
         .map(|(name, _)| (vm::calc_func_sign(name), name.clone()))
         .collect();
-    let contractmap = flavor_dir.join(format!("{}.contractmap.json", principal.name()));
+    let contractmap = flavor_dir.join(format!("{unit}.contractmap.json"));
     if let Ok(text) = fs::read_to_string(&contractmap)
         && let Ok(doc) = serde_json::from_str::<Value>(&text)
         && let Some(funcs) = doc.get("funcs").and_then(|v| v.as_array())
@@ -324,9 +310,21 @@ pub(super) fn cmd_verify(args: &[String]) -> Result<(), String> {
             }
         }
     }
-    let detail = match field::Decode::decode(&code_bytes) {
+    names
+}
+
+/// The first-difference report of a contract mismatch: the recorded `.code`
+/// decoded and compared section by section (`repro::first_code_difference`),
+/// with a directed text when it does not even decode.
+fn first_difference_detail(
+    rebuilt_sto: &vm::contract::ContractSto,
+    rebuilt_bytes: &[u8],
+    code_bytes: &[u8],
+    names: &BTreeMap<[u8; 4], String>,
+) -> String {
+    match field::Decode::decode(code_bytes) {
         Ok((recorded, used)) if used == code_bytes.len() => {
-            fitshc::repro::first_code_difference(&rebuilt_sto, &recorded, |sign| {
+            fitshc::repro::first_code_difference(rebuilt_sto, &recorded, |sign| {
                 names.get(&sign).cloned()
             })
             .unwrap_or_else(|| {
@@ -342,42 +340,47 @@ pub(super) fn cmd_verify(args: &[String]) -> Result<(), String> {
             rebuilt_bytes.len(),
             code_bytes.len()
         ),
-    };
-    println!("Mismatch: {code_arg} differs from the freshly compiled contract: {detail}");
-    // C9 wire-B (plan task 10): a burned artifact differs from a plain
-    // recompile exactly when the build's bindings exceeded this command's
-    // chain — the build.json burn record names them (informational, the
-    // bytes still decide).
-    if let Ok(text) = fs::read_to_string(&build_json)
-        && let Ok(doc) = serde_json::from_str::<Value>(&text)
-        && let Some(rec) = doc.get("burn")
-    {
-        let state = rec
-            .get("recompiled")
-            .and_then(|v| v.as_bool())
-            .map(|b| if b { "recompile fallback" } else { "burned" })
-            .unwrap_or("recorded");
-        let bindings: Vec<String> = rec
-            .get("bindings")
-            .and_then(|v| v.as_array())
-            .map(|l| {
-                l.iter()
-                    .map(|b| {
-                        format!(
-                            "{}={}",
-                            b.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
-                            b.get("value").and_then(|v| v.as_str()).unwrap_or("?")
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        println!(
-            "Note: {} records a {state} build with binding(s) [{}] — recompile with those \
-             values (fitsh.toml [const] / the same CLI consts) to reproduce the artifact.",
-            build_json.display(),
-            bindings.join(", ")
-        );
     }
-    std::process::exit(1);
+}
+
+/// The mismatch-time burn-record note (C9 wire-B): a burned artifact differs
+/// from a plain recompile exactly when the build's bindings exceeded this
+/// command's chain — the build.json burn record names them (informational,
+/// the bytes still decide).
+fn print_burn_record_note(build_json: &Path) {
+    let Ok(text) = fs::read_to_string(build_json) else {
+        return;
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+        return;
+    };
+    let Some(rec) = doc.get("burn") else {
+        return;
+    };
+    let state = rec
+        .get("recompiled")
+        .and_then(|v| v.as_bool())
+        .map(|b| if b { "recompile fallback" } else { "burned" })
+        .unwrap_or("recorded");
+    let bindings: Vec<String> = rec
+        .get("bindings")
+        .and_then(|v| v.as_array())
+        .map(|l| {
+            l.iter()
+                .map(|b| {
+                    format!(
+                        "{}={}",
+                        b.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
+                        b.get("value").and_then(|v| v.as_str()).unwrap_or("?")
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    println!(
+        "Note: {} records a {state} build with binding(s) [{}] — recompile with those \
+         values (fitsh.toml [const] / the same CLI consts) to reproduce the artifact.",
+        build_json.display(),
+        bindings.join(", ")
+    );
 }

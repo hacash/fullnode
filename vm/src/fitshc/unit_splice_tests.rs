@@ -6,6 +6,8 @@
 //! bare-name resolution order, type-position errors and the redeclaration
 //! namespace rules.
 
+use super::tests_common::{compile_err_named, compile_err_unit_splice as compile_err};
+
 fn user_code(src: &str, name: &str) -> crate::sys::Ret<Vec<u8>> {
     user_code_named(src, name, &[])
 }
@@ -29,22 +31,6 @@ fn user_code_named(
         .code_stuff
         .data
         .to_vec())
-}
-
-fn compile_err(src: &str) -> String {
-    compile_err_named(src, &[])
-}
-
-fn compile_err_named(src: &str, addrs: &[(String, field::Address)]) -> String {
-    let r = if addrs.is_empty() {
-        crate::fitshc::compile(src)
-    } else {
-        crate::fitshc::compile_with_names(src, addrs)
-    };
-    match r {
-        Ok(_) => panic!("expected compile error, got success:\n{src}"),
-        Err(e) => e.to_string(),
-    }
 }
 
 fn oracle_addr() -> field::Address {
@@ -430,9 +416,9 @@ contract M {
     assert!(err.contains("'h' is a function"), "{err}");
 }
 
-/// A miss at all three layers is the unified `not find: <name>` diagnostic.
+/// A miss at all three layers is the unified `not found: <name>` diagnostic.
 #[test]
-fn unified_not_find_diagnostic() {
+fn unified_not_found_diagnostic() {
     let err = compile_err(
         r#"
 pragma fitsh 1.0.0
@@ -441,9 +427,9 @@ contract M {
 }
 "#,
     );
-    assert!(err.contains("not find: no_such_thing"), "{err}");
+    assert!(err.contains("not found: no_such_thing"), "{err}");
     // Position prefix (line:col) present.
-    assert!(err.contains(": not find:"), "{err}");
+    assert!(err.contains(": not found:"), "{err}");
 }
 
 /// Arity mismatch on a splice is a compile error.
@@ -793,7 +779,7 @@ contract M {
 }
 "#;
     let err = compile_err(dead);
-    assert!(err.contains("not find: t"), "{err}");
+    assert!(err.contains("not found: t"), "{err}");
 }
 
 /// Sequential splices of one inline helper reuse the same slot segment: the
@@ -1133,7 +1119,7 @@ function other(y: u64) -> u64 { return y }
         Ok(_) => panic!("helper out of unit must not resolve"),
         Err(e) => e.to_string(),
     };
-    assert!(err.contains("not find: helper"), "{err}");
+    assert!(err.contains("not found: helper"), "{err}");
 }
 
 /// The scan excludes external / bytecode / rv64im / bodyless declarations
@@ -1183,5 +1169,5 @@ contract B {
 }
 "#,
     );
-    assert!(err.contains("not find: mk"), "{err}");
+    assert!(err.contains("not found: mk"), "{err}");
 }

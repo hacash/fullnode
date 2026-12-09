@@ -787,6 +787,21 @@ impl PreludeCtx {
     /// `library [n]` placeholder). Delegates rungs 1–5 to
     /// [`resolve_addr_chain`] (shared with the runtime `test.deploy` /
     /// `test.update` backfill), then falls back to an implicit sibling
+    /// The priority chain's rung-1 lookup, shared by every prepare-phase
+    /// address resolution ([`Self::resolve_dep`], the pass-2 table assembly
+    /// and the burn-path closure): a deploy planned THIS RUN (explicit or
+    /// implicit — an actual deploy beats every configured or pinned
+    /// address), then a prelude binding (lockscript instance / runtime
+    /// backfill) by its name-table address.
+    fn this_run_addr(&self, name: &str) -> Option<Address> {
+        self.planned.get(name).map(|p| p.addr).or_else(|| {
+            self.runtime_bound
+                .contains(name)
+                .then(|| self.names.contracts.get(name).copied())
+                .flatten()
+        })
+    }
+
     /// deploy/load planned under the referencing deploy's deployer (its
     /// transaction precedes the contract that links it).
     fn resolve_dep(
@@ -796,12 +811,7 @@ impl PreludeCtx {
         line: u32,
         depth: u32,
     ) -> Result<Address, String> {
-        let this_run = self.planned.get(name).map(|p| p.addr).or_else(|| {
-            self.runtime_bound
-                .contains(name)
-                .then(|| self.names.contracts.get(name).copied())
-                .flatten()
-        });
+        let this_run = self.this_run_addr(name);
         let prefix = format!("line {line}: ");
         if let Some(addr) = resolve_addr_chain(
             name,
@@ -1060,11 +1070,7 @@ impl PreludeCtx {
         // WP3 F3.5 (C-12): `--debug` deploys the debug artifact (the
         // debug-only function halves exist there). The
         // unresolved placeholder table rides the same flavor's tests material.
-        let (tests1, out1) = if debug_mode {
-            (&tc1.tests_debug, &tc1.debug.0)
-        } else {
-            (&tc1.tests_release, &tc1.release.0)
-        };
+        let (tests1, out1, bs1) = flavor_material(&tc1, debug_mode);
         let unresolved = tests1.unresolved_addrs.clone();
         // C9 wire-C: the fallback's brace address-slot bindings join the
         // pass-2 overrides (plan task 9's top layer) and EXEMPT their names
@@ -1074,73 +1080,18 @@ impl PreludeCtx {
             .as_ref()
             .map(|(a, _, _)| a.clone())
             .unwrap_or_default();
-        // D4 ruling: scope the file-wide unresolved list to this unit's
-        // name-only address slots. D2: value-road Address values bind below
-        // any address-specific layer and seed the pass-2 table (a value-bound
-        // name never draws an implicit deploy / fresh counter).
-        let bs1 = if debug_mode {
-            &tc1.burn_debug
-        } else {
-            &tc1.burn_release
-        };
         let name_only = unit_name_only_slots(bs1, tests1, contract);
-        let in_unit = |n: &str| match &name_only {
-            Some(set) => set.contains(n),
-            None => true,
-        };
-        let unit_unresolved: Vec<(String, String)> =
-            unresolved.into_iter().filter(|(_, n)| in_unit(n)).collect();
-        let value_bound: BTreeSet<String> = effective
-            .iter()
-            .filter(|(n, v)| in_unit(n) && matches!(v, vm::fitshc::ConstOverride::Address(_)))
-            .map(|(n, _)| n.clone())
-            .collect();
-        let mut overrides: Vec<(String, Address)> = Vec::new();
-        // 1) value road (lowest).
-        for (n, v) in effective {
-            if let vm::fitshc::ConstOverride::Address(a) = v
-                && in_unit(&n)
-            {
-                overrides.push((n.clone(), a));
-            }
-        }
-        // 2) address-specific resolution / implicit deploy.
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        for (kind, name) in unit_unresolved {
-            if fb_addrs.iter().any(|(n, _)| n == &name) || !seen.insert(name.clone()) {
-                continue;
-            }
-            if value_bound.contains(&name) {
-                let this_run = self.planned.get(&name).map(|p| p.addr).or_else(|| {
-                    self.runtime_bound
-                        .contains(&name)
-                        .then(|| self.names.contracts.get(&name).copied())
-                        .flatten()
-                });
-                if let Some(addr) = resolve_addr_chain(
-                    &name,
-                    this_run,
-                    &self.addr_cli,
-                    &self.world_forms,
-                    &self.addr_fallback,
-                    &format!("line {line}: "),
-                )
-                .map_err(|e| with_prefix(&path.display().to_string(), e))?
-                {
-                    overrides.push((name, addr));
-                }
-                continue; // no address-specific layer: the value-road seed stays
-            }
-            let addr = self.resolve_dep(&name, by, line, depth).map_err(|e| {
-                format!(
-                    "line {line}: {}: bare {kind} '{name}' unresolved: {e}",
-                    path.display()
-                )
-            })?;
-            overrides.push((name, addr));
-        }
-        // 3) braces (highest).
-        overrides.extend(fb_addrs.iter().cloned());
+        // D4/D2 rulings: the pass-2 table assembly is the named phase below.
+        let overrides = self.assemble_pass2_overrides(Pass2Assembly {
+            unresolved,
+            name_only,
+            effective,
+            fb_addrs: &fb_addrs,
+            by,
+            line,
+            depth,
+            path,
+        })?;
         if overrides.is_empty() {
             // GP-B1 T8 ②: this deployed source's kernel artifacts join the
             // lock-header `kernels` fingerprint (sorted dedup in `self`.
@@ -1176,6 +1127,82 @@ impl PreludeCtx {
             burn_record_sink(record);
         }
         Ok(sto)
+    }
+
+    /// D4 ruling: scope the file-wide unresolved list to this unit's
+    /// name-only address slots. D2: value-road Address values bind below
+    /// any address-specific layer and seed the pass-2 table (a value-bound
+    /// name never draws an implicit deploy / fresh counter). The assembled
+    /// table, low → high: (1) the value road, (2) address-specific
+    /// resolution — an implicit sibling deploy via [`Self::resolve_dep`]
+    /// when no rung answers — and (3) the fallback's brace bindings.
+    fn assemble_pass2_overrides(
+        &mut self,
+        assembly: Pass2Assembly<'_>,
+    ) -> Result<Vec<(String, Address)>, String> {
+        let Pass2Assembly {
+            unresolved,
+            name_only,
+            effective,
+            fb_addrs,
+            by,
+            line,
+            depth,
+            path,
+        } = assembly;
+        let in_unit = |n: &str| match &name_only {
+            Some(set) => set.contains(n),
+            None => true,
+        };
+        let unit_unresolved: Vec<(String, String)> =
+            unresolved.into_iter().filter(|(_, n)| in_unit(n)).collect();
+        let value_bound: BTreeSet<String> = effective
+            .iter()
+            .filter(|(n, v)| in_unit(n) && matches!(v, vm::fitshc::ConstOverride::Address(_)))
+            .map(|(n, _)| n.clone())
+            .collect();
+        let mut overrides: Vec<(String, Address)> = Vec::new();
+        // 1) value road (lowest).
+        for (n, v) in effective {
+            if let vm::fitshc::ConstOverride::Address(a) = v
+                && in_unit(&n)
+            {
+                overrides.push((n.clone(), a));
+            }
+        }
+        // 2) address-specific resolution / implicit deploy.
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for (kind, name) in unit_unresolved {
+            if fb_addrs.iter().any(|(n, _)| n == &name) || !seen.insert(name.clone()) {
+                continue;
+            }
+            if value_bound.contains(&name) {
+                let this_run = self.this_run_addr(&name);
+                if let Some(addr) = resolve_addr_chain(
+                    &name,
+                    this_run,
+                    &self.addr_cli,
+                    &self.world_forms,
+                    &self.addr_fallback,
+                    &format!("line {line}: "),
+                )
+                .map_err(|e| with_prefix(&path.display().to_string(), e))?
+                {
+                    overrides.push((name, addr));
+                }
+                continue; // no address-specific layer: the value-road seed stays
+            }
+            let addr = self.resolve_dep(&name, by, line, depth).map_err(|e| {
+                format!(
+                    "line {line}: {}: bare {kind} '{name}' unresolved: {e}",
+                    path.display()
+                )
+            })?;
+            overrides.push((name, addr));
+        }
+        // 3) braces (highest).
+        overrides.extend(fb_addrs.iter().cloned());
+        Ok(overrides)
     }
 
     /// C9 wire-B (plan task 8): the burn path for one deploy source —
@@ -1228,12 +1255,7 @@ impl PreludeCtx {
                     // D2: the value road already binds this slot. Only an
                     // address-specific layer may outrank it; never plan an
                     // implicit dependency here.
-                    let this_run = self.planned.get(name).map(|p| p.addr).or_else(|| {
-                        self.runtime_bound
-                            .contains(name)
-                            .then(|| self.names.contracts.get(name).copied())
-                            .flatten()
-                    });
+                    let this_run = self.this_run_addr(name);
                     if let Some(addr) = resolve_addr_chain(
                         name,
                         this_run,
@@ -1302,6 +1324,25 @@ fn pick_contract(
     }
 }
 
+/// The flavor-picked tests / legacy-contract / burn material of one tests
+/// compile (WP3 F3.5, C-12: `--debug` rides the debug artifacts, release
+/// otherwise). The one flavor pick shared by the prepare planner, the
+/// runtime deploy backfill and the burn-law flow.
+fn flavor_material(
+    tc: &crate::TestsCompile,
+    debug_mode: bool,
+) -> (
+    &vm::fitshc::TopLevelTests,
+    &vm::contract::Contract,
+    &vm::fitshc::state::BurnSources,
+) {
+    if debug_mode {
+        (&tc.tests_debug, &tc.debug.0, &tc.burn_debug)
+    } else {
+        (&tc.tests_release, &tc.release.0, &tc.burn_release)
+    }
+}
+
 /// D4 ruling (2026-12-07): the pass-level unresolved list is file-wide;
 /// a deploy owns only ITS unit's name-only address slots (`library [X]` /
 /// `inherit [X]` without an inline address). Returns `None` when the unit
@@ -1341,6 +1382,21 @@ enum BurnPathDecision {
         Option<crate::burn_wire::BurnRecord>,
         String,
     ),
+}
+
+/// The prepare-phase pass-2 assembly's input bundle (D4/D2 rulings): the
+/// pass-1 unresolved table, the unit's name-only slot scope, the effective
+/// binding chain and the per-deploy scalars the phase forwards to
+/// [`PreludeCtx::resolve_dep`] and the error texts.
+struct Pass2Assembly<'a> {
+    unresolved: Vec<(String, String)>,
+    name_only: Option<BTreeSet<String>>,
+    effective: Vec<(String, vm::fitshc::ConstOverride)>,
+    fb_addrs: &'a [(String, Address)],
+    by: &'a str,
+    line: u32,
+    depth: u32,
+    path: &'a Path,
 }
 
 // ---------------------------------------------------------------------------
@@ -1492,6 +1548,33 @@ pub(crate) struct BackfillScope<'a> {
     pub world_forms: &'a HashMap<String, crate::teststate::WorldAddrForm>,
 }
 
+impl BackfillScope<'_> {
+    /// The priority chain's rung-1 lookup of the runtime backfill (the
+    /// borrowed twin of [`PreludeCtx::this_run_addr`]): a runtime
+    /// `test.deploy` / `.code` load earlier in this root wins, then a
+    /// prelude-bound name's address.
+    fn this_run_addr(&self, name: &str) -> Option<Address> {
+        self.runtime_deploys.get(name).copied().or_else(|| {
+            self.prelude_bound
+                .contains(name)
+                .then(|| self.names.contracts.get(name).copied())
+                .flatten()
+        })
+    }
+}
+
+/// The runtime pass-2 assembly's borrowed layer bundle: the resolution
+/// scope ([`BackfillScope`]), the deployer's fresh-counter stream (the
+/// terminal fallback), the deployer address, the `fitsh.toml [addr]`
+/// layer and the source path for the error prefixes.
+struct RuntimeBackfillCtx<'a> {
+    scope: &'a BackfillScope<'a>,
+    counters: &'a mut DeployCounters,
+    by_addr: &'a Address,
+    addr_toml: &'a BTreeMap<String, Address>,
+    path: &'a Path,
+}
+
 // ---------------------------------------------------------------------------
 // C9 wire-B (plan tasks 9/10): the file-level binding sweep + the burn
 // record sink. Every burn-law compile records (a) the chain binding names
@@ -1512,7 +1595,7 @@ thread_local! {
 
 /// Clear the sweep state (the driver calls this before preparing a file /
 /// starting a build loop).
-pub fn binding_sweep_begin() {
+pub(crate) fn binding_sweep_begin() {
     BINDING_HITS.with(|h| h.borrow_mut().clear());
     BURN_RECORDS.with(|r| r.borrow_mut().clear());
 }
@@ -1533,7 +1616,7 @@ pub(crate) fn binding_hits_fold(scratch: &BTreeSet<String>) {
 }
 
 /// The unmatched chain names (the driver renders one warning per name).
-pub fn binding_sweep_report(chain_names: &[String]) -> Vec<String> {
+pub(crate) fn binding_sweep_report(chain_names: &[String]) -> Vec<String> {
     BINDING_HITS.with(|h| {
         let hits = h.borrow();
         chain_names
@@ -1550,7 +1633,7 @@ pub(crate) fn burn_record_sink(record: crate::burn_wire::BurnRecord) {
 }
 
 /// Drain the accumulated burn records (the lock header / report face).
-pub fn burn_records_drain() -> Vec<crate::burn_wire::BurnRecord> {
+pub(crate) fn burn_records_drain() -> Vec<crate::burn_wire::BurnRecord> {
     BURN_RECORDS.with(|r| std::mem::take(&mut *r.borrow_mut()))
 }
 
@@ -1635,13 +1718,7 @@ pub(crate) fn compile_deploy_source(
                     overrides.push((name.clone(), *existing));
                     continue;
                 }
-                let this_run = scope.runtime_deploys.get(name).copied().or_else(|| {
-                    scope
-                        .prelude_bound
-                        .contains(name)
-                        .then(|| scope.names.contracts.get(name).copied())
-                        .flatten()
-                });
+                let this_run = scope.this_run_addr(name);
                 if value_bound.contains(name) {
                     // D2: the value road already binds this slot. Only an
                     // address-specific layer may outrank it; never draw a
@@ -1721,83 +1798,23 @@ pub(crate) fn compile_deploy_source(
         .map_err(|e| with_prefix(&path.display().to_string(), e))?;
     // WP3 F3.5 (C-12): the runtime `test.deploy` payload follows the run's
     // flavor — debug artifact under `--debug`, release artifact otherwise.
-    let (tests1, out1) = if debug_mode {
-        (&tc1.tests_debug, &tc1.debug.0)
-    } else {
-        (&tc1.tests_release, &tc1.release.0)
-    };
+    let (tests1, out1, bs1) = flavor_material(&tc1, debug_mode);
     let unresolved = tests1.unresolved_addrs.clone();
-    // D4 ruling: this unit owns only its own name-only address slots.
-    // D2 ruling: value-road Address values bind their slot below any
-    // address-specific layer; they seed the pass-2 table so the fallback
-    // never re-simulates a placeholder for a value-bound name.
-    let bs1 = if debug_mode {
-        &tc1.burn_debug
-    } else {
-        &tc1.burn_release
-    };
     let name_only = unit_name_only_slots(bs1, tests1, contract);
-    let in_unit = |n: &str| match &name_only {
-        Some(set) => set.contains(n),
-        None => true,
-    };
-    let unit_unresolved: Vec<(String, String)> =
-        unresolved.into_iter().filter(|(_, n)| in_unit(n)).collect();
-    let value_bound: BTreeSet<String> = effective
-        .iter()
-        .filter(|(n, v)| in_unit(n) && matches!(v, vm::fitshc::ConstOverride::Address(_)))
-        .map(|(n, _)| n.clone())
-        .collect();
-    // C9 wire-C: the fallback's recorded/brace address-slot bindings exempt
-    // their names from the chain resolution (a brace-bound slot never draws
-    // a fresh-counter address) and stay the top layer of the pass-2 table.
-    let mut overrides: Vec<(String, Address)> = Vec::new();
-    // 1) value road (lowest): `[const]`/state/`--const` Address values.
-    for (n, v) in &effective {
-        if let vm::fitshc::ConstOverride::Address(a) = v
-            && in_unit(n)
-        {
-            overrides.push((n.clone(), *a));
-        }
-    }
-    // 2) address-specific resolution (this-run > CLI --addr > state anchor >
-    // [addr]); a value-bound name takes only an address-specific hit, never
-    // a fresh-counter address.
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    for (_kind, name) in unit_unresolved {
-        if fb_addrs.iter().any(|(n, _)| n == &name) || !seen.insert(name.clone()) {
-            continue;
-        }
-        let this_run = scope.runtime_deploys.get(&name).copied().or_else(|| {
-            scope
-                .prelude_bound
-                .contains(&name)
-                .then(|| scope.names.contracts.get(&name).copied())
-                .flatten()
-        });
-        let resolved = resolve_addr_chain(
-            &name,
-            this_run,
-            scope.addr_cli,
-            scope.world_forms,
-            &toml.addr,
-            "",
-        )
-        .map_err(|e| with_prefix(&path.display().to_string(), e))?;
-        if value_bound.contains(&name) {
-            if let Some(addr) = resolved {
-                overrides.push((name, addr));
-            }
-            continue; // no address-specific layer: the value-road seed stays
-        }
-        let addr = match resolved {
-            Some(a) => a,
-            None => counters.next_deploy_addr(by_addr),
-        };
-        overrides.push((name, addr));
-    }
-    // 3) braces (highest).
-    overrides.extend(fb_addrs.iter().cloned());
+    // D4/D2 rulings: the pass-2 table assembly is the named phase below.
+    let overrides = assemble_runtime_pass2_overrides(
+        unresolved,
+        name_only,
+        &effective,
+        &fb_addrs,
+        RuntimeBackfillCtx {
+            scope,
+            counters,
+            by_addr,
+            addr_toml: &toml.addr,
+            path,
+        },
+    )?;
     if overrides.is_empty() {
         let sto = pick_contract(tests1, out1, contract, path, 0)?;
         if let Some(mut record) = fallback {
@@ -1820,6 +1837,85 @@ pub(crate) fn compile_deploy_source(
         burn_record_sink(record);
     }
     Ok(sto)
+}
+
+/// D4 ruling: this unit owns only its own name-only address slots.
+/// D2 ruling: value-road Address values bind their slot below any
+/// address-specific layer; they seed the pass-2 table so the fallback
+/// never re-simulates a placeholder for a value-bound name. The assembled
+/// table, low → high: (1) the value road (`[const]`/state/`--const`
+/// Address values), (2) address-specific resolution (this-run > CLI
+/// `--addr` > state anchor > `[addr]`; a value-bound name takes only an
+/// address-specific hit, never a fresh-counter address — the terminal
+/// fallback draws from `counters`), (3) the fallback's recorded/brace
+/// bindings (a brace-bound slot never draws a fresh-counter address).
+fn assemble_runtime_pass2_overrides(
+    unresolved: Vec<(String, String)>,
+    name_only: Option<BTreeSet<String>>,
+    effective: &[(String, vm::fitshc::ConstOverride)],
+    fb_addrs: &[(String, Address)],
+    ctx: RuntimeBackfillCtx<'_>,
+) -> Result<Vec<(String, Address)>, String> {
+    let RuntimeBackfillCtx {
+        scope,
+        counters,
+        by_addr,
+        addr_toml,
+        path,
+    } = ctx;
+    let in_unit = |n: &str| match &name_only {
+        Some(set) => set.contains(n),
+        None => true,
+    };
+    let unit_unresolved: Vec<(String, String)> =
+        unresolved.into_iter().filter(|(_, n)| in_unit(n)).collect();
+    let value_bound: BTreeSet<String> = effective
+        .iter()
+        .filter(|(n, v)| in_unit(n) && matches!(v, vm::fitshc::ConstOverride::Address(_)))
+        .map(|(n, _)| n.clone())
+        .collect();
+    let mut overrides: Vec<(String, Address)> = Vec::new();
+    // 1) value road (lowest): `[const]`/state/`--const` Address values.
+    for (n, v) in effective {
+        if let vm::fitshc::ConstOverride::Address(a) = v
+            && in_unit(n)
+        {
+            overrides.push((n.clone(), *a));
+        }
+    }
+    // 2) address-specific resolution (this-run > CLI --addr > state anchor >
+    // [addr]); a value-bound name takes only an address-specific hit, never
+    // a fresh-counter address.
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (_kind, name) in unit_unresolved {
+        if fb_addrs.iter().any(|(n, _)| n == &name) || !seen.insert(name.clone()) {
+            continue;
+        }
+        let this_run = scope.this_run_addr(&name);
+        let resolved = resolve_addr_chain(
+            &name,
+            this_run,
+            scope.addr_cli,
+            scope.world_forms,
+            addr_toml,
+            "",
+        )
+        .map_err(|e| with_prefix(&path.display().to_string(), e))?;
+        if value_bound.contains(&name) {
+            if let Some(addr) = resolved {
+                overrides.push((name, addr));
+            }
+            continue; // no address-specific layer: the value-road seed stays
+        }
+        let addr = match resolved {
+            Some(a) => a,
+            None => counters.next_deploy_addr(by_addr),
+        };
+        overrides.push((name, addr));
+    }
+    // 3) braces (highest).
+    overrides.extend(fb_addrs.iter().cloned());
+    Ok(overrides)
 }
 
 /// The shared burn-law flow (C9 wire-B/C): the template compiles ONCE (the
@@ -1860,11 +1956,7 @@ fn burn_law_flow(
             with_prefix(&path.display().to_string(), e)
         )
     })?;
-    let (tests1, out1, burn1) = if debug_mode {
-        (&tc1.tests_debug, &tc1.debug.0, &tc1.burn_debug)
-    } else {
-        (&tc1.tests_release, &tc1.release.0, &tc1.burn_release)
-    };
+    let (tests1, out1, burn1) = flavor_material(&tc1, debug_mode);
     // C9 wire-C (plan task 11): the template keeps PLACEHOLDER addresses for
     // its bare names; the resolved table burns in below (one compile, no
     // pass-2 on the burned path). The braces classify FIRST (a bound name is
@@ -2184,7 +2276,7 @@ pub fn with_prefix(prefix: &str, msg: impl Into<String>) -> String {
 
 /// REFACTOR-LIST entry 5.2 (WP-R35): a bare name that resolves nowhere while
 /// the world layer (state.json `names`) carries it is a BLIND USE — the
-/// natural resolution-order miss (`not find: <name>`) is post-processed
+/// natural resolution-order miss (`not found: <name>`) is post-processed
 /// into the spec's teaching text. The one permitted diagnostic of this
 /// kind (an explicitly permitted diagnostic, not a §0.1 role-mismatch check):
 /// the three-segment
@@ -2198,7 +2290,7 @@ pub(super) fn blind_use_hint(
     err: String,
     world_names: &[crate::teststate::WorldAddrEntry],
 ) -> String {
-    const NEEDLE: &str = "not find: ";
+    const NEEDLE: &str = "not found: ";
     let Some(pos) = err.find(NEEDLE) else {
         return err;
     };
@@ -2211,7 +2303,7 @@ pub(super) fn blind_use_hint(
         return err;
     }
     format!(
-        "{}not find: {name} — world layer (state.json names) has identity \
+        "{}not found: {name} — world layer (state.json names) has identity \
          '{name}'; import it with 'account {name}' or declare it locally",
         &err[..pos]
     )
@@ -2227,7 +2319,8 @@ mod b2_deploy_order_tests {
     use super::*;
 
     fn tmp(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("fitshc-b2-deploy-{tag}"));
+        let dir =
+            std::env::temp_dir().join(format!("fitshc-b2-deploy-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

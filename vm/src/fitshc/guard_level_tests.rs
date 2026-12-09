@@ -19,40 +19,11 @@
 
 use std::sync::Arc;
 
+use super::tests_common::function_code_at;
 use crate::lang::syntax::GuardLevel;
 use crate::machine::test_ctx::TestCtx;
 use crate::rt::{Bytecode, CodeType, decode_bytecode};
 use crate::value::Value;
-
-fn contract_at_level(src: &str, level: GuardLevel) -> crate::contract::Contract {
-    let fc = crate::fitshc::compile_with_rv64im_flavor_at_opts(
-        None,
-        src,
-        &[],
-        &[],
-        &[],
-        false,
-        &[],
-        false,
-        level,
-        false,
-        &[],
-    )
-    .unwrap_or_else(|e| panic!("expected compile ok at {level:?}: {e}"));
-    let (contract, ..) = fc.release;
-    contract
-}
-
-fn function_code_at(src: &str, name: &str, level: GuardLevel) -> Vec<u8> {
-    let mut contract = contract_at_level(src, level);
-    let sto = contract.into_sto();
-    let func = sto
-        .userfuncs
-        .iter()
-        .find(|f| f.sign.0 == crate::rt::calc_func_sign(name))
-        .unwrap_or_else(|| panic!("compiled function {name} at {level:?}"));
-    func.code_stuff.data.to_vec()
-}
 
 /// Same-source byte matrix: returns the four levels' compiled bytes.
 fn four_levels(src: &str, name: &str) -> [Vec<u8>; 4] {

@@ -59,7 +59,8 @@ impl Rng {
 // ---------------------------------------------------------------------------
 
 fn scratch_dir(tag: &str) -> PathBuf {
-    let raw = std::env::temp_dir().join(format!("fitshc-include-props-{tag}"));
+    let raw =
+        std::env::temp_dir().join(format!("fitshc-include-props-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&raw);
     std::fs::create_dir_all(&raw).unwrap();
     lexical_norm(&raw)

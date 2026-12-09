@@ -1342,45 +1342,28 @@ pub(crate) fn compile_fitsh_tests_cached(
     Ok(compiled)
 }
 
-pub fn run_test_file(entry: &Path, opts: TestRtOptions) -> FileReport {
-    // F8.2: wall-clock timing — per root and whole file (the plain `finished
-    // in` line, the JUnit suite time).
-    let run_start = std::time::Instant::now();
+/// One file-run's preparation phase: the state.json read, the flavor-scoped
+/// file prepare, the selector resolution and the lint surface. `Err` = the
+/// file-level error text for the report.
+struct PreparedRun {
+    /// The entry file as given (the report's `file` field).
+    file: String,
+    prepared: testrt_front::PreparedFile,
+    /// `Some(bases)` = selector-scoped run (the `section::root` ids).
+    selected_bases: Option<std::collections::BTreeSet<String>>,
+}
+
+fn prepare_run(entry: &Path, opts: &TestRtOptions) -> Result<PreparedRun, String> {
     let file = entry.display().to_string();
-    // The flavor-scoped lock path is known before any run work, so early
-    // failures still report where the lock would live.
-    let lock_path = {
-        let mut name = entry.file_name().unwrap_or_default().to_os_string();
-        if opts.debug_mode {
-            name.push(".lock");
-        } else {
-            name.push(".release.lock");
-        }
-        entry.with_file_name(name)
-    };
-    // BUILD-TEST-PLAN T1: a preparation failure is a file-level error in the
-    // report (never a silent skip — the caller renders it and fails the run).
-    let failed = |error: String| FileReport {
-        file: file.clone(),
-        roots: Vec::new(),
-        passed: 0,
-        failed: 0,
-        lock_mismatches: Vec::new(),
-        error: Some(error),
-        lock_path: lock_path.clone(),
-        lock_written: false,
-        not_blessed: 0,
-        elapsed_ms: run_start.elapsed().as_millis(),
-    };
     let state_text = match &opts.state {
         Some(p) => match std::fs::read_to_string(p) {
             Ok(text) => text,
-            Err(e) => return failed(format!("reading {}: {e}", p.display())),
+            Err(e) => return Err(format!("reading {}: {e}", p.display())),
         },
         None => "{}".to_string(),
     };
     // C9 wire-B (plan task 9): the unmatched-binding sweep brackets the file
-    // (begin clears; report runs after the roots, below).
+    // (begin clears; report runs after the roots, in `run_test_file`).
     testrt_front::binding_sweep_begin();
     // WP3 F3.5 (C-12): the run's flavor follows --debug — deployed contracts
     // carry the debug artifact (debug function halves) there.
@@ -1392,12 +1375,12 @@ pub fn run_test_file(entry: &Path, opts: TestRtOptions) -> FileReport {
         opts.require_as_assert,
         // CHANGES C4 / C7: the run's guard level — the entry file, every
         // deployed source and the runtime deploys compile at it; the lock
-        // header below pins the same value.
+        // header pins the same value.
         opts.guard_level,
         &opts.cli,
     ) {
         Ok(p) => p,
-        Err(e) => return failed(e),
+        Err(e) => return Err(e),
     };
 
     // WP3 F3.1: selectors name `section::root` pairs. Unknown roots are an
@@ -1405,7 +1388,7 @@ pub fn run_test_file(entry: &Path, opts: TestRtOptions) -> FileReport {
     // on its own fork, the new-track per-root world law).
     let selection = match parse_selectors(&opts.selectors) {
         Ok(s) => s,
-        Err(e) => return failed(e),
+        Err(e) => return Err(e),
     };
     let selected_bases: Option<std::collections::BTreeSet<String>> = if selection.is_empty() {
         None
@@ -1420,7 +1403,7 @@ pub fn run_test_file(entry: &Path, opts: TestRtOptions) -> FileReport {
             let id = format!("{s}::{n}");
             if !known.contains(&id) {
                 let all: Vec<&String> = known.iter().collect();
-                return failed(format!(
+                return Err(format!(
                     "selector '{id}': no such root in this file (available: {})",
                     all.iter()
                         .map(|r| r.as_str())
@@ -1430,12 +1413,6 @@ pub fn run_test_file(entry: &Path, opts: TestRtOptions) -> FileReport {
             }
         }
         Some(selection.iter().map(|(s, n)| format!("{s}::{n}")).collect())
-    };
-    let root_selected = |sec_name: &str, root_name: &str| -> bool {
-        match &selected_bases {
-            None => true,
-            Some(bases) => bases.contains(&format!("{sec_name}::{root_name}")),
-        }
     };
 
     // Lint surface: cross-old-step splice reports (never gate).
@@ -1448,17 +1425,36 @@ pub fn run_test_file(entry: &Path, opts: TestRtOptions) -> FileReport {
         }
     }
 
+    Ok(PreparedRun {
+        file,
+        prepared,
+        selected_bases,
+    })
+}
+
+/// The per-section execution phase: for every section with selected roots —
+/// build the section's base executor at the T2 height base, execute the
+/// ordered prelude, then run each selected root on its own fork. Returns
+/// the per-root outcomes parallel to their wall-clock timings. `Err` = a
+/// file-level failure (base build / prelude execution).
+fn run_sections(
+    run: &PreparedRun,
+    opts: &TestRtOptions,
+) -> Result<(Vec<TestOutcome>, Vec<u128>), String> {
     let mut all_outcomes: Vec<TestOutcome> = Vec::new();
     // F8.2: per-root elapsed milliseconds, parallel to `all_outcomes`.
     let mut all_timings_ms: Vec<u128> = Vec::new();
 
-    for sec in prepared.sections.iter() {
+    for sec in run.prepared.sections.iter() {
         // WP3 F3.1: restrict the section to the selected roots; a section
         // with no selection runs nothing (its prelude never executes).
         let roots_to_run: Vec<&testrt_front::PreparedRoot> = sec
             .roots
             .iter()
-            .filter(|r| root_selected(&sec.section, &r.name))
+            .filter(|r| match &run.selected_bases {
+                None => true,
+                Some(bases) => bases.contains(&format!("{}::{}", sec.section, r.name)),
+            })
             .collect();
         if roots_to_run.is_empty() {
             continue;
@@ -1481,7 +1477,7 @@ pub fn run_test_file(entry: &Path, opts: TestRtOptions) -> FileReport {
         // (monotonic heights, no fork rewind) and `test.height()` starts at
         // H−1. H < k+1 gives B = 0 (no state.json is the same shape with
         // H = 0). The lock header's `height` stays H.
-        let state_height = prepared.state.height;
+        let state_height = run.prepared.state.height;
         // IA-TESTRT-02: the fold and `k + 1` stay saturating (arithmetic
         // backstop; a huge k would overflow the `k + 1` add in debug).
         let k = sec
@@ -1490,229 +1486,377 @@ pub fn run_test_file(entry: &Path, opts: TestRtOptions) -> FileReport {
             .fold(0u64, |acc, d| acc.saturating_add(d.code.is_none() as u64));
         let base_height = state_height.saturating_sub(k.saturating_add(1));
         let mut exec = match SimExec::from_state_json_at(
-            Some(&prepared.state_text),
+            Some(&run.prepared.state_text),
             &sec.state_names,
             base_height,
         ) {
             Ok(e) => e,
-            Err(e) => return failed(e),
+            Err(e) => return Err(e),
         };
         if opts.debug_mode {
             exec.set_debug_logs(true);
         }
-        let mut ts = prepared.base_timestamp;
+        let mut ts = run.prepared.base_timestamp;
         {
             if let Err(e) = testrt_front::execute_prelude(
                 &mut exec,
                 &sec.prelude_steps,
                 &sec.names,
-                &prepared.fee,
+                &run.prepared.fee,
                 &mut ts,
                 false,
             ) {
-                return failed(format!("{file}: {e}"));
+                return Err(format!("{}: {e}", run.file));
             }
         }
 
-        // REFACTOR-LIST §3.5: default `by` = the three-level fallback's
-        // terminal value (first in-section key-carrying binding → world
-        // layer's first passphrase entry → caller).
-        let default_by = sec.default_by.clone();
-
         for root in roots_to_run {
-            let fork = exec.fork();
-            // The lib table of this unit (plan §domain-table): slot 0 is the
-            // addrlist dummy; the injected `test` (254) / `main` (255)
-            // slots answer through the host redirect BEFORE any lib_table
-            // lookup, so they carry no entry here — the injected slots
-            // never enter an addr table (a call to any other slot is the
-            // VM's deterministic `CallLibIdxOverflow`, never an OOB read).
-            let lib_table = vec![Address::default(); 1];
-            debug_assert!(
-                root.libs.iter().all(|(name, slot)| matches!(
-                    (name.as_str(), *slot),
-                    ("__main__", 0) | ("test", TEST_LIB_SLOT) | ("main", MAIN_LIB_SLOT)
-                )),
-                "root lib projection carries only the dummy + the injected pair: {:?}",
-                root.libs
-            );
-            let host = TestRtHost::new(
-                fork,
-                &sec.names,
-                sec,
-                lib_table,
-                // BTP T3: every root seeds a fresh stream from the
-                // post-prelude counters (fork isolation — root addresses
-                // identical alone or in a full pass).
-                sec.deploy_nonces.clone(),
-                default_by.clone(),
-                prepared.fee.clone(),
-                DEFAULT_BASE_TIMESTAMP,
-                opts.guards.clone(),
-                opts.debug_mode,
-                opts.verbose,
-                format!("{}::{}", sec.section, root.name),
-                file.clone(),
-            );
-            let mut host = match host {
-                Ok(h) => h,
-                Err(e) => return failed(crate::testrt_front::with_prefix(&file, e)),
-            };
-            // BUILD-TEST-PLAN T1: under `--json` the live surface (test.log,
-            // print, root logs, `[ext]`) writes to stderr.
-            host.set_json_out(opts.json);
-            let codes = Arc::from(root.codes.clone());
-            let root_start = std::time::Instant::now();
-            let outcome_res = run_root(&mut host, codes);
-            let root_ms = root_start.elapsed().as_millis();
-            // O3 (B6/§2.4): the consuming read of the root VM's observation,
-            // right after the root entry returned and before the host is
-            // dismantled (§4.6: once; a successful root's read is skipped —
-            // its stale record dies with the VM). O3 proves the path; O4
-            // renders the failure report's call path from it. The lock text
-            // below stays the raw error (plan §8).
-            let root_exit_obs = if outcome_res.is_err() {
-                host.take_root_exit_obs()
-            } else {
-                None
-            };
-            // FnTrace-fs: build the sourcemap + code_id two-tier index once only when the root fails,
-            // reused by the root-failure report, related failed-receipt call chains, and the buffered `[testrt] reverted:` hint;
-            // passing roots pay zero extra cost.
-            let (fn_names, failed_reverted_notes) = if outcome_res.is_err() {
-                let reverted_notes = host.drain_reverted_note_records();
-                let mut obs_refs: Vec<&vm::diag::ExitObservation> = Vec::new();
-                if let Some(obs) = &root_exit_obs {
-                    obs_refs.push(obs);
-                }
-                for note in &reverted_notes {
-                    if let Some(obs) = &note.obs {
-                        obs_refs.push(obs);
-                    }
-                }
-                for rec in &host.receipt_history {
-                    if let Some(obs) = &rec.obs {
-                        obs_refs.push(obs);
-                    }
-                }
-                let index = if obs_refs.is_empty() {
-                    FnNameIndex::default()
-                } else {
-                    build_fn_name_index(
-                        sec,
-                        &root.file,
-                        &host.runtime_sources,
-                        &obs_refs,
-                        &|addr| {
-                            vm::ContractAddress::from_addr(*addr)
-                                .ok()
-                                .and_then(|c| host.chain.chain.contract_sto(&c).ok().flatten())
-                        },
-                    )
-                };
-                (index, reverted_notes)
-            } else {
-                host.drain_reverted_note_records();
-                (FnNameIndex::default(), Vec::new())
-            };
-            // WP3 F3.6: the root's buffered `[testrt] reverted:` notes flush
-            // to stderr only when the root failed; a green run's negative
-            // tests keep their receipt noise silent. `--verbose` prints live.
-            if !opts.verbose && outcome_res.is_err() {
-                for note in &failed_reverted_notes {
-                    eprintln!(
-                        "{}",
-                        render_reverted_note(note, &sec.render_names, &fn_names)
-                    );
-                }
-            }
-            let mut entries = host.segments;
-            // Settings-only test: one entry recording the settings (the old
-            // settings-only-test law).
-            if entries.is_empty() {
-                if host.pending_settings.is_empty() && host.pending_advance_changes.is_empty() {
-                    // A root that produced no segments and no settings ran
-                    // only orchestration logic — still one ok entry, the
-                    // old empty-test shape.
-                }
-                let mut entry = LockEntry::new(host.test_id.clone());
-                for line in &host.pending_settings {
-                    entry.push(line.clone());
-                }
-                // WP2 F2.10: advance-only roots fold their advance changes
-                // into the settings-only entry too — the same absorption the
-                // first segment gets in `push_segment` (a root whose only
-                // statement is `test.advance(..)` used to lose the advance
-                // reward/author changes and its entry showed nothing).
-                let render_names = &sec.render_names;
-                for change in std::mem::take(&mut host.pending_advance_changes) {
-                    record_change_merged(&change, &mut entry, render_names);
-                }
-                entries.push(entry);
-            }
-            // #N law (§3.4.7 / old runner: ≥2 segments → #N, else plain id):
-            // re-key after the run knows its segment count.
-            if entries.len() >= 2 {
-                for (idx, entry) in entries.iter_mut().enumerate() {
-                    entry.id = format!("{}#{}", entry.id, idx + 1);
-                }
-            }
-            let outcome = match outcome_res {
-                Ok(()) => {
-                    for entry in entries.iter_mut() {
-                        entry.result_ok();
-                    }
-                    TestOutcome {
-                        id: format!("{}::{}", sec.section, root.name),
-                        ok: true,
-                        failure: None,
-                        entries,
-                    }
-                }
-                Err(err) => {
-                    // require fault = failure; keep the raw text in the lock
-                    // entry, rewrite for the report (old pinned semantics).
-                    // O4 (spec §2.5/§2.7) + FnTrace-fs (D13): assert location stays
-                    // structure-first and verbatim, then the root call path is appended; if this root has a
-                    // failed-tx receipt with exit_obs (e.g. a tx in a positive test unexpectedly reverts, causing the assertion
-                    // to fail), append the full call path of the most recent failed receipt. The lock's
-                    // `result = ` and `revert = ` keep their original text; call paths never enter the lock.
-                    let raw = err.clone();
-                    let last_failed_receipt = host
-                        .receipt_history
-                        .iter()
-                        .rev()
-                        .find(|rec| rec.obs.is_some());
-                    let report = render_root_failure_report(
-                        &raw,
-                        &root.assert_lines,
-                        &root.file,
-                        root_exit_obs.as_ref(),
-                        last_failed_receipt,
-                        &sec.render_names,
-                        &fn_names,
-                    );
-                    if let Some(entry) = entries.last_mut() {
-                        entry.result_err(&raw);
-                    }
-                    TestOutcome {
-                        id: format!("{}::{}", sec.section, root.name),
-                        ok: false,
-                        failure: Some(report),
-                        entries,
-                    }
-                }
+            let (outcome, root_ms) = match run_one_root(run, sec, root, &exec, opts) {
+                Ok(x) => x,
+                Err(e) => return Err(e),
             };
             all_outcomes.push(outcome);
             all_timings_ms.push(root_ms);
         }
     }
 
+    Ok((all_outcomes, all_timings_ms))
+}
+
+/// One selected root, end to end (the inner loop of [`run_sections`]):
+/// fork the section executor, construct the root's [`TestRtHost`], run the
+/// orchestration body, assemble the lock entries (settings-only absorption,
+/// the `#N` law) and the report outcome. Returns the outcome paired with
+/// its wall-clock milliseconds. `Err` = a file-level failure (host
+/// construction).
+fn run_one_root(
+    run: &PreparedRun,
+    sec: &testrt_front::PreparedSection,
+    root: &testrt_front::PreparedRoot,
+    exec: &SimExec,
+    opts: &TestRtOptions,
+) -> Result<(TestOutcome, u128), String> {
+    let file = &run.file;
+    let fork = exec.fork();
+    // The lib table of this unit (plan §domain-table): slot 0 is the
+    // addrlist dummy; the injected `test` (254) / `main` (255)
+    // slots answer through the host redirect BEFORE any lib_table
+    // lookup, so they carry no entry here — the injected slots
+    // never enter an addr table (a call to any other slot is the
+    // VM's deterministic `CallLibIdxOverflow`, never an OOB read).
+    let lib_table = vec![Address::default(); 1];
+    debug_assert!(
+        root.libs.iter().all(|(name, slot)| matches!(
+            (name.as_str(), *slot),
+            ("__main__", 0) | ("test", TEST_LIB_SLOT) | ("main", MAIN_LIB_SLOT)
+        )),
+        "root lib projection carries only the dummy + the injected pair: {:?}",
+        root.libs
+    );
+    let host = TestRtHost::new(
+        fork,
+        &sec.names,
+        sec,
+        lib_table,
+        // BTP T3: every root seeds a fresh stream from the
+        // post-prelude counters (fork isolation — root addresses
+        // identical alone or in a full pass).
+        sec.deploy_nonces.clone(),
+        // REFACTOR-LIST §3.5: default `by` = the three-level fallback's
+        // terminal value (first in-section key-carrying binding → world
+        // layer's first passphrase entry → caller).
+        sec.default_by.clone(),
+        run.prepared.fee.clone(),
+        DEFAULT_BASE_TIMESTAMP,
+        opts.guards.clone(),
+        opts.debug_mode,
+        opts.verbose,
+        format!("{}::{}", sec.section, root.name),
+        file.clone(),
+    );
+    let mut host = match host {
+        Ok(h) => h,
+        Err(e) => return Err(crate::testrt_front::with_prefix(file, e)),
+    };
+    // BUILD-TEST-PLAN T1: under `--json` the live surface (test.log,
+    // print, root logs, `[ext]`) writes to stderr.
+    host.set_json_out(opts.json);
+    let codes = Arc::from(root.codes.clone());
+    let root_start = std::time::Instant::now();
+    let outcome_res = run_root(&mut host, codes);
+    let root_ms = root_start.elapsed().as_millis();
+    // O3 (B6/§2.4): the consuming read of the root VM's observation,
+    // right after the root entry returned and before the host is
+    // dismantled (§4.6: once; a successful root's read is skipped —
+    // its stale record dies with the VM). O3 proves the path; O4
+    // renders the failure report's call path from it. The lock text
+    // below stays the raw error (plan §8).
+    let root_exit_obs = if outcome_res.is_err() {
+        host.take_root_exit_obs()
+    } else {
+        None
+    };
+    // FnTrace-fs: build the sourcemap + code_id two-tier index once only when the root fails,
+    // reused by the root-failure report, related failed-receipt call chains, and the buffered `[testrt] reverted:` hint;
+    // passing roots pay zero extra cost.
+    let (fn_names, failed_reverted_notes) = if outcome_res.is_err() {
+        let reverted_notes = host.drain_reverted_note_records();
+        let mut obs_refs: Vec<&vm::diag::ExitObservation> = Vec::new();
+        if let Some(obs) = &root_exit_obs {
+            obs_refs.push(obs);
+        }
+        for note in &reverted_notes {
+            if let Some(obs) = &note.obs {
+                obs_refs.push(obs);
+            }
+        }
+        for rec in &host.receipt_history {
+            if let Some(obs) = &rec.obs {
+                obs_refs.push(obs);
+            }
+        }
+        let index = if obs_refs.is_empty() {
+            FnNameIndex::default()
+        } else {
+            build_fn_name_index(sec, &root.file, &host.runtime_sources, &obs_refs, &|addr| {
+                vm::ContractAddress::from_addr(*addr)
+                    .ok()
+                    .and_then(|c| host.chain.chain.contract_sto(&c).ok().flatten())
+            })
+        };
+        (index, reverted_notes)
+    } else {
+        host.drain_reverted_note_records();
+        (FnNameIndex::default(), Vec::new())
+    };
+    // WP3 F3.6: the root's buffered `[testrt] reverted:` notes flush
+    // to stderr only when the root failed; a green run's negative
+    // tests keep their receipt noise silent. `--verbose` prints live.
+    if !opts.verbose && outcome_res.is_err() {
+        for note in &failed_reverted_notes {
+            eprintln!(
+                "{}",
+                render_reverted_note(note, &sec.render_names, &fn_names)
+            );
+        }
+    }
+    let mut entries = host.segments;
+    // Settings-only test: one entry recording the settings (the old
+    // settings-only-test law).
+    if entries.is_empty() {
+        if host.pending_settings.is_empty() && host.pending_advance_changes.is_empty() {
+            // A root that produced no segments and no settings ran
+            // only orchestration logic — still one ok entry, the
+            // old empty-test shape.
+        }
+        let mut entry = LockEntry::new(host.test_id.clone());
+        for line in &host.pending_settings {
+            entry.push(line.clone());
+        }
+        // WP2 F2.10: advance-only roots fold their advance changes
+        // into the settings-only entry too — the same absorption the
+        // first segment gets in `push_segment` (a root whose only
+        // statement is `test.advance(..)` used to lose the advance
+        // reward/author changes and its entry showed nothing).
+        let render_names = &sec.render_names;
+        for change in std::mem::take(&mut host.pending_advance_changes) {
+            record_change_merged(&change, &mut entry, render_names);
+        }
+        entries.push(entry);
+    }
+    // #N law (§3.4.7 / old runner: ≥2 segments → #N, else plain id):
+    // re-key after the run knows its segment count.
+    if entries.len() >= 2 {
+        for (idx, entry) in entries.iter_mut().enumerate() {
+            entry.id = format!("{}#{}", entry.id, idx + 1);
+        }
+    }
+    let outcome = match outcome_res {
+        Ok(()) => {
+            for entry in entries.iter_mut() {
+                entry.result_ok();
+            }
+            TestOutcome {
+                id: format!("{}::{}", sec.section, root.name),
+                ok: true,
+                failure: None,
+                entries,
+            }
+        }
+        Err(err) => {
+            // require fault = failure; keep the raw text in the lock
+            // entry, rewrite for the report (old pinned semantics).
+            // O4 (spec §2.5/§2.7) + FnTrace-fs (D13): assert location stays
+            // structure-first and verbatim, then the root call path is appended; if this root has a
+            // failed-tx receipt with exit_obs (e.g. a tx in a positive test unexpectedly reverts, causing the assertion
+            // to fail), append the full call path of the most recent failed receipt. The lock's
+            // `result = ` and `revert = ` keep their original text; call paths never enter the lock.
+            let raw = err.clone();
+            let last_failed_receipt = host
+                .receipt_history
+                .iter()
+                .rev()
+                .find(|rec| rec.obs.is_some());
+            let report = render_root_failure_report(
+                &raw,
+                &root.assert_lines,
+                &root.file,
+                root_exit_obs.as_ref(),
+                last_failed_receipt,
+                &sec.render_names,
+                &fn_names,
+            );
+            if let Some(entry) = entries.last_mut() {
+                entry.result_err(&raw);
+            }
+            TestOutcome {
+                id: format!("{}::{}", sec.section, root.name),
+                ok: false,
+                failure: Some(report),
+                entries,
+            }
+        }
+    };
+    Ok((outcome, root_ms))
+}
+
+/// The lock phase: `--bless` writes the merged lock (a failed root never
+/// blesses; `--prune` drops the withheld old entries), otherwise the run
+/// compares against the flavor-scoped lock file (a selection compares only
+/// the selected entries). Returns the mismatch detail lines and whether the
+/// lock file was written. `Err` = a lock read/write/parse problem: the
+/// comparison (or the bless write) never happened.
+fn compare_or_bless_lock(
+    current: &LockFile,
+    lock_path: &Path,
+    opts: &TestRtOptions,
+    selected_bases: Option<&std::collections::BTreeSet<String>>,
+    failed_bases: &std::collections::BTreeSet<String>,
+) -> Result<(Vec<String>, bool), String> {
+    let mut problems = Vec::new();
+    let mut lock_written = false;
+    let lock_outcome = if opts.bless {
+        // WP3 F3.3 (generalized by T7): the merged bless — unselected old
+        // entries survive byte for byte, a failed root never blesses (its
+        // old entry is kept unless `--prune` drops it), everything that ran
+        // and passed comes from this run. No selection = the full run
+        // sweeps the old bases the run re-ran (the whole-write law, now
+        // minus the failed bases).
+        let text = match std::fs::read_to_string(lock_path) {
+            Ok(old_text) => match LockFile::parse(&old_text) {
+                Ok(old) => Ok(crate::lockfile::merge_selected(
+                    current,
+                    &old,
+                    selected_bases,
+                    failed_bases,
+                    opts.prune,
+                )
+                .render()),
+                // A corrupt old lock now fails the whole bless in every
+                // shape (T7 must read the old lock to keep failed entries;
+                // consistent with the selector-scoped law that always
+                // parsed). A green full-run bless of a corrupt lock used to
+                // silently overwrite — see docs.loc/BTP-PROGRESS/T7.md.
+                Err(e) => Err(format!("{}: {e}", lock_path.display())),
+            },
+            // No merge base: write this run's output (minus failed roots —
+            // there is no old entry to keep for them).
+            Err(_) => Ok(crate::lockfile::merge_selected(
+                current,
+                &LockFile::new(current.header.clone()),
+                selected_bases,
+                failed_bases,
+                opts.prune,
+            )
+            .render()),
+        };
+        match text {
+            Ok(text) => std::fs::write(lock_path, text)
+                .map(|_| {
+                    lock_written = true;
+                })
+                .map_err(|e| format!("write {}: {e}", lock_path.display())),
+            Err(e) => Err(e),
+        }
+    } else {
+        match std::fs::read_to_string(lock_path) {
+            Ok(text) => match LockFile::parse(&text) {
+                Ok(mut locked) => {
+                    // WP3 F3.1: a selection compares only the selected entries —
+                    // the unselected ones stay in the lock file untouched (the
+                    // old track's selector law), so they leave the compare set
+                    // entirely (no stale-entry complaints, no line checks).
+                    if let Some(bases) = selected_bases {
+                        locked
+                            .entries
+                            .retain(|e| bases.contains(entry_base_id(&e.id)));
+                    }
+                    problems = crate::lockfile::compare(current, &locked, opts.locked);
+                    Ok(())
+                }
+                Err(e) => Err(format!("{}: {e}", lock_path.display())),
+            },
+            Err(_) => {
+                problems.push(format!(
+                    "no lock file at {} — run with --bless to create it",
+                    lock_path.display()
+                ));
+                Ok(())
+            }
+        }
+    };
+    lock_outcome.map(|_| (problems, lock_written))
+}
+
+/// Run ONE prepared test file: prepare (phase 1), execute the selected
+/// roots (phase 2), compare-or-bless the flavor-scoped lock (phase 3) and
+/// assemble the [`FileReport`]. Never panics on a bad file — every failure
+/// shape lands in `FileReport::error` or a root's `failure` text, and the
+/// caller (`cmd_test`) renders the report and derives the exit code.
+pub fn run_test_file(entry: &Path, opts: TestRtOptions) -> FileReport {
+    // F8.2: wall-clock timing — per root and whole file (the plain `finished
+    // in` line, the JUnit suite time).
+    let run_start = std::time::Instant::now();
+    // The flavor-scoped lock path is known before any run work, so early
+    // failures still report where the lock would live.
+    let lock_path = {
+        let mut name = entry.file_name().unwrap_or_default().to_os_string();
+        if opts.debug_mode {
+            name.push(".lock");
+        } else {
+            name.push(".release.lock");
+        }
+        entry.with_file_name(name)
+    };
+    // BUILD-TEST-PLAN T1: a preparation failure is a file-level error in the
+    // report (never a silent skip — the caller renders it and fails the run).
+    let failed = |error: String| FileReport {
+        file: entry.display().to_string(),
+        roots: Vec::new(),
+        passed: 0,
+        failed: 0,
+        lock_mismatches: Vec::new(),
+        error: Some(error),
+        lock_path: lock_path.clone(),
+        lock_written: false,
+        not_blessed: 0,
+        elapsed_ms: run_start.elapsed().as_millis(),
+    };
+    let run = match prepare_run(entry, &opts) {
+        Ok(r) => r,
+        Err(e) => return failed(e),
+    };
+    let (all_outcomes, all_timings_ms) = match run_sections(&run, &opts) {
+        Ok(x) => x,
+        Err(e) => return failed(e),
+    };
+
     // C9 wire-B (plan task 9): the unmatched-binding sweep — every chain
     // binding name that matched no unit of this file (prepare or runtime)
     // warns once. Stderr only: the lock pins observable behavior, and a
     // zero-binding run prints nothing (zero drift for existing corpora).
-    let chain_names: Vec<String> = prepared
+    let chain_names: Vec<String> = run
+        .prepared
         .sections
         .iter()
         .flat_map(|s| s.const_overrides.iter().map(|(n, _)| n.clone()))
@@ -1735,8 +1879,8 @@ pub fn run_test_file(entry: &Path, opts: TestRtOptions) -> FileReport {
     let mut current = LockFile::new(LockHeader {
         fitshc_version: env!("CARGO_PKG_VERSION").to_string(),
         params_hash: crate::params_digest(),
-        height: prepared.state.height,
-        kernels: prepared.kernel_ids.clone(),
+        height: run.prepared.state.height,
+        kernels: run.prepared.kernel_ids.clone(),
         guard_level: opts.guard_level,
         burn: burn_lines,
     });
@@ -1773,86 +1917,19 @@ pub fn run_test_file(entry: &Path, opts: TestRtOptions) -> FileReport {
         .collect();
     let not_blessed = if opts.bless { failed_bases.len() } else { 0 };
 
-    let mut problems = Vec::new();
-    let mut lock_written = false;
-    let lock_outcome = if opts.bless {
-        // WP3 F3.3 (generalized by T7): the merged bless — unselected old
-        // entries survive byte for byte, a failed root never blesses (its
-        // old entry is kept unless `--prune` drops it), everything that ran
-        // and passed comes from this run. No selection = the full run
-        // sweeps the old bases the run re-ran (the whole-write law, now
-        // minus the failed bases).
-        let text = match std::fs::read_to_string(&lock_path) {
-            Ok(old_text) => match LockFile::parse(&old_text) {
-                Ok(old) => Ok(crate::lockfile::merge_selected(
-                    &current,
-                    &old,
-                    selected_bases.as_ref(),
-                    &failed_bases,
-                    opts.prune,
-                )
-                .render()),
-                // A corrupt old lock now fails the whole bless in every
-                // shape (T7 must read the old lock to keep failed entries;
-                // consistent with the selector-scoped law that always
-                // parsed). A green full-run bless of a corrupt lock used to
-                // silently overwrite — see docs.loc/BTP-PROGRESS/T7.md.
-                Err(e) => Err(format!("{}: {e}", lock_path.display())),
-            },
-            // No merge base: write this run's output (minus failed roots —
-            // there is no old entry to keep for them).
-            Err(_) => Ok(crate::lockfile::merge_selected(
-                &current,
-                &LockFile::new(current.header.clone()),
-                selected_bases.as_ref(),
-                &failed_bases,
-                opts.prune,
-            )
-            .render()),
-        };
-        match text {
-            Ok(text) => std::fs::write(&lock_path, text)
-                .map(|_| {
-                    lock_written = true;
-                })
-                .map_err(|e| format!("write {}: {e}", lock_path.display())),
-            Err(e) => Err(e),
-        }
-    } else {
-        match std::fs::read_to_string(&lock_path) {
-            Ok(text) => match LockFile::parse(&text) {
-                Ok(mut locked) => {
-                    // WP3 F3.1: a selection compares only the selected entries —
-                    // the unselected ones stay in the lock file untouched (the
-                    // old track's selector law), so they leave the compare set
-                    // entirely (no stale-entry complaints, no line checks).
-                    if let Some(bases) = &selected_bases {
-                        locked
-                            .entries
-                            .retain(|e| bases.contains(entry_base_id(&e.id)));
-                    }
-                    problems = crate::lockfile::compare(&current, &locked, opts.locked);
-                    Ok(())
-                }
-                Err(e) => Err(format!("{}: {e}", lock_path.display())),
-            },
-            Err(_) => {
-                problems.push(format!(
-                    "no lock file at {} — run with --bless to create it",
-                    lock_path.display()
-                ));
-                Ok(())
-            }
-        }
+    let (problems, lock_written) = match compare_or_bless_lock(
+        &current,
+        &lock_path,
+        &opts,
+        run.selected_bases.as_ref(),
+        &failed_bases,
+    ) {
+        Ok(x) => x,
+        Err(e) => return failed(e),
     };
-    // A lock read/write/parse problem is a file-level error: the comparison
-    // (or the bless write) never happened.
-    if let Err(e) = lock_outcome {
-        return failed(e);
-    }
 
     FileReport {
-        file,
+        file: run.file,
         roots: all_outcomes
             .into_iter()
             .enumerate()

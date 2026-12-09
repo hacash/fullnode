@@ -14,15 +14,14 @@
 
 #![cfg(test)]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use base::VmDiagLevel;
-use field::{Address, Amount};
+use field::Amount;
 use vm::diag::{DIAG_CODE_NONE, ExitKind, TrapKind};
 use vm::{Value, calc_func_sign};
 
-use crate::plan::DEFAULT_BASE_TIMESTAMP;
 use crate::runner::ExecChain;
 use crate::simexec::SimExec;
 use crate::testrt_front;
@@ -30,9 +29,7 @@ use crate::txbuild;
 
 use super::backend::{codegen_nodes, run_root, value_ir_nodes};
 use super::dispatch::receipt_map_items;
-use super::fault::GuardConfig;
-
-use super::*;
+use super::testharness::{direct_receipt, new_host, test_base_exec};
 
 const INNER: &str = r#"pragma fitsh 1.0.0
 
@@ -126,30 +123,14 @@ const HOOK_REQUIRE_TEXT: &str = "ActCallError(95): UserAbort(150): require faile
 const THROW_TEXT: &str = "VM return failed: \"no way\"";
 
 // ---------------------------------------------------------------------------
-// Harness (same shape as characterization_exit_receipts.rs).
+// Harness. The shared fixtures live in `super::testharness`; this file
+// keeps only its own scratch_dir / prepare_in.
 // ---------------------------------------------------------------------------
 
 fn scratch_dir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("testrt-exitobs-{name}"));
+    let d = std::env::temp_dir().join(format!("testrt-exitobs-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     d
-}
-
-fn test_base_exec(
-    state_height: u64,
-    sec: &testrt_front::PreparedSection,
-    state_text: &str,
-) -> SimExec {
-    let k = sec
-        .prelude_steps
-        .iter()
-        .fold(0u64, |acc, d| acc + (d.code.is_none() as u64));
-    SimExec::from_state_json_at(
-        Some(state_text),
-        &sec.state_names,
-        state_height.saturating_sub(k + 1),
-    )
-    .expect("base chain")
 }
 
 fn prepare_in(dir_name: &str) -> (PathBuf, testrt_front::PreparedFile, SimExec, u64) {
@@ -172,101 +153,6 @@ fn prepare_in(dir_name: &str) -> (PathBuf, testrt_front::PreparedFile, SimExec, 
     )
     .expect("prelude steps");
     (entry, prepared, exec, ts)
-}
-
-fn host_lib_table(sec: &testrt_front::PreparedSection, root: &str) -> Vec<Address> {
-    let root_p = sec
-        .roots
-        .iter()
-        .find(|r| r.name == root)
-        .unwrap_or_else(|| panic!("root '{root}' not found"));
-    debug_assert!(
-        root_p.libs.iter().all(|(n, sl)| matches!(
-            (n.as_str(), *sl),
-            ("__main__", 0)
-                | ("test", crate::testrt_front::TEST_LIB_SLOT)
-                | ("main", crate::testrt_front::MAIN_LIB_SLOT)
-        )),
-        "root lib projection carries only the dummy + the injected pair: {:?}",
-        root_p.libs
-    );
-    // plan §domain-table: slot 0 is the addrlist dummy; the injected `test` (254) /
-    // `main` (255) slots answer through the host redirect BEFORE any
-    // lib_table lookup, so they carry no table entry (injected slots never
-    // enter an addr table; any other slot is the deterministic
-    // CallLibIdxOverflow, never an OOB read).
-    vec![Address::default()]
-}
-
-fn new_host<'a>(
-    entry: &'a Path,
-    prepared: &'a testrt_front::PreparedFile,
-    exec: SimExec,
-    root: &str,
-) -> TestRtHost<'a> {
-    let sec = &prepared.sections[0];
-    let lib_table = host_lib_table(sec, root);
-    TestRtHost::new(
-        exec.fork(),
-        &sec.names,
-        sec,
-        lib_table,
-        sec.deploy_nonces.clone(),
-        sec.default_by.clone(),
-        prepared.fee.clone(),
-        DEFAULT_BASE_TIMESTAMP,
-        GuardConfig::default(),
-        false,
-        false,
-        format!("sec::{root}"),
-        entry.display().to_string(),
-    )
-    .expect("host")
-}
-
-/// Execute a maincall's codes directly through `SimExec::execute_tx` and
-/// return the `Receipt` struct (the `exit_obs` carrier face).
-fn direct_receipt(
-    prepared: &testrt_front::PreparedFile,
-    exec: &mut SimExec,
-    ts: u64,
-    name: &str,
-    arg: u64,
-) -> crate::runner::Receipt {
-    let sec = &prepared.sections[0];
-    let tmpl = &sec.maincalls[name];
-    let alice = sec.names.addr_of("alice").expect("alice addr");
-    let mut addrlist = vec![alice];
-    for addr in &tmpl.contracts {
-        if !addrlist.contains(addr) {
-            addrlist.push(*addr);
-        }
-    }
-    let codes = if tmpl.params.is_empty() {
-        tmpl.codes.clone()
-    } else {
-        let mut prologue =
-            super::backend::burn_prologue(&[Value::U64(arg)], &tmpl.params).expect("argv burn");
-        prologue.extend_from_slice(&tmpl.codes);
-        prologue
-    };
-    let tx = txbuild::build_call_tx(
-        &sec.names,
-        "alice",
-        &[],
-        17,
-        &prepared.fee,
-        &[],
-        &[],
-        &[],
-        &[],
-        &[],
-        codes,
-        addrlist,
-        ts,
-    )
-    .expect("call tx builds");
-    exec.execute_tx(tx)
 }
 
 /// A main-call tx whose codes push a NON-ZERO u64 and return: the Main
@@ -363,7 +249,7 @@ fn require_trap(trap: &vm::diag::TrapObservation, depth: u32, code: u16, n: u64)
 
 #[test]
 fn top_level_require_receipt_carries_the_exit_observation() {
-    let (entry, prepared, mut exec, ts) = prepare_in("obs_top_req");
+    let (_entry, prepared, mut exec, ts) = prepare_in("obs_top_req");
 
     let receipt = direct_receipt(&prepared, &mut exec, ts, "direct_require", 0);
     assert!(!receipt.ok, "the require must fail the receipt");
@@ -398,7 +284,7 @@ fn top_level_require_receipt_carries_the_exit_observation() {
 
 #[test]
 fn nested_require_penetrates_the_carrier_chain() {
-    let (entry, prepared, mut exec, ts) = prepare_in("obs_nested_req");
+    let (_entry, prepared, mut exec, ts) = prepare_in("obs_nested_req");
     let hooked = prepared.sections[0]
         .names
         .addr_of("Hooked")
@@ -447,7 +333,7 @@ fn nested_require_penetrates_the_carrier_chain() {
 
 #[test]
 fn throw_receipt_carries_the_throw_trap() {
-    let (entry, prepared, mut exec, ts) = prepare_in("obs_throw");
+    let (_entry, prepared, mut exec, ts) = prepare_in("obs_throw");
 
     let receipt = direct_receipt(&prepared, &mut exec, ts, "cross_throw", 0);
     assert!(!receipt.ok);
@@ -477,7 +363,7 @@ fn throw_receipt_carries_the_throw_trap() {
 
 #[test]
 fn nonzero_return_rejection_records_returned() {
-    let (entry, prepared, mut exec, ts) = prepare_in("obs_nonzero");
+    let (_entry, prepared, mut exec, ts) = prepare_in("obs_nonzero");
 
     let receipt = nonzero_return_receipt(&prepared, &mut exec, ts);
     assert!(!receipt.ok, "a non-zero return fails the transaction");
@@ -511,7 +397,7 @@ fn nonzero_return_rejection_records_returned() {
 
 #[test]
 fn precheck_failure_carries_no_observation() {
-    let (entry, prepared, mut exec, ts) = prepare_in("obs_precheck");
+    let (_entry, prepared, mut exec, ts) = prepare_in("obs_precheck");
 
     let receipt = precheck_failure_receipt(&prepared, &mut exec, ts);
     assert!(!receipt.ok);
@@ -529,7 +415,7 @@ fn precheck_failure_carries_no_observation() {
 
 #[test]
 fn successful_receipts_drop_the_record() {
-    let (entry, prepared, mut exec, ts) = prepare_in("obs_ok");
+    let (_entry, prepared, mut exec, ts) = prepare_in("obs_ok");
 
     let receipt = direct_receipt(&prepared, &mut exec, ts, "cross_ok", 0);
     assert!(receipt.ok, "the control call must succeed");

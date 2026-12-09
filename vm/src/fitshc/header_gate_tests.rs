@@ -20,58 +20,10 @@
 
 use std::collections::HashMap;
 
-use crate::fitshc::LoadedCompile;
+use super::tests_common::{compile_err_gated as compile_err, compile_switched};
 use crate::fitshc::compile;
-use crate::fitshc::compiler::{FlavorCompile, compile_with_rv64im_flavor_loaded};
-use crate::lang::Tokenizer;
+use crate::fitshc::compiler::FlavorCompile;
 use crate::rt::{HeaderCallTable, HeaderSigTable, calc_func_sign};
-
-/// A readable CONTRACT-type address (the same shape header_check corpus
-/// fixtures use); only the address TYPE matters for placeholder resolution.
-const CADDR: &str = "Qo9NqVzymnbkpEw2SwxEtmXbwrMYhbis9";
-
-/// Compile `src` through the loaded entry with the feature master switch at
-/// `enabled` — the shape `fitshc build` (default: false) and
-/// `fitshc build --header-check` (true) produce. `library [CalleeLib]` /
-/// `inherit [CalleeLib]` placeholders resolve through the addr override
-/// (tests mode), like the test frontend's pass-2 backfill.
-fn compile_switched(enabled: bool, src: &str) -> Result<FlavorCompile, String> {
-    let (tokens, spans) = Tokenizer::new(src.as_bytes())
-        .parse_with_spans()
-        .map_err(|e| e.to_string())?;
-    compile_with_rv64im_flavor_loaded(
-        Some("c8_gate.fitsh"),
-        src,
-        LoadedCompile {
-            files: Vec::new(),
-            file_lines: Vec::new(),
-            tokens,
-            spans,
-            only: None,
-            header_checks_enabled: enabled,
-        },
-        &[],
-        &[],
-        &[],
-        true,
-        &[(
-            "CalleeLib".to_string(),
-            field::Address::from_readable(CADDR).unwrap(),
-        )],
-        false,
-        crate::lang::syntax::GuardLevel::L2,
-        false,
-        &[],
-    )
-    .map_err(|e| e.to_string())
-}
-
-fn compile_err(enabled: bool, src: &str) -> String {
-    match compile_switched(enabled, src) {
-        Ok(_) => panic!("expected compile failure, but succeeded for:\n{src}"),
-        Err(e) => e,
-    }
-}
 
 // ---------------------------------------------------------------------------
 // CHANGES C8 (D8-a): the gate predicate itself.

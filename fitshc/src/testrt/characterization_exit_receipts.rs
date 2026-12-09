@@ -19,21 +19,18 @@
 
 #![cfg(test)]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use field::Address;
 use vm::{Value, calc_func_sign};
 
-use crate::plan::DEFAULT_BASE_TIMESTAMP;
-use crate::runner::ExecChain;
 use crate::simexec::{SimExec, normalize_error_text};
 use crate::testrt_front;
-use crate::txbuild;
 
-use super::backend::{burn_prologue, run_root};
+use super::testharness::{direct_receipt, new_host, test_base_exec};
+
+use super::backend::run_root;
 use super::dispatch::receipt_map_items;
-use super::fault::GuardConfig;
 
 use super::*;
 
@@ -203,31 +200,15 @@ const HOOK_THROW_TEXT: &str = "ActCallError(95): ThrowAbort(151): VM return fail
 const DEFERRED_FAIL_TEXT: &str = "VM return failed: nil";
 
 // ---------------------------------------------------------------------------
-// Harness (same shape as testrt/tests.rs, copied: this file adds no
-// production code).
+// Harness. The shared fixtures (test_base_exec / host_lib_table /
+// new_host / direct_receipt) live in `super::testharness`; this file keeps
+// only its own scratch_dir / prepare_in / dispatch_maincall / segments_lines.
 // ---------------------------------------------------------------------------
 
 fn scratch_dir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("testrt-char-{name}"));
+    let d = std::env::temp_dir().join(format!("testrt-char-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     d
-}
-
-fn test_base_exec(
-    state_height: u64,
-    sec: &testrt_front::PreparedSection,
-    state_text: &str,
-) -> SimExec {
-    let k = sec
-        .prelude_steps
-        .iter()
-        .fold(0u64, |acc, d| acc + (d.code.is_none() as u64));
-    SimExec::from_state_json_at(
-        Some(state_text),
-        &sec.state_names,
-        state_height.saturating_sub(k + 1),
-    )
-    .expect("base chain")
 }
 
 fn prepare() -> (PathBuf, testrt_front::PreparedFile, SimExec, u64) {
@@ -261,56 +242,6 @@ fn prepare_in(dir_name: &str) -> (PathBuf, testrt_front::PreparedFile, SimExec, 
     (entry, prepared, exec, ts)
 }
 
-fn host_lib_table(sec: &testrt_front::PreparedSection, root: &str) -> Vec<Address> {
-    let root_p = sec
-        .roots
-        .iter()
-        .find(|r| r.name == root)
-        .unwrap_or_else(|| panic!("root '{root}' not found"));
-    debug_assert!(
-        root_p.libs.iter().all(|(n, sl)| matches!(
-            (n.as_str(), *sl),
-            ("__main__", 0)
-                | ("test", crate::testrt_front::TEST_LIB_SLOT)
-                | ("main", crate::testrt_front::MAIN_LIB_SLOT)
-        )),
-        "root lib projection carries only the dummy + the injected pair: {:?}",
-        root_p.libs
-    );
-    // plan §domain-table: slot 0 is the addrlist dummy; the injected `test` (254) /
-    // `main` (255) slots answer through the host redirect BEFORE any
-    // lib_table lookup, so they carry no table entry (injected slots never
-    // enter an addr table; any other slot is the deterministic
-    // CallLibIdxOverflow, never an OOB read).
-    vec![Address::default()]
-}
-
-fn new_host<'a>(
-    entry: &'a Path,
-    prepared: &'a testrt_front::PreparedFile,
-    exec: SimExec,
-    root: &str,
-) -> TestRtHost<'a> {
-    let sec = &prepared.sections[0];
-    let lib_table = host_lib_table(sec, root);
-    TestRtHost::new(
-        exec.fork(),
-        &sec.names,
-        sec,
-        lib_table,
-        sec.deploy_nonces.clone(),
-        sec.default_by.clone(),
-        prepared.fee.clone(),
-        DEFAULT_BASE_TIMESTAMP,
-        GuardConfig::default(),
-        false,
-        false,
-        format!("sec::{root}"),
-        entry.display().to_string(),
-    )
-    .expect("host")
-}
-
 /// Dispatch one single-u64-arg maincall and return its receipt six-tuple.
 fn dispatch_maincall(host: &mut TestRtHost<'_>, name: &str, arg: u64) -> Vec<Value> {
     let rv = host
@@ -324,52 +255,6 @@ fn segments_lines(host: &TestRtHost<'_>) -> Vec<String> {
         .iter()
         .flat_map(|e| e.lines.iter().cloned())
         .collect()
-}
-
-/// Execute a maincall's codes directly through `SimExec::execute_tx` (the
-/// `Receipt` struct face, including the `reverted` flag).
-fn direct_receipt(
-    prepared: &testrt_front::PreparedFile,
-    exec: &mut SimExec,
-    ts: u64,
-    name: &str,
-    arg: u64,
-) -> crate::runner::Receipt {
-    let sec = &prepared.sections[0];
-    let tmpl = &sec.maincalls[name];
-    let alice = sec.names.addr_of("alice").expect("alice addr");
-    let mut addrlist = vec![alice];
-    for addr in &tmpl.contracts {
-        if !addrlist.contains(addr) {
-            addrlist.push(*addr);
-        }
-    }
-    // Same materialization as submit_run_with: the argv burn rides IN FRONT
-    // of the template body (burn_prologue emits only the prologue).
-    let codes = if tmpl.params.is_empty() {
-        tmpl.codes.clone()
-    } else {
-        let mut prologue = burn_prologue(&[Value::U64(arg)], &tmpl.params).expect("argv burn");
-        prologue.extend_from_slice(&tmpl.codes);
-        prologue
-    };
-    let tx = txbuild::build_call_tx(
-        &sec.names,
-        "alice",
-        &[],
-        17,
-        &prepared.fee,
-        &[],
-        &[],
-        &[],
-        &[],
-        &[],
-        codes,
-        addrlist,
-        ts,
-    )
-    .expect("call tx builds");
-    exec.execute_tx(tx)
 }
 
 // ---------------------------------------------------------------------------

@@ -4,6 +4,9 @@
 //! checking, L1 propagation (including `coll[i].x = v` struct-item patches),
 //! external Compo wire + zero-byte equivalence, and bare list/map compatibility.
 
+use super::tests_common::{
+    compile_err, function_code_at_level, function_code_expect_ok as function_code,
+};
 use crate::fitshc::collect::{
     collect_bodyless_functions, scan_func_container_sigs, scan_func_shapes_with_rv64im,
     scan_unit_functions,
@@ -14,58 +17,6 @@ use crate::ir::{ContainerElemShape, ContainerTypeShape};
 use crate::lang::Tokenizer;
 use crate::rt::{FnParamShape, calc_func_sign};
 use crate::value::ValueTy;
-
-fn function_code(src: &str, name: &str) -> Vec<u8> {
-    let (contract, ..) = compile(src).unwrap_or_else(|e| panic!("expected compile ok, got: {e}"));
-    let sto = contract.into_sto();
-    let func = sto
-        .userfuncs
-        .iter()
-        .find(|f| f.sign.0 == calc_func_sign(name))
-        .unwrap_or_else(|| panic!("compiled function {name}"));
-    func.code_stuff.data.to_vec()
-}
-
-/// CHANGES C4: compile one function's bytes at an explicit guard level (the
-/// plain `compile` entry is pinned to the compiler default L2). The A10
-/// container-annotation parity is LEVEL-RELATED since C5-2: L0/L1 keep the
-/// zero-byte law (no boundary guards armed), L2+ carries the boundary walks
-/// on `external` signatures ("annotation erasure waxes and wanes with the guards").
-fn function_code_at_level(
-    src: &str,
-    name: &str,
-    level: crate::lang::syntax::GuardLevel,
-) -> Vec<u8> {
-    let fc = crate::fitshc::compile_with_rv64im_flavor_at_opts(
-        None,
-        src,
-        &[],
-        &[],
-        &[],
-        false,
-        &[],
-        false,
-        level,
-        false,
-        &[],
-    )
-    .unwrap_or_else(|e| panic!("expected compile ok, got: {e}"));
-    let (contract, ..) = fc.release;
-    let sto = contract.into_sto();
-    let func = sto
-        .userfuncs
-        .iter()
-        .find(|f| f.sign.0 == calc_func_sign(name))
-        .unwrap_or_else(|| panic!("compiled function {name}"));
-    func.code_stuff.data.to_vec()
-}
-
-fn compile_err(src: &str) -> String {
-    match compile(src) {
-        Ok(_) => panic!("expected compile failure, but succeeded for:\n{src}"),
-        Err(e) => e.to_string(),
-    }
-}
 
 #[test]
 fn grammar_valid_flat_list_and_map_types() {

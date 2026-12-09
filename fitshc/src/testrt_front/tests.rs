@@ -1,3 +1,7 @@
+//! Driver-face helper pins: `with_prefix` idempotence (T9 D7), the §3.5
+//! default-`by` level-2 JSON-order law (the T8 regression pin) and the
+//! §1.A.5 selector-collision report shape.
+
 use std::collections::HashMap;
 
 use super::PreludeCtx;

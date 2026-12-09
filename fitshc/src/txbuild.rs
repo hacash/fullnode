@@ -324,6 +324,24 @@ fn asset_amt(serial: u64, atoms: u64) -> Result<field::AssetAmt, String> {
     })
 }
 
+/// The `ContractDeploy` action shared by [`assemble_deploy_tx`] and
+/// [`build_deploy_tx`] (same fields, same argv-too-large error).
+fn deploy_action(
+    protocol_cost: Amount,
+    nonce: u32,
+    construct_argv: Vec<u8>,
+    sto: ContractSto,
+) -> Result<ContractDeploy, String> {
+    Ok(ContractDeploy {
+        protocol_cost,
+        nonce: field::Uint4::from(nonce),
+        construct_argv: field::BytesW2::from(construct_argv)
+            .map_err(|e| format!("construct argv too large: {e}"))?,
+        contract: sto,
+        ..Default::default()
+    })
+}
+
 /// Assemble and sign one ContractMainCall transaction.
 #[allow(clippy::too_many_arguments)]
 pub fn build_call_tx(
@@ -611,15 +629,12 @@ pub fn assemble_deploy_tx(
     let mut tx = StdTransaction::new_by(TX_TYPE_3, main, fee.clone(), timestamp);
     tx.addrlist = field::AddrOrList::from_addr(main);
     tx.gas_max = field::Uint1::from(gas_max);
-    let action = ContractDeploy {
+    tx.push_action_in(std::sync::Arc::new(deploy_action(
         protocol_cost,
-        nonce: field::Uint4::from(nonce),
-        construct_argv: field::BytesW2::from(construct_argv)
-            .map_err(|e| format!("construct argv too large: {e}"))?,
-        contract: sto,
-        ..Default::default()
-    };
-    tx.push_action_in(std::sync::Arc::new(action));
+        nonce,
+        construct_argv,
+        sto,
+    )?));
     Ok(tx)
 }
 
@@ -728,8 +743,6 @@ pub fn signer_hashes(tx: &StdTransaction, main: &Address, signers: &[Address]) -
 }
 
 /// Hex of the hash the transaction main address signs (`hash_with_fee`).
-// P1 exception (clippy::too_many_arguments): fitshc tx-construction / test-front parameter table (toolchain)
-#[allow(clippy::too_many_arguments)]
 pub fn main_sign_hash(tx: &StdTransaction) -> String {
     use base::TransactionSign;
     hex::encode(tx.hash_with_fee().as_bytes())
@@ -759,15 +772,12 @@ pub fn build_deploy_tx(
     // a deterministic RUNTIME error here (no compile-time u8 bound check).
     tx.gas_max = field::Uint1::from_usize(gas_max as usize)
         .map_err(|e| format!("deploy gas_max out of range: {e}"))?;
-    let action = ContractDeploy {
+    tx.push_action_in(std::sync::Arc::new(deploy_action(
         protocol_cost,
-        nonce: field::Uint4::from(nonce),
-        construct_argv: field::BytesW2::from(construct_argv)
-            .map_err(|e| format!("construct argv too large: {e}"))?,
-        contract: sto,
-        ..Default::default()
-    };
-    tx.push_action_in(std::sync::Arc::new(action));
+        nonce,
+        construct_argv,
+        sto,
+    )?));
     let by_acc = names.account(by)?;
     tx.fill_sign_account(by_acc)
         .map_err(|e| format!("signing deploy as '{by}': {e}"))?;

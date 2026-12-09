@@ -36,7 +36,7 @@ const STATE: &str = r#"{
 }"#;
 
 fn scratch_dir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("testrt-domtbl-{name}"));
+    let d = std::env::temp_dir().join(format!("testrt-domtbl-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     d
 }

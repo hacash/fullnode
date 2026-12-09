@@ -1,3 +1,6 @@
+//! Amount-literal unit-face pins (fitsh-side behavior; the test frontend
+//! consumes the bytes literals these compile to — see the banner below).
+
 // =====================================================================
 // C4: amount unit faces — fitsh-side behavior. `<mantissa><unit>`
 // (lowercase hac/mei = 248, zhu = 240, shuo = 232, ai = 224, miao =

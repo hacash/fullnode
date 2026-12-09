@@ -3308,7 +3308,7 @@ mod m2_exprfix_t {
         let err = lang_to_irnode("var m = map { k: 2 }")
             .expect_err("undefined key must miss");
         let err = err.to_string();
-        assert!(err.contains("not find"), "key miss names the variable: {err}");
+        assert!(err.contains("not found"), "key miss names the variable: {err}");
         assert!(err.contains('k'), "key miss quotes the name: {err}");
 
         // Quoted keys keep their historical bytes (D measured forms, zero drift): both

@@ -1,4 +1,5 @@
-//! `fitshc pack`: ELF kernel → verified `.hcf1` container.
+//! `fitshc pack`: ELF kernel → verified `.hcf1` container (written to `-o`
+//! or the default `<target>/<flavor>/<stem>.hcf1` artifact path).
 
 use super::*;
 use std::fs;

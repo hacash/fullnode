@@ -11,7 +11,7 @@ use vm::ir::{push_addr, push_bytes, push_num};
 use vm::lang::{TokenSpan, Tokenizer};
 use vm::{KwTy, Token, Value, ValueTy};
 
-use super::resolve::{collect_main_refs, uses_test_hooks};
+use super::resolve::{binding_hit, collect_main_refs, uses_test_hooks};
 use super::{
     ConstRt, DeployRt, FuncRt, LockscriptAccountRt, MAIN_LIB_SLOT, SectionLibSlot, SectionRt,
     StepRt, TEST_LIB_SLOT,
@@ -273,6 +273,10 @@ pub(super) fn parse_section_body(
     // `files` / `file_lines`). A `Token::Keyword(Include)` here is the
     // un-spliced keyword-misuse shape and answers the closed-set error below
     // like any other unexpected statement.
+    // The declaration area: one dispatch loop, one phase function per
+    // production keyword (the closed set — see the error text in
+    // [`unexpected_statement_error`]). Each phase consumes exactly its own
+    // production and leaves the cursor on the next sibling token.
     loop {
         c.skip_commas();
         match c.peek() {
@@ -284,611 +288,673 @@ pub(super) fn parse_section_body(
             // recorded here; feeding the schema table into the unit
             // projection's compile state is M2-core wiring (the TODO on
             // [`SectionStructRt`] names the injection point).
-            Some(Token::Keyword(KwTy::Struct)) => {
-                c.next();
-                let line = c.line();
-                let name = c.eat_identifier("struct name")?;
-                c.eat_partition('{')?;
-                let mut fields: Vec<(String, super::SectionFieldTy)> = Vec::new();
-                loop {
-                    c.skip_commas();
-                    if matches!(c.peek(), Some(Token::Partition('}'))) {
-                        c.next();
-                        break;
-                    }
-                    if c.peek().is_none() {
-                        return Err(c.err(format!("struct '{name}' is not closed (missing '}}')")));
-                    }
-                    let fname = c.eat_identifier("struct field name")?;
-                    c.eat_keyword(KwTy::Colon)?;
-                    let ty = parse_struct_field_ty(&mut c, &name, &fname)?;
-                    if fields.iter().any(|(n, _)| n == &fname) {
-                        return Err(c.err(format!("struct '{name}': duplicate field '{fname}'")));
-                    }
-                    fields.push((fname, ty));
-                }
-                if fields.is_empty() {
-                    return Err(c.err(format!(
-                        "struct '{name}' has no fields (a struct declares at least \
-                         one field — plan §8.3 D-S8)"
-                    )));
-                }
-                out.structs
-                    .push(super::SectionStructRt { name, fields, line });
-            }
-            Some(Token::Keyword(KwTy::Account)) => {
-                c.next();
-                let line = c.line();
-                let name = c.eat_identifier("account name")?;
-                // REFACTOR-LIST §5.1: `account` is the only production with
-                // an OPTIONAL right-hand side. bare `account X` imports the
-                // world-layer identity (state.json `names`) — its abilities
-                // follow the world entry's facts (no passphrase → cannot
-                // sign; a contract-version address is callable). The RHS
-                // form is the local declaration/override. bare imports sit
-                // in the prelude area and join the default-`by` pool in
-                // source order (§3.5).
-                let pass = if matches!(c.peek(), Some(Token::Keyword(KwTy::Assign))) {
-                    c.next();
-                    match c.next() {
-                        Some(Token::Bytes(b)) => Some(b.clone()),
-                        Some(Token::Identifier(script)) => {
-                            c.eat_partition('{')?;
-                            let mut consts = Vec::new();
-                            loop {
-                                c.skip_commas();
-                                if matches!(c.peek(), Some(Token::Partition('}'))) {
-                                    c.next();
-                                    break;
-                                }
-                                let cname = c.eat_identifier("lockscript const name")?;
-                                c.eat_keyword(KwTy::Colon)?;
-                                if consts.iter().any(|(n, _)| n == &cname) {
-                                    return Err(c.err(format!("const '{cname}' is overridden twice")));
-                                }
-                                consts.push((cname, c.parse_instance_const()?));
-                            }
-                            out.lockscripts.push(LockscriptAccountRt {
-                                name: name.clone(),
-                                script: script.clone(),
-                                consts,
-                                line,
-                            });
-                            out.decl_order.push(name);
-                            continue;
-                        }
-                        other => {
-                            return Err(c.err(format!(
-                                "account '{name}' expects a passphrase string or lockscript '{{ .. }}', got {}",
-                                token_desc(&other.cloned())
-                            )))
-                        }
-                    }
-                } else {
-                    None // bare import — no local declaration
-                };
-                out.accounts.push((name, pass, line));
-                // Only RHS declarations add a render-table name (§4.5 merge
-                // order): a bare import's name already rides the world
-                // layer's JSON-order slot.
-                if out.accounts.last().unwrap().1.is_some() {
-                    out.decl_order.push(out.accounts.last().unwrap().0.clone());
-                }
-            }
+            Some(Token::Keyword(KwTy::Struct)) => parse_struct_decl(&mut c, &mut out)?,
+            Some(Token::Keyword(KwTy::Account)) => parse_account_decl(&mut c, &mut out)?,
             // §0.3 decision 2: test-domain `define NAME($p, ..) { body }` macro
             // declarations — the contract domain's grammar and expansion
             // engine, one namespace with every other section name.
-            Some(Token::Keyword(KwTy::Define)) => {
-                c.next();
-                let line = c.line();
-                let name = c.eat_identifier("macro name")?;
-                c.eat_partition('(')?;
-                let mut params: Vec<String> = Vec::new();
-                c.skip_commas();
-                if !matches!(c.peek(), Some(Token::Partition(')'))) {
+            Some(Token::Keyword(KwTy::Define)) => parse_define_decl(&mut c, &mut out)?,
+            // plan §domain-table: `lib <name> = <slot>` — a debug segment's slot
+            // declaration row.
+            Some(Token::Keyword(KwTy::Lib)) => parse_lib_decl(&mut c, &mut out)?,
+            Some(Token::Keyword(KwTy::Deploy)) => parse_deploy_decl(&mut c, &mut out)?,
+            Some(Token::Keyword(KwTy::Const)) => {
+                parse_const_decl(&mut c, &mut out, const_overrides)?
+            }
+            Some(Token::Keyword(KwTy::Function)) => {
+                parse_function_decl(&mut c, &mut out, file_label, sec_name)?
+            }
+            other => return Err(unexpected_statement_error(&c, other)),
+        }
+    }
+    // ---- post-passes (each law in its own named phase below) ----
+    claim_section_names(&out)?;
+
+    expand_section_macros(&mut out, &toks, file_label)?;
+    check_receipt_subscripts(&out, file_label)?;
+    check_reserved_lib_pair(&out, file_label)?;
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Declaration-area phase functions (one per closed-set production keyword)
+// ---------------------------------------------------------------------------
+
+/// One `struct Name { field: type, .. }` declaration (§8.6.5): fields are
+/// `name: type` pairs (D-S8: at least one field, comma-separated), recorded
+/// in declaration order. The schema table itself resolves in the unit
+/// projections' compile state (M2-core wiring — the TODO on
+/// [`SectionStructRt`] names the injection point).
+fn parse_struct_decl(c: &mut Cursor<'_>, out: &mut SectionRt) -> Result<(), String> {
+    c.next();
+    let line = c.line();
+    let name = c.eat_identifier("struct name")?;
+    c.eat_partition('{')?;
+    let mut fields: Vec<(String, super::SectionFieldTy)> = Vec::new();
+    loop {
+        c.skip_commas();
+        if matches!(c.peek(), Some(Token::Partition('}'))) {
+            c.next();
+            break;
+        }
+        if c.peek().is_none() {
+            return Err(c.err(format!("struct '{name}' is not closed (missing '}}')")));
+        }
+        let fname = c.eat_identifier("struct field name")?;
+        c.eat_keyword(KwTy::Colon)?;
+        let ty = parse_struct_field_ty(c, &name, &fname)?;
+        if fields.iter().any(|(n, _)| n == &fname) {
+            return Err(c.err(format!("struct '{name}': duplicate field '{fname}'")));
+        }
+        fields.push((fname, ty));
+    }
+    if fields.is_empty() {
+        return Err(c.err(format!(
+            "struct '{name}' has no fields (a struct declares at least \
+             one field — plan §8.3 D-S8)"
+        )));
+    }
+    out.structs
+        .push(super::SectionStructRt { name, fields, line });
+    Ok(())
+}
+
+/// One `account X` production (REFACTOR-LIST §5.1): the bare import
+/// (`account X`, `pass = None` — the world-layer identity) or the RHS
+/// declaration/override form — a passphrase bytes string, or the lockscript
+/// instance map `account X = Script { KEY: value … }`.
+fn parse_account_decl(c: &mut Cursor<'_>, out: &mut SectionRt) -> Result<(), String> {
+    c.next();
+    let line = c.line();
+    let name = c.eat_identifier("account name")?;
+    // REFACTOR-LIST §5.1: `account` is the only production with
+    // an OPTIONAL right-hand side. bare `account X` imports the
+    // world-layer identity (state.json `names`) — its abilities
+    // follow the world entry's facts (no passphrase → cannot
+    // sign; a contract-version address is callable). The RHS
+    // form is the local declaration/override. bare imports sit
+    // in the prelude area and join the default-`by` pool in
+    // source order (§3.5).
+    let pass =
+        if matches!(c.peek(), Some(Token::Keyword(KwTy::Assign))) {
+            c.next();
+            match c.next() {
+                Some(Token::Bytes(b)) => Some(b.clone()),
+                Some(Token::Identifier(script)) => {
+                    c.eat_partition('{')?;
+                    let mut consts = Vec::new();
                     loop {
                         c.skip_commas();
-                        let param = match c.next() {
-                            Some(Token::Identifier(p)) => p.clone(),
-                            other => {
-                                return Err(c.err(format!(
-                                    "macro '{name}' expects $-prefixed parameters, got {}",
-                                    token_desc(&other.cloned())
-                                )));
-                            }
-                        };
-                        if !param.starts_with('$') || param.len() < 2 {
-                            return Err(
-                                c.err(format!("macro parameter '{param}' must start with '$'"))
-                            );
-                        }
-                        if params.contains(&param) {
-                            return Err(c.err(format!("duplicate macro parameter '{param}'")));
-                        }
-                        params.push(param);
-                        if matches!(c.peek(), Some(Token::Partition(','))) {
+                        if matches!(c.peek(), Some(Token::Partition('}'))) {
                             c.next();
-                        } else {
                             break;
                         }
-                    }
-                }
-                c.eat_partition(')')?;
-                c.eat_partition('{')?;
-                let body_open = c.i;
-                let mut depth = 1usize;
-                loop {
-                    match c.next() {
-                        Some(Token::Partition('{')) => depth += 1,
-                        Some(Token::Partition('}')) => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
+                        let cname = c.eat_identifier("lockscript const name")?;
+                        c.eat_keyword(KwTy::Colon)?;
+                        if consts.iter().any(|(n, _)| n == &cname) {
+                            return Err(c.err(format!("const '{cname}' is overridden twice")));
                         }
-                        None => {
-                            return Err(
-                                c.err(format!("macro '{name}' is not closed (missing '}}')"))
-                            );
-                        }
-                        _ => {}
+                        consts.push((cname, c.parse_instance_const()?));
                     }
+                    out.lockscripts.push(LockscriptAccountRt {
+                        name: name.clone(),
+                        script: script.clone(),
+                        consts,
+                        line,
+                    });
+                    out.decl_order.push(name);
+                    return Ok(());
                 }
-                // CHANGES C7: the carrier-grammar rewrite is retired — the
-                // macro body keeps its RAW tokens here. Asserts rewrite
-                // AFTER expansion, uniformly on every expanded function body
-                // (the compile entries rewrite what the segment expansion
-                // pass below hands them), so a macro-body assert reports the
-                // INVOCATION site's line (substituted tokens inherit the
-                // invocation span — the assert behaves as if written at the
-                // call site).
-                let body = toks[body_open..c.i - 1].to_vec();
-                out.macros.push(MacroDef { name, params, body });
-                out.macro_lines.push(line);
+                other => return Err(c.err(format!(
+                    "account '{name}' expects a passphrase string or lockscript '{{ .. }}', got {}",
+                    token_desc(&other.cloned())
+                ))),
             }
-            // plan §domain-table: `lib <name> = <slot>` — a debug segment's slot
-            // declaration row. The segment top declares the reserved pair
-            // (`lib main = 255`, `lib test = 254`) whenever the section uses
-            // `main.` / `test.`; other names may take user slots 0..=199 or
-            // injected slots 200..=253 (rows are table entries only — call
-            // indexes are fixed at unit projection, not here).
-            Some(Token::Keyword(KwTy::Lib)) => {
+        } else {
+            None // bare import — no local declaration
+        };
+    out.accounts.push((name, pass, line));
+    // Only RHS declarations add a render-table name (§4.5 merge
+    // order): a bare import's name already rides the world
+    // layer's JSON-order slot.
+    if out.accounts.last().unwrap().1.is_some() {
+        out.decl_order.push(out.accounts.last().unwrap().0.clone());
+    }
+    Ok(())
+}
+
+/// One `define NAME($p, ..) { body }` macro declaration (§0.3 decision 2):
+/// `$`-prefixed, dedup'd parameters and the RAW brace body (CHANGES C7 —
+/// the assert rewrite happens after expansion, on the expanded bodies).
+fn parse_define_decl(c: &mut Cursor<'_>, out: &mut SectionRt) -> Result<(), String> {
+    c.next();
+    let line = c.line();
+    let name = c.eat_identifier("macro name")?;
+    c.eat_partition('(')?;
+    let mut params: Vec<String> = Vec::new();
+    c.skip_commas();
+    if !matches!(c.peek(), Some(Token::Partition(')'))) {
+        loop {
+            c.skip_commas();
+            let param = match c.next() {
+                Some(Token::Identifier(p)) => p.clone(),
+                other => {
+                    return Err(c.err(format!(
+                        "macro '{name}' expects $-prefixed parameters, got {}",
+                        token_desc(&other.cloned())
+                    )));
+                }
+            };
+            if !param.starts_with('$') || param.len() < 2 {
+                return Err(c.err(format!("macro parameter '{param}' must start with '$'")));
+            }
+            if params.contains(&param) {
+                return Err(c.err(format!("duplicate macro parameter '{param}'")));
+            }
+            params.push(param);
+            if matches!(c.peek(), Some(Token::Partition(','))) {
                 c.next();
-                let line = c.line();
-                let name = c.eat_identifier("lib name")?;
-                c.eat_keyword(KwTy::Assign)?;
-                let slot = match c.next() {
-                    Some(Token::Integer(n)) => u8::try_from(*n).map_err(|_| {
-                        c.err(format!(
-                            "lib '{name}' slot {n} does not fit u8 (slots are 0..=255)"
-                        ))
-                    })?,
+            } else {
+                break;
+            }
+        }
+    }
+    c.eat_partition(')')?;
+    c.eat_partition('{')?;
+    let body_open = c.i;
+    let mut depth = 1usize;
+    loop {
+        match c.next() {
+            Some(Token::Partition('{')) => depth += 1,
+            Some(Token::Partition('}')) => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            None => {
+                return Err(c.err(format!("macro '{name}' is not closed (missing '}}')")));
+            }
+            _ => {}
+        }
+    }
+    // CHANGES C7: the carrier-grammar rewrite is retired — the
+    // macro body keeps its RAW tokens here. Asserts rewrite
+    // AFTER expansion, uniformly on every expanded function body
+    // (the compile entries rewrite what the segment expansion
+    // pass below hands them), so a macro-body assert reports the
+    // INVOCATION site's line (substituted tokens inherit the
+    // invocation span — the assert behaves as if written at the
+    // call site).
+    let body = c.toks[body_open..c.i - 1].to_vec();
+    out.macros.push(MacroDef { name, params, body });
+    out.macro_lines.push(line);
+    Ok(())
+}
+
+/// One `lib <name> = <slot>` row of the segment's domain table (plan
+/// §domain-table): the reserved pair (`main` = 255, `test` = 254) exact,
+/// other names off the injected band, and both duplicate laws (name and
+/// slot bind once per segment).
+fn parse_lib_decl(c: &mut Cursor<'_>, out: &mut SectionRt) -> Result<(), String> {
+    c.next();
+    let line = c.line();
+    let name = c.eat_identifier("lib name")?;
+    c.eat_keyword(KwTy::Assign)?;
+    let slot = match c.next() {
+        Some(Token::Integer(n)) => u8::try_from(*n).map_err(|_| {
+            c.err(format!(
+                "lib '{name}' slot {n} does not fit u8 (slots are 0..=255)"
+            ))
+        })?,
+        other => {
+            return Err(c.err(format!(
+                "lib '{name}' expects an integer slot number, got {}",
+                token_desc(&other.cloned())
+            )));
+        }
+    };
+    // The reserved pair: fixed values, exact. No other name may
+    // take the two injected slots the harness owns.
+    if name == "main" && slot != MAIN_LIB_SLOT {
+        return Err(c.err(format!(
+            "lib main must declare slot {MAIN_LIB_SLOT} (got {slot})"
+        )));
+    }
+    if name == "test" && slot != TEST_LIB_SLOT {
+        return Err(c.err(format!(
+            "lib test must declare slot {TEST_LIB_SLOT} (got {slot})"
+        )));
+    }
+    if name != "main" && name != "test" && slot >= super::INJECTED_SLOT_MIN {
+        return Err(c.err(format!(
+            "lib '{name}' cannot take reserved injected slot {slot} (only \
+             'main' = {} and 'test' = {} bind the injected band)",
+            super::MAIN_LIB_SLOT,
+            super::TEST_LIB_SLOT
+        )));
+    }
+    if out.libs.iter().any(|l| l.name == name) {
+        return Err(c.err(format!(
+            "duplicate lib '{name}': each lib name declares once per segment"
+        )));
+    }
+    // plan §7.1: the duplicate-slot law mirrors the function-body
+    // `bind_lib` — one slot binds at most once per segment, so a
+    // re-declaration cannot silently shadow an earlier row.
+    if out.libs.iter().any(|l| l.slot == slot) {
+        return Err(c.err(format!(
+            "duplicate lib slot {slot}: each slot binds once per segment"
+        )));
+    }
+    out.libs.push(SectionLibSlot { name, slot, line });
+    Ok(())
+}
+
+/// One `deploy <name> = { src: …, by: …, gas_max: …, construct: …, BINDING:
+/// value … }` map production (GP-B1 T3, C6, C9 wire-B): built-in keys win
+/// by match order, any other key is a brace binding for the deployed unit.
+fn parse_deploy_decl(c: &mut Cursor<'_>, out: &mut SectionRt) -> Result<(), String> {
+    c.next();
+    let line = c.line();
+    let name = c.eat_identifier("deploy name")?;
+    // Golden T7 C1 stands: the old step-DSL modifiers (`deploy X
+    // by alice gas N construct 0x..`) get no directed hint — a
+    // miss here is the plain shape error every production
+    // answers with. GP-B1 T3: the RHS is the map body — the old
+    // positional tuple `(...)` misses at the same `{` shape
+    // error.
+    c.eat_keyword(KwTy::Assign)?;
+    c.eat_partition('{')?;
+    let mut dep = DeployRt {
+        name: name.clone(),
+        lib_path: None,
+        by: None,
+        gas: None,
+        construct: None,
+        bindings: Vec::new(),
+        line,
+    };
+    // T3 map form — `deploy X = { src: …, by: …, gas_max: …,
+    // construct: … }`. C6: the src value takes three spellings,
+    // resolved by `resolve_deploy_path_rt` — a stem (`"c"` tries
+    // `c.fitsh`, then `c.code`), an exact `.fitsh` source, or an
+    // exact `.code` artifact; any other extension is a directed
+    // resolution error, and the old "exact existing path wins,
+    // any extension" law is retired there (the `--deploy
+    // Name=path` CLI rides the same law). Same grammar as the
+    // lockscript instance map (`account X = Script { KEY: value
+    // … }`): keys in any order, optional commas, each key at
+    // most once; `{ }` is the all-defaults deploy.
+    // REFACTOR-LIST §3.3: the gas_max and construct slots accept
+    // a `const` name reference (the const's value undergoes the
+    // same checks as a literal; the by slot is a symbol lookup
+    // already).
+    loop {
+        c.skip_commas();
+        if matches!(c.peek(), Some(Token::Partition('}'))) {
+            c.next();
+            break;
+        }
+        let key = match c.next() {
+            Some(Token::Identifier(k)) => k.clone(),
+            other => {
+                return Err(c.err(format!(
+                    "deploy '{name}' expects a map key (src / by / gas_max / \
+                     construct), a NAME: value binding, or '}}', got {}",
+                    token_desc(&other.cloned())
+                )));
+            }
+        };
+        c.eat_keyword(KwTy::Colon)?;
+        match key.as_str() {
+            "src" => {
+                if dep.lib_path.is_some() {
+                    return Err(c.err(format!("deploy '{name}': duplicate map key 'src'")));
+                }
+                let stem = match c.next() {
+                    Some(Token::Bytes(b)) => String::from_utf8(b.clone())
+                        .map_err(|_| c.err(format!("deploy '{name}' source name must be UTF-8")))?,
                     other => {
                         return Err(c.err(format!(
-                            "lib '{name}' expects an integer slot number, got {}",
+                            "deploy '{name}' src expects a source-name \
+                             string, got {}",
                             token_desc(&other.cloned())
                         )));
                     }
                 };
-                // The reserved pair: fixed values, exact. No other name may
-                // take the two injected slots the harness owns.
-                if name == "main" && slot != MAIN_LIB_SLOT {
-                    return Err(c.err(format!(
-                        "lib main must declare slot {MAIN_LIB_SLOT} (got {slot})"
-                    )));
-                }
-                if name == "test" && slot != TEST_LIB_SLOT {
-                    return Err(c.err(format!(
-                        "lib test must declare slot {TEST_LIB_SLOT} (got {slot})"
-                    )));
-                }
-                if name != "main" && name != "test" && slot >= super::INJECTED_SLOT_MIN {
-                    return Err(c.err(format!(
-                        "lib '{name}' cannot take reserved injected slot {slot} (only \
-                         'main' = {} and 'test' = {} bind the injected band)",
-                        super::MAIN_LIB_SLOT,
-                        super::TEST_LIB_SLOT
-                    )));
-                }
-                if out.libs.iter().any(|l| l.name == name) {
-                    return Err(c.err(format!(
-                        "duplicate lib '{name}': each lib name declares once per segment"
-                    )));
-                }
-                // plan §7.1: the duplicate-slot law mirrors the function-body
-                // `bind_lib` — one slot binds at most once per segment, so a
-                // re-declaration cannot silently shadow an earlier row.
-                if out.libs.iter().any(|l| l.slot == slot) {
-                    return Err(c.err(format!(
-                        "duplicate lib slot {slot}: each slot binds once per segment"
-                    )));
-                }
-                out.libs.push(SectionLibSlot { name, slot, line });
+                dep.lib_path = Some(stem);
             }
-            Some(Token::Keyword(KwTy::Deploy)) => {
-                c.next();
-                let line = c.line();
-                let name = c.eat_identifier("deploy name")?;
-                // Golden T7 C1 stands: the old step-DSL modifiers (`deploy X
-                // by alice gas N construct 0x..`) get no directed hint — a
-                // miss here is the plain shape error every production
-                // answers with. GP-B1 T3: the RHS is the map body — the old
-                // positional tuple `(...)` misses at the same `{` shape
-                // error.
-                c.eat_keyword(KwTy::Assign)?;
-                c.eat_partition('{')?;
-                let mut dep = DeployRt {
-                    name: name.clone(),
-                    lib_path: None,
-                    by: None,
-                    gas: None,
-                    construct: None,
-                    bindings: Vec::new(),
-                    line,
-                };
-                // T3 map form — `deploy X = { src: …, by: …, gas_max: …,
-                // construct: … }`. C6: the src value takes three spellings,
-                // resolved by `resolve_deploy_path_rt` — a stem (`"c"` tries
-                // `c.fitsh`, then `c.code`), an exact `.fitsh` source, or an
-                // exact `.code` artifact; any other extension is a directed
-                // resolution error, and the old "exact existing path wins,
-                // any extension" law is retired there (the `--deploy
-                // Name=path` CLI rides the same law). Same grammar as the
-                // lockscript instance map (`account X = Script { KEY: value
-                // … }`): keys in any order, optional commas, each key at
-                // most once; `{ }` is the all-defaults deploy.
-                // REFACTOR-LIST §3.3: the gas_max and construct slots accept
-                // a `const` name reference (the const's value undergoes the
-                // same checks as a literal; the by slot is a symbol lookup
-                // already).
-                loop {
-                    c.skip_commas();
-                    if matches!(c.peek(), Some(Token::Partition('}'))) {
-                        c.next();
-                        break;
-                    }
-                    let key = match c.next() {
-                        Some(Token::Identifier(k)) => k.clone(),
-                        other => {
-                            return Err(c.err(format!(
-                                "deploy '{name}' expects a map key (src / by / gas_max / \
-                                 construct), a NAME: value binding, or '}}', got {}",
-                                token_desc(&other.cloned())
-                            )));
-                        }
-                    };
-                    c.eat_keyword(KwTy::Colon)?;
-                    match key.as_str() {
-                        "src" => {
-                            if dep.lib_path.is_some() {
-                                return Err(
-                                    c.err(format!("deploy '{name}': duplicate map key 'src'"))
-                                );
-                            }
-                            let stem = match c.next() {
-                                Some(Token::Bytes(b)) => {
-                                    String::from_utf8(b.clone()).map_err(|_| {
-                                        c.err(format!("deploy '{name}' source name must be UTF-8"))
-                                    })?
-                                }
-                                other => {
-                                    return Err(c.err(format!(
-                                        "deploy '{name}' src expects a source-name \
-                                         string, got {}",
-                                        token_desc(&other.cloned())
-                                    )));
-                                }
-                            };
-                            dep.lib_path = Some(stem);
-                        }
-                        "by" => {
-                            if dep.by.is_some() {
-                                return Err(
-                                    c.err(format!("deploy '{name}': duplicate map key 'by'"))
-                                );
-                            }
-                            dep.by = Some(c.eat_identifier("deploy 'by' account")?);
-                        }
-                        // C6: the key is `gas_max`; the bare `gas` spelling
-                        // is retired with a directed error naming the new
-                        // key.
-                        "gas" => {
-                            return Err(c.err(format!(
-                                "deploy '{name}': map key 'gas' is retired — \
-                                 write 'gas_max'"
-                            )));
-                        }
-                        "gas_max" => {
-                            if dep.gas.is_some() {
-                                return Err(
-                                    c.err(format!("deploy '{name}': duplicate map key 'gas_max'"))
-                                );
-                            }
-                            dep.gas = Some(parse_gas_max_slot(&mut c, &name, &out.consts)?);
-                        }
-                        "construct" => {
-                            if dep.construct.is_some() {
-                                return Err(c.err(format!(
-                                    "deploy '{name}': duplicate map key 'construct'"
-                                )));
-                            }
-                            dep.construct = Some(parse_construct_slot(&mut c, &name, &out.consts)?);
-                        }
-                        // C9 wire-B (plan tasks 8/9): any other key is a brace
-                        // BINDING for the deployed unit — the same grammar the
-                        // lockscript instance map uses (`KEY: value`, value =
-                        // account name / integer / bool / address). Built-in
-                        // keys won by match order above (a binding cannot
-                        // shadow `src` / `by` / `gas_max` / `construct`);
-                        // binding names keep their spelling (no case rules:
-                        // `Src` is a binding, `src` is the built-in). Slot
-                        // matching happens at plan time — a name that hits no
-                        // slot of the unit is a directed error there.
-                        other => {
-                            if dep.bindings.iter().any(|(n, _)| n == &other) {
-                                return Err(c.err(format!(
-                                    "deploy '{name}': binding '{other}' is overridden twice"
-                                )));
-                            }
-                            dep.bindings
-                                .push((other.to_string(), c.parse_instance_const()?));
-                        }
-                    }
+            "by" => {
+                if dep.by.is_some() {
+                    return Err(c.err(format!("deploy '{name}': duplicate map key 'by'")));
                 }
-                out.decl_order.push(dep.name.clone());
-                out.steps.push(StepRt::Deploy(dep));
+                dep.by = Some(c.eat_identifier("deploy 'by' account")?);
             }
-            Some(Token::Keyword(KwTy::Const)) => {
-                c.next();
-                let line = c.line();
-                let name = c.eat_identifier("const name")?;
-                // PLAN §value (B2): the optional declared type — `const NAME: u64
-                // = ..` / `const FLAG: bool = true`, syntax parity with the
-                // contract-block const. The resolved value (literal or
-                // chain-fed, IMP-3) must fit the declared family (checked
-                // after it resolves below).
-                let explicit_ty = if matches!(c.peek(), Some(Token::Keyword(KwTy::Colon))) {
-                    c.next();
-                    let ty_token = c.next().cloned();
-                    let Some(ty) = ty_token.as_ref().and_then(section_const_ty) else {
-                        return Err(c.err(format!(
-                            "const '{name}' type invalid (expected \
-                             u8/u16/u32/u64/u128/bytes/address/bool)"
-                        )));
-                    };
-                    Some(ty)
-                } else {
-                    None
-                };
-                // PLAN §value (IMP-3): the initial value is OPTIONAL — `const
-                // NAME: ty` takes its value from the SAME folded override
-                // chain as the contract const (source init < fitsh.toml
-                // [const] < state.json `const`/contract-addr anchors < CLI
-                // --const). A written initial value stays the
-                // lowest-priority default: a same-name chain entry replaces
-                // it.
-                let mut crt = if !matches!(c.peek(), Some(Token::Keyword(KwTy::Assign))) {
-                    // No written value: the folded chain must carry the
-                    // name — otherwise the contract const's directed
-                    // all-sources-empty error names this const.
-                    let Some((_, over)) = const_overrides.iter().find(|(n, _)| n == &name) else {
-                        return Err(c.err(format!(
-                            "const '{name}' has no initial value and no override provides one \
-                             (set [const] {name} = … in fitsh.toml, pass --const {name}=…, \
-                             or add a state.json const/addr entry)"
-                        )));
-                    };
-                    const_override_rt(&name, over, &c, line)?
-                } else {
-                    c.eat_keyword(KwTy::Assign)?;
-                    // C8 (plan §C8 task 4): the SAME definition-style constant
-                    // expression the contract const runs
-                    // (vm/src/lang/const_expr.rs) — integer arithmetic /
-                    // shift / bitwise ops over the shared C3 folder, type
-                    // suffixes, earlier const names, and the `++` bytes chain
-                    // (REFACTOR-LIST §3.3: the derived bytes then serve a
-                    // deploy map's construct slot, the const-hoisting form).
-                    // The expression is self-delimiting: precedence climbing
-                    // stops at any sibling token, so the next declaration
-                    // terminates it.
-                    let start = c.i;
-                    let toks: &[Token] = c.toks;
-                    let spans: &[TokenSpan] = c.spans;
-                    let spans_len = spans.len().saturating_sub(1);
-                    let line_at = move |off: usize| -> u32 {
-                        spans
-                            .get((start + off).min(spans_len))
-                            .map(|s| s.line)
-                            .unwrap_or(0)
-                    };
-                    // Earlier section consts are the reference set (their
-                    // compile-time values substitute in — definition-site
-                    // references never become slots).
-                    let consts_lookup: Vec<(String, Box<dyn vm::ir::IRNode>)> = out
-                        .consts
-                        .iter()
-                        .map(|cst| (cst.name.clone(), dyn_clone::clone_box(cst.node.as_ref())))
-                        .collect();
-                    let (expr, consumed) =
-                        vm::lang::parse_const_expr(&toks[start..], &consts_lookup, |off, msg| {
-                            format!("line {}: {}", line_at(off), msg)
-                        })?;
-                    c.i = start + consumed;
-                    let mut lit = ConstRt {
-                        name: name.clone(),
-                        node: expr.node,
-                        value: expr.value,
-                        line,
-                    };
-                    // Validate the written default under its declared type before an
-                    // override can replace it (same law as contract consts in parse_top.rs).
-                    if let Some(ty) = explicit_ty {
-                        validate_section_const_ty(&name, &mut lit, ty, &c)?;
-                    }
-                    // PLAN §value: levels 2–4 replace the written level-1 default.
-                    match const_overrides.iter().find(|(n, _)| n == &name) {
-                        Some((_, over)) => {
-                            let over_rt = const_override_rt(&name, over, &c, line)?;
-                            if explicit_ty.is_none()
-                                && !vm::lang::is_const_same_cluster(
-                                    over_rt.value.ty(),
-                                    lit.value.ty(),
-                                )
-                            {
-                                return Err(c.err(format!(
-                                    "const '{name}': value (type '{}') does not fit the declared \
-                                     type {} (outside same-cluster domain)",
-                                    over_rt.value.ty().name(),
-                                    lit.value.ty().name()
-                                )));
-                            }
-                            over_rt
-                        }
-                        None => lit,
-                    }
-                };
-                if let Some(ty) = explicit_ty {
-                    validate_section_const_ty(&name, &mut crt, ty, &c)?;
-                }
-                out.consts.push(crt);
-                out.decl_order.push(name);
-            }
-            Some(Token::Keyword(KwTy::Function)) => {
-                let line = c.line();
-                let start = c.i;
-                // Locate the body `{ .. }` (params / `-> T` keep paren
-                // depth > 0); a sibling declaration first = no body.
-                let mut j = start + 1;
-                let mut depth = 0usize;
-                let body_open = loop {
-                    match c.toks.get(j) {
-                        None => {
-                            return Err(c.err(format!(
-                                "function declaration at line {line} is not closed"
-                            )));
-                        }
-                        Some(Token::Partition('(')) => {
-                            depth += 1;
-                            j += 1;
-                        }
-                        Some(Token::Partition(')')) => {
-                            depth = depth.saturating_sub(1);
-                            j += 1;
-                        }
-                        // BTP T6: the sibling set grew to storage/advance —
-                        // a function may legitimately be NAMED one of those
-                        // words (`function advance() { .. }`), so the token
-                        // right after `function` (the name) never counts as
-                        // a sibling.
-                        Some(t) if depth == 0 && j > start + 1 && starts_sibling_decl(t) => {
-                            return Err(c.err(format!(
-                                "function declaration at line {line} has no {{ .. }} body \
-                                 (external / bytecode / rv64im / bodyless forms are not \
-                                 part of the test-file grammar)"
-                            )));
-                        }
-                        Some(Token::Partition('{')) if depth == 0 => break j,
-                        _ => j += 1,
-                    }
-                };
-                let mut k = body_open + 1;
-                let mut bd = 1usize;
-                while bd > 0 {
-                    match c.toks.get(k) {
-                        Some(Token::Partition('{')) => bd += 1,
-                        Some(Token::Partition('}')) => bd -= 1,
-                        None => {
-                            return Err(c.err(format!(
-                                "function declaration at line {line} is not closed"
-                            )));
-                        }
-                        _ => {}
-                    }
-                    k += 1;
-                }
-                let body_close = k - 1; // index of the closing '}'
-                // Extract the declaration through the WP-C scanner — the
-                // single signature authority shared with the splice engine.
-                let fns = scan_unit_functions(
-                    &c.toks[start..=body_close],
-                    &c.spans[start..=body_close],
-                    Some(file_label),
-                )
-                .map_err(|e| format!("{file_label}: section '{sec_name}': {e}"))?;
-                let f = match fns.as_slice() {
-                    [one] => one,
-                    _ => {
-                        return Err(c.err(format!(
-                            "function declaration at line {line} is not a plain \
-                             `function [inline] name(params) [-> T] {{ .. }}` declaration"
-                        )));
-                    }
-                };
-                let mut params: Vec<(String, ValueTy)> = Vec::with_capacity(f.params.len());
-                for (pname, pty) in &f.params {
-                    let Some(ty) = pty else {
-                        return Err(c.err(format!(
-                            "parameter '{pname}' of function '{}' must declare a type \
-                             (test-file functions are main-calls / roots / inline helpers — \
-                             all typed)",
-                            f.name
-                        )));
-                    };
-                    params.push((pname.clone(), *ty));
-                }
-                out.functions.push(FuncRt {
-                    name: f.name.clone(),
-                    inline: f.is_inline,
-                    params,
-                    ret_ty: f.ret_ty,
-                    param_structs: f.param_structs.clone(),
-                    ret_struct: f.ret_struct.clone(),
-                    param_containers: f.param_containers.clone(),
-                    ret_container: f.ret_container.clone(),
-                    body_tokens: f.tokens.clone(),
-                    body_spans: f.spans.clone(),
-                    line,
-                });
-                c.i = body_close + 1;
-            }
-            other => {
-                let other = other.cloned();
-                // BTP T6: the retired step-DSL's `expect_revert` gets a
-                // directed error pointing at the new shape.
-                if let Some(Token::Identifier(w)) = &other
-                    && w == "expect_revert"
-                {
-                    return Err(c.err(
-                        "expect_revert is no longer supported — submit in a test \
-                             root and assert the receipt (r[\"ok\"] == false, \
-                             r[\"error\"] = the error text)",
-                    ));
-                }
-                // T9 D7: the F8.3 Levenshtein "did you mean" suffix is
-                // retired — the closed set listing below stays as the only
-                // guidance (GP-B1 T2: it names the six binding keywords; a
-                // retired `balance` / `storage` / `advance` line lands here
-                // as the same unexpected-statement error).
+            // C6: the key is `gas_max`; the bare `gas` spelling
+            // is retired with a directed error naming the new
+            // key.
+            "gas" => {
                 return Err(c.err(format!(
-                    "unexpected {} in test section (the declaration area is the closed \
-                     set account / define / include / deploy / const / lib / struct / \
-                     function; world writes are the test.* hooks inside the roots)",
-                    token_desc(&other)
+                    "deploy '{name}': map key 'gas' is retired — \
+                     write 'gas_max'"
                 )));
+            }
+            "gas_max" => {
+                if dep.gas.is_some() {
+                    return Err(c.err(format!("deploy '{name}': duplicate map key 'gas_max'")));
+                }
+                dep.gas = Some(parse_gas_max_slot(c, &name, &out.consts)?);
+            }
+            "construct" => {
+                if dep.construct.is_some() {
+                    return Err(c.err(format!("deploy '{name}': duplicate map key 'construct'")));
+                }
+                dep.construct = Some(parse_construct_slot(c, &name, &out.consts)?);
+            }
+            // C9 wire-B (plan tasks 8/9): any other key is a brace
+            // BINDING for the deployed unit — the same grammar the
+            // lockscript instance map uses (`KEY: value`, value =
+            // account name / integer / bool / address). Built-in
+            // keys won by match order above (a binding cannot
+            // shadow `src` / `by` / `gas_max` / `construct`);
+            // binding names keep their spelling (no case rules:
+            // `Src` is a binding, `src` is the built-in). Slot
+            // matching happens at plan time — a name that hits no
+            // slot of the unit is a directed error there.
+            other => {
+                if dep.bindings.iter().any(|(n, _)| n == &other) {
+                    return Err(c.err(format!(
+                        "deploy '{name}': binding '{other}' is overridden twice"
+                    )));
+                }
+                dep.bindings
+                    .push((other.to_string(), c.parse_instance_const()?));
             }
         }
     }
+    out.decl_order.push(dep.name.clone());
+    out.steps.push(StepRt::Deploy(dep));
+    Ok(())
+}
 
-    // One namespace across every top-level name (§3.2.3) — every repeat is
-    // a redeclaration (REFACTOR-LIST §5.4: the one-name-per-section law
-    // covers bare imports, RHS declarations and include-merged names
-    // alike).
-    //
-    // plan §domain-table: `test` and `main` are the segment's reserved slot-binding
-    // names — accounts, deploys, consts, macros, functions and `lib` rows
-    // alike may not take them (anything that would collide with the slot
-    // lines). Contract blocks are exempt (the reservation is a debug-segment
-    // law; `parse_top.rs` knows no such rule).
+/// One `const [NAME: ty] [= expr]` production: the declared-type face (PLAN
+/// §value B2), the value-less override-chain face (IMP-3), the written
+/// definition-style const expression (C8) and the override replacement
+/// (with the DEF-h2-1 binding-sweep hits). Validations ride
+/// [`validate_section_const_ty`].
+fn parse_const_decl(
+    c: &mut Cursor<'_>,
+    out: &mut SectionRt,
+    const_overrides: &[(String, vm::fitshc::ConstOverride)],
+) -> Result<(), String> {
+    c.next();
+    let line = c.line();
+    let name = c.eat_identifier("const name")?;
+    // PLAN §value (B2): the optional declared type — `const NAME: u64
+    // = ..` / `const FLAG: bool = true`, syntax parity with the
+    // contract-block const. The resolved value (literal or
+    // chain-fed, IMP-3) must fit the declared family (checked
+    // after it resolves below).
+    let explicit_ty = if matches!(c.peek(), Some(Token::Keyword(KwTy::Colon))) {
+        c.next();
+        let ty_token = c.next().cloned();
+        let Some(ty) = ty_token.as_ref().and_then(section_const_ty) else {
+            return Err(c.err(format!(
+                "const '{name}' type invalid (expected \
+                 u8/u16/u32/u64/u128/bytes/address/bool)"
+            )));
+        };
+        Some(ty)
+    } else {
+        None
+    };
+    // PLAN §value (IMP-3): the initial value is OPTIONAL — `const
+    // NAME: ty` takes its value from the SAME folded override
+    // chain as the contract const (source init < fitsh.toml
+    // [const] < state.json `const`/contract-addr anchors < CLI
+    // --const). A written initial value stays the
+    // lowest-priority default: a same-name chain entry replaces
+    // it.
+    let mut crt = if !matches!(c.peek(), Some(Token::Keyword(KwTy::Assign))) {
+        // No written value: the folded chain must carry the
+        // name — otherwise the contract const's directed
+        // all-sources-empty error names this const.
+        let Some((_, over)) = const_overrides.iter().find(|(n, _)| n == &name) else {
+            return Err(c.err(format!(
+                "const '{name}' has no initial value and no override provides one \
+                 (set [const] {name} = … in fitsh.toml, pass --const {name}=…, \
+                 or add a state.json const/addr entry)"
+            )));
+        };
+        // DEF-h2-1: the chain value compiles in here — the sweep
+        // must not report this name as matched-nowhere.
+        binding_hit(&name);
+        const_override_rt(&name, over, c, line)?
+    } else {
+        c.eat_keyword(KwTy::Assign)?;
+        // C8 (plan §C8 task 4): the SAME definition-style constant
+        // expression the contract const runs
+        // (vm/src/lang/const_expr.rs) — integer arithmetic /
+        // shift / bitwise ops over the shared C3 folder, type
+        // suffixes, earlier const names, and the `++` bytes chain
+        // (REFACTOR-LIST §3.3: the derived bytes then serve a
+        // deploy map's construct slot, the const-hoisting form).
+        // The expression is self-delimiting: precedence climbing
+        // stops at any sibling token, so the next declaration
+        // terminates it.
+        let start = c.i;
+        let toks: &[Token] = c.toks;
+        let spans: &[TokenSpan] = c.spans;
+        let spans_len = spans.len().saturating_sub(1);
+        let line_at = move |off: usize| -> u32 {
+            spans
+                .get((start + off).min(spans_len))
+                .map(|s| s.line)
+                .unwrap_or(0)
+        };
+        // Earlier section consts are the reference set (their
+        // compile-time values substitute in — definition-site
+        // references never become slots).
+        let consts_lookup: Vec<(String, Box<dyn vm::ir::IRNode>)> = out
+            .consts
+            .iter()
+            .map(|cst| (cst.name.clone(), dyn_clone::clone_box(cst.node.as_ref())))
+            .collect();
+        let (expr, consumed) =
+            vm::lang::parse_const_expr(&toks[start..], &consts_lookup, |off, msg| {
+                format!("line {}: {}", line_at(off), msg)
+            })?;
+        c.i = start + consumed;
+        let mut lit = ConstRt {
+            name: name.clone(),
+            node: expr.node,
+            value: expr.value,
+            line,
+        };
+        // Validate the written default under its declared type before an
+        // override can replace it (same law as contract consts in parse_top.rs).
+        if let Some(ty) = explicit_ty {
+            validate_section_const_ty(&name, &mut lit, ty, c)?;
+        }
+        // PLAN §value: levels 2–4 replace the written level-1 default.
+        match const_overrides.iter().find(|(n, _)| n == &name) {
+            Some((_, over)) => {
+                // DEF-h2-1: the chain value replaces the written
+                // default — record the hit so the sweep does not
+                // report a name that did compile in.
+                binding_hit(&name);
+                let over_rt = const_override_rt(&name, over, c, line)?;
+                if explicit_ty.is_none()
+                    && !vm::lang::is_const_same_cluster(over_rt.value.ty(), lit.value.ty())
+                {
+                    return Err(c.err(format!(
+                        "const '{name}': value (type '{}') does not fit the declared \
+                         type {} (outside same-cluster domain)",
+                        over_rt.value.ty().name(),
+                        lit.value.ty().name()
+                    )));
+                }
+                over_rt
+            }
+            None => lit,
+        }
+    };
+    if let Some(ty) = explicit_ty {
+        validate_section_const_ty(&name, &mut crt, ty, c)?;
+    }
+    out.consts.push(crt);
+    out.decl_order.push(name);
+    Ok(())
+}
+
+/// One `function [inline] name(params) [-> T] { .. }` declaration: the body
+/// braces are located first (a sibling declaration first = the bodyless
+/// directed error; `function advance()` may NAMED itself carry a retired
+/// word — the name token never counts as a sibling), then the signature
+/// extracts through the WP-C scanner ([`scan_unit_functions`], the single
+/// signature authority shared with the splice engine).
+fn parse_function_decl(
+    c: &mut Cursor<'_>,
+    out: &mut SectionRt,
+    file_label: &str,
+    sec_name: &str,
+) -> Result<(), String> {
+    let line = c.line();
+    let start = c.i;
+    // Locate the body `{ .. }` (params / `-> T` keep paren
+    // depth > 0); a sibling declaration first = no body.
+    let mut j = start + 1;
+    let mut depth = 0usize;
+    let body_open = loop {
+        match c.toks.get(j) {
+            None => {
+                return Err(c.err(format!("function declaration at line {line} is not closed")));
+            }
+            Some(Token::Partition('(')) => {
+                depth += 1;
+                j += 1;
+            }
+            Some(Token::Partition(')')) => {
+                depth = depth.saturating_sub(1);
+                j += 1;
+            }
+            // BTP T6: the sibling set grew to storage/advance —
+            // a function may legitimately be NAMED one of those
+            // words (`function advance() { .. }`), so the token
+            // right after `function` (the name) never counts as
+            // a sibling.
+            Some(t) if depth == 0 && j > start + 1 && starts_sibling_decl(t) => {
+                return Err(c.err(format!(
+                    "function declaration at line {line} has no {{ .. }} body \
+                     (external / bytecode / rv64im / bodyless forms are not \
+                     part of the test-file grammar)"
+                )));
+            }
+            Some(Token::Partition('{')) if depth == 0 => break j,
+            _ => j += 1,
+        }
+    };
+    let mut k = body_open + 1;
+    let mut bd = 1usize;
+    while bd > 0 {
+        match c.toks.get(k) {
+            Some(Token::Partition('{')) => bd += 1,
+            Some(Token::Partition('}')) => bd -= 1,
+            None => {
+                return Err(c.err(format!("function declaration at line {line} is not closed")));
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    let body_close = k - 1; // index of the closing '}'
+    // Extract the declaration through the WP-C scanner — the
+    // single signature authority shared with the splice engine.
+    let fns = scan_unit_functions(
+        &c.toks[start..=body_close],
+        &c.spans[start..=body_close],
+        Some(file_label),
+    )
+    .map_err(|e| format!("{file_label}: section '{sec_name}': {e}"))?;
+    let f = match fns.as_slice() {
+        [one] => one,
+        _ => {
+            return Err(c.err(format!(
+                "function declaration at line {line} is not a plain \
+                 `function [inline] name(params) [-> T] {{ .. }}` declaration"
+            )));
+        }
+    };
+    let mut params: Vec<(String, ValueTy)> = Vec::with_capacity(f.params.len());
+    for (pname, pty) in &f.params {
+        let Some(ty) = pty else {
+            return Err(c.err(format!(
+                "parameter '{pname}' of function '{}' must declare a type \
+                 (test-file functions are main-calls / roots / inline helpers — \
+                 all typed)",
+                f.name
+            )));
+        };
+        params.push((pname.clone(), *ty));
+    }
+    out.functions.push(FuncRt {
+        name: f.name.clone(),
+        inline: f.is_inline,
+        params,
+        ret_ty: f.ret_ty,
+        param_structs: f.param_structs.clone(),
+        ret_struct: f.ret_struct.clone(),
+        param_containers: f.param_containers.clone(),
+        ret_container: f.ret_container.clone(),
+        body_tokens: f.tokens.clone(),
+        body_spans: f.spans.clone(),
+        line,
+    });
+    c.i = body_close + 1;
+    Ok(())
+}
+
+/// The closed-set error for any token that starts no production of the
+/// declaration area. BTP T6: the retired step-DSL's `expect_revert` gets a
+/// directed error pointing at the new shape. T9 D7: the F8.3 Levenshtein
+/// "did you mean" suffix is retired — the closed set listing stays as the
+/// only guidance (a retired `balance` / `storage` / `advance` line lands
+/// here as the same unexpected-statement error).
+fn unexpected_statement_error(c: &Cursor<'_>, other: Option<&Token>) -> String {
+    let other = other.cloned();
+    if let Some(Token::Identifier(w)) = &other
+        && w == "expect_revert"
+    {
+        return c.err(
+            "expect_revert is no longer supported — submit in a test \
+             root and assert the receipt (r[\"ok\"] == false, \
+             r[\"error\"] = the error text)",
+        );
+    }
+    c.err(format!(
+        "unexpected {} in test section (the declaration area is the closed \
+         set account / define / include / deploy / const / lib / struct / \
+         function; world writes are the test.* hooks inside the roots)",
+        token_desc(&other)
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Post-parse passes (namespace, macro expansion, retirement scans)
+// ---------------------------------------------------------------------------
+
+/// One namespace across every top-level name (§3.2.3) — every repeat is
+/// a redeclaration (REFACTOR-LIST §5.4: the one-name-per-section law
+/// covers bare imports, RHS declarations and include-merged names
+/// alike).
+///
+/// plan §domain-table: `test` and `main` are the segment's reserved slot-binding
+/// names — accounts, deploys, consts, macros, functions and `lib` rows
+/// alike may not take them (anything that would collide with the slot
+/// lines). Contract blocks are exempt (the reservation is a debug-segment
+/// law; `parse_top.rs` knows no such rule).
+fn claim_section_names(out: &SectionRt) -> Result<(), String> {
     let mut seen: BTreeMap<String, String> = BTreeMap::new();
     let mut claim = |kind: &str, name: &str, line: u32| -> Result<(), String> {
         // The lib rows ARE the slot declarations — `lib main`/`lib test`
@@ -939,26 +1005,33 @@ pub(super) fn parse_section_body(
     for f in &out.functions {
         claim("function", &f.name, f.line)?;
     }
+    Ok(())
+}
 
-    // CHANGES C7 (the segment expansion pass): every function body expands
-    // its `macro` invocations ONCE, here — BEFORE compose.rs's role scan
-    // and every compile path run (macro-hidden `main.` / `test.` call
-    // points join the static scans; the test-domain compiles carry no
-    // macro table anymore — `compile_body_with_macros` keeps expansion for
-    // the contract domain). The reserved-name set is the WHOLE SECTION:
-    // every identifier the section carries (any body, macro body or
-    // declaration) blocks a hygiene rename, not just the expanding body's
-    // own names. Expansion runs even with an empty table so a stray
-    // `macro f(..)` invocation is the same directed error, one stage
-    // earlier.
-    //
-    // The assert rewrite stays with the compile entries (it runs on the
-    // EXPANDED bodies these now carry — `compile_call_body_unit_structs`
-    // / `compile_maincall_template` / `FuncRt::to_splice_fn` all rewrite):
-    // a macro-body assert inherits the invocation site's span through the
-    // expansion, so its `require <line>` reports the call site, and the
-    // driver's assert-line site collection keeps scanning the raw `assert`
-    // tokens (resolve.rs `collect_assert_lines`).
+/// CHANGES C7 (the segment expansion pass): every function body expands
+/// its `macro` invocations ONCE, here — BEFORE compose.rs's role scan
+/// and every compile path run (macro-hidden `main.` / `test.` call
+/// points join the static scans; the test-domain compiles carry no
+/// macro table anymore — `compile_body_with_macros` keeps expansion for
+/// the contract domain). The reserved-name set is the WHOLE SECTION:
+/// every identifier the section carries (any body, macro body or
+/// declaration) blocks a hygiene rename, not just the expanding body's
+/// own names. Expansion runs even with an empty table so a stray
+/// `macro f(..)` invocation is the same directed error, one stage
+/// earlier.
+///
+/// The assert rewrite stays with the compile entries (it runs on the
+/// EXPANDED bodies these now carry — `compile_call_body_unit_structs`
+/// / `compile_maincall_template` / `FuncRt::to_splice_fn` all rewrite):
+/// a macro-body assert inherits the invocation site's span through the
+/// expansion, so its `require <line>` reports the call site, and the
+/// driver's assert-line site collection keeps scanning the raw `assert`
+/// tokens (resolve.rs `collect_assert_lines`).
+fn expand_section_macros(
+    out: &mut SectionRt,
+    toks: &[Token],
+    file_label: &str,
+) -> Result<(), String> {
     let mut reserved: Vec<String> = Vec::new();
     for token in toks.iter() {
         if let Some(name) = token.ident_text()
@@ -989,17 +1062,20 @@ pub(super) fn parse_section_body(
         f.body_tokens = tokens;
         f.body_spans = spans;
     }
+    Ok(())
+}
 
-    // CHANGES C7: the positional receipt subscript (`r[0]`, `r[1]`, …) is
-    // retired — receipts are maps now (keys ok / error / code /
-    // gas_compute / gas_resource / gas_storage; deploy receipts add
-    // `address`). A subscript on a receipt-carrying name is a directed
-    // compile error naming the map keys; `r["ok"]` is the successor
-    // spelling. A name is receipt-carrying when the same body binds it
-    // from `main.<name>(..)`, `test.submit(..)`, `test.deploy(..)` or
-    // `test.update(..)` (values these return ARE receipts; a helper
-    // parameter receiving a receipt stays outside this scan and answers
-    // with the runtime keyed-read error instead).
+/// CHANGES C7: the positional receipt subscript (`r[0]`, `r[1]`, …) is
+/// retired — receipts are maps now (keys ok / error / code /
+/// gas_compute / gas_resource / gas_storage; deploy receipts add
+/// `address`). A subscript on a receipt-carrying name is a directed
+/// compile error naming the map keys; `r["ok"]` is the successor
+/// spelling. A name is receipt-carrying when the same body binds it
+/// from `main.<name>(..)`, `test.submit(..)`, `test.deploy(..)` or
+/// `test.update(..)` (values these return ARE receipts; a helper
+/// parameter receiving a receipt stays outside this scan and answers
+/// with the runtime keyed-read error instead).
+fn check_receipt_subscripts(out: &SectionRt, file_label: &str) -> Result<(), String> {
     for f in &out.functions {
         if let Some((name, line)) = first_receipt_subscript(&f.body_tokens, &f.body_spans) {
             return Err(format!(
@@ -1011,12 +1087,15 @@ pub(super) fn parse_section_body(
             ));
         }
     }
+    Ok(())
+}
 
-    // plan §domain-table: a segment that uses `main.` / `test.` MUST declare the
-    // pair at its top (`lib main = 255`, `lib test = 254`). The scan covers
-    // every function of the segment (roots, main-calls, inline helpers —
-    // the unit scope rides the same set); the missing declaration is a
-    // compile error here, before any unit compiles.
+/// plan §domain-table: a segment that uses `main.` / `test.` MUST declare the
+/// pair at its top (`lib main = 255`, `lib test = 254`). The scan covers
+/// every function of the segment (roots, main-calls, inline helpers —
+/// the unit scope rides the same set); the missing declaration is a
+/// compile error here, before any unit compiles.
+fn check_reserved_lib_pair(out: &SectionRt, file_label: &str) -> Result<(), String> {
     let declares_main = out.libs.iter().any(|l| l.is_main());
     let declares_test = out.libs.iter().any(|l| l.is_test());
     for f in &out.functions {
@@ -1037,7 +1116,7 @@ pub(super) fn parse_section_body(
             ));
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

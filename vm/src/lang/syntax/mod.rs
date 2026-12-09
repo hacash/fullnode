@@ -98,6 +98,20 @@ struct ScopeMark {
     bound: Vec<(String, u8)>,
 }
 
+/// DEF-h11-1 (hard-b5): the recursive-descent parser has no stack budget of
+/// its own — a deeply nested source died with SIGABRT (stack overflow, an
+/// uncatchable abort, not a panic) around 540 nested `(` levels in the debug
+/// build, while 512 compile green (measured bisection: 520 ok / 540 abort;
+/// h11 lane log). Every syntactic nesting level — parenthesized groups,
+/// index chains, value containers, nested statement blocks, chained
+/// assignments — funnels through `parse_item`, so that call is the one
+/// place to count the budget: past `MAX_PARSE_DEPTH` the parser answers a
+/// located, directed error instead of crashing. The cap sits just above the
+/// empirically green leg (512, pinned by the ft limits suite) and below the
+/// measured crash threshold, so nothing it rejects would have compiled
+/// anyway; realistic sources nest well under 100 levels.
+pub(super) const MAX_PARSE_DEPTH: usize = 520;
+
 #[derive(Default)]
 struct ParserModeV2 {
     expect_retval: bool,
@@ -110,6 +124,9 @@ struct ParserModeV2 {
     // splice has no frame of its own); the splicer's top-level loop handles
     // the tail `return`/`end` itself, before parse_item sees them.
     in_splice: bool,
+    // DEF-h11-1: current recursive-descent nesting depth, incremented per
+    // `parse_item` entry and restored on exit (see `MAX_PARSE_DEPTH`).
+    parse_depth: usize,
 }
 
 #[derive(Default)]

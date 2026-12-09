@@ -1,7 +1,28 @@
 use super::*;
 
 impl Syntax {
+    /// DEF-h11-1: the recursion budget of the recursive-descent parser.
+    /// Every syntactic nesting level enters through here (statement blocks,
+    /// `(..)` groups, index keys, container elements, assign RHS); past
+    /// `MAX_PARSE_DEPTH` the parse answers a located, directed error instead
+    /// of overflowing the stack (SIGABRT — an uncatchable abort).
     pub(super) fn parse_item(&mut self) -> Ret<Option<Box<dyn IRNode>>> {
+        self.mode.parse_depth += 1;
+        if self.mode.parse_depth > MAX_PARSE_DEPTH {
+            self.mode.parse_depth -= 1;
+            return Err(self.err_here(format!(
+                "source nests deeper than the parser depth cap of {MAX_PARSE_DEPTH} levels \
+                 (parentheses, index chains, containers, nested blocks and chained \
+                 assignments all count) — flatten it, e.g. bind intermediate values \
+                 to locals"
+            )));
+        }
+        let res = self.parse_item_nested();
+        self.mode.parse_depth -= 1;
+        res
+    }
+
+    fn parse_item_nested(&mut self) -> Ret<Option<Box<dyn IRNode>>> {
         if self.cursor.at_end() {
             return Ok(None);
         }

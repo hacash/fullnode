@@ -1,4 +1,8 @@
-//! `fitshc image`: `.rs` kernel → container bytes.
+//! `fitshc image`: `.rs`/`.fitsh` kernel → container bytes.
+//!
+//! The container lands at `-o`, else at the default artifact path
+//! `<target>/<flavor>/<name>.hcf1` — the same root `build` uses. `--hex`
+//! moves the summary to stderr and prints the `0x…` bytes on stdout.
 
 use super::*;
 use fitshc::meta::{infer_kernel_has_input, parse_kernel_meta};
@@ -55,7 +59,7 @@ pub(super) fn cmd_image(args: &[String]) -> Result<(), String> {
         cap: &cap,
         strict: common.strict,
         cache_root: None,
-        no_cache: common.no_cache,
+        no_cache: false,
         rustc_pin: None,
     }
     .build()?;

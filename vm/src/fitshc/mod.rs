@@ -2,6 +2,27 @@
 //! maps. Ported from fullnodedev `vm/src/fitshc` (synced
 //! at fullnodedev 4de8acc); the IR→bytecode helpers below keep the pre-port
 //! `vm::fitshc` tooling surface (IR payload compilation without source).
+//!
+//! Compile pipeline and module layout (dependency direction top → down):
+//! - [`compiler`] — the pipeline entry: flavor passes, the parse funnel and
+//!   the C9 burn relocation phase (`compiler::relocate`), plus the compile
+//!   wrapper surface re-exported below.
+//! - [`parse_top`] / [`parse_func`] — the sequential contract parse (the
+//!   error authority for every grammar question the pre-scans leave open).
+//! - [`collect`] — the lenient token-level pre-scans the build tool and the
+//!   cross-contract checks are built on (`calc_request` / `decl_scan` /
+//!   `units` / `headers` phase submodules behind a facade).
+//! - [`macro_expand`] / [`call_body`] / [`compile_body`] — statement macro
+//!   hygiene, call-site body splicing and the final IR → bytecode lowering.
+//! - [`debug_flavor`] / [`debug_section`] — the debug/release flavor strip
+//!   and the top-level test-section carving (T6/T7).
+//! - [`burn`] / [`lockscript`] / [`kernel`] — the burn wiring consumers of
+//!   the relocation tables, the lockscript compile and the rv64im kernel.
+//! - [`state`] — the parse-session state and the external body/header
+//!   inputs threaded through the pipeline.
+//!
+//! The `pub use` surface below is the frozen cross-crate API (fitshc crate
+//! and the sim/test tooling consume it): names and paths stay put.
 
 pub mod burn;
 pub mod call_body;
@@ -47,6 +68,9 @@ mod l1_modeling_tests;
 mod min_cast_tests;
 #[cfg(test)]
 mod struct_value_tests;
+/// Shared test-helper layer for the suites above (see the module doc).
+#[cfg(test)]
+pub(crate) mod tests_common;
 #[cfg(test)]
 mod unit_splice_tests;
 #[cfg(test)]
@@ -59,10 +83,10 @@ mod wp5_assert_lines_tests;
 pub use collect::{
     BodylessFunc, CalcRequest, FuncDecl, StructDeclRange, collect_bodyless_functions,
     collect_bodyless_functions_tokens, collect_calc_requests, collect_calc_requests_tokens,
-    collect_contract_refs, collect_func_decls, render_sig_tokens, scan_contract_refs,
-    scan_header_signatures, scan_unit_functions, scan_unit_structs,
+    collect_contract_refs, collect_func_decls, render_sig_tokens, scan_header_signatures,
+    scan_unit_functions, scan_unit_structs,
 };
-pub use compile_body::{LibSlotEntry, compile_body_optlibs, compile_unit_body};
+pub use compile_body::{LibSlotEntry, compile_unit_body};
 
 // ---------------------------------------------------------------------------
 // plan §domain-table — the lib slot bands (the compiler-wide law; the test frontend
@@ -91,11 +115,6 @@ pub const INJECTED_SLOT_MIN: u8 = 200;
 /// error.
 pub const USER_SLOT_MAX: u8 = 199;
 
-/// Clone a boxed IR node (pub wrapper over `dyn_clone::clone_box` for
-/// external consumers such as the fitshc runner).
-pub fn clone_ir_node(node: &(dyn crate::IRNode + 'static)) -> Box<dyn crate::IRNode> {
-    dyn_clone::clone_box(node)
-}
 pub use compile_body::{BodyStats, CompiledCode, compile_body, runtime_bytecode_stats};
 pub use compiler::{
     FlavorCompile, LoadedCompile, compile, compile_only_fn_at, compile_with_names,

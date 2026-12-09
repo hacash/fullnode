@@ -281,9 +281,11 @@ pub fn compile_rv64im_body_kernel_at(
     Ok(buf)
 }
 
-/// Tokenize raw fitsh body source (the CLI keeps the comment-bearing text;
-/// the tokens are re-derived so the compile path is identical to the
-/// library's parser-driven one).
+/// Tokenize raw fitsh body source (`Tokenizer::parse` with the error mapped
+/// to a fault). Convenience for callers that hold kernel body TEXT and need
+/// the token stream the `compile_rv64im_body_kernel*` family consumes; no
+/// span table is produced (use `Tokenizer::parse_with_spans` when spans are
+/// needed).
 pub fn tokenize_body(body: &str) -> Ret<Vec<Token>> {
     Tokenizer::new(body.as_bytes())
         .parse()

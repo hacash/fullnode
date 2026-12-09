@@ -105,26 +105,9 @@ pub struct KernelBuildResult {
 }
 
 /// Default cache root: `$FITSHC_CACHE`, else `$XDG_CACHE_HOME|~/.cache` +
-/// `fitshc`, else the system temp dir. Retained for the unwired shared
-/// cache path; the current build engine always uses a private temp dir.
-pub fn default_cache_root() -> PathBuf {
-    if let Some(p) = std::env::var_os("FITSHC_CACHE") {
-        return PathBuf::from(p);
-    }
-    if let Some(home) = std::env::var_os("XDG_CACHE_HOME")
-        && !home.is_empty()
-    {
-        return PathBuf::from(home).join("fitshc");
-    }
-    for home in [std::env::var_os("HOME"), std::env::var_os("USERPROFILE")] {
-        if let Some(home) = home
-            && !home.is_empty()
-        {
-            return PathBuf::from(home).join(".cache").join("fitshc");
-        }
-    }
-    std::env::temp_dir().join("fitshc-cache")
-}
+/// `fitshc`, else the system temp dir. The unwired shared-cache path this
+/// belonged to (and the function itself) are gone — the current build engine
+/// always uses a private temp dir (see the module docs).
 
 /// Tool binary with env override; the value may carry arguments, e.g.
 /// `FITSHC_CARGO='cargo +nightly'`. This splitting is only sound for
@@ -579,6 +562,211 @@ impl KernelBuildRequest<'_> {
         )
     }
 
+    /// The rustc/cargo version probe of one build: under `[toolchain] rustc`
+    /// both tools answer under `RUSTUP_TOOLCHAIN=<pin>` (the recorded
+    /// versions and the cache key match what the build uses) and the rustc
+    /// must report exactly the pin; otherwise the ambient defaults answer.
+    /// The rustc probe runs the exact program path the cargo build will run
+    /// (`rustc_prog`).
+    fn probe_versions(&self, rustc_prog: &String) -> Result<(String, String), String> {
+        match &self.rustc_pin {
+            Some(pin) => {
+                let rv = version_of(std::slice::from_ref(rustc_prog), "rustc", Some(pin))
+                    .map_err(|e| format!("{e}; run `rustup toolchain install {pin}` first"))?;
+                check_rustc_pin(pin, &rv)?;
+                let cv = tool_version("FITSHC_CARGO", "cargo", Some(pin))
+                    .map_err(|e| format!("{e}; run `rustup toolchain install {pin}` first"))?;
+                Ok((rv, cv))
+            }
+            None => Ok((
+                version_of(std::slice::from_ref(rustc_prog), "rustc", None)?,
+                cargo_version()?,
+            )),
+        }
+    }
+
+    /// Materialize the wrapper crate in the private build directory: the
+    /// generated `src/main.rs` (`#[path]`-pointing at the user's file),
+    /// `Cargo.toml`, the linker script and — for build-std recipes — the
+    /// custom target JSON. Returns the `--target` argument.
+    fn materialize_wrapper(
+        &self,
+        build_dir: &Path,
+        source_path: &Path,
+        recipe: &Recipe,
+        ld_path: &Path,
+    ) -> Result<String, String> {
+        // The user's file is referenced by
+        // absolute `#[path]`, never copied, so `mod helpers;` and rustc
+        // diagnostics keep pointing at the original file.
+        let src_dir = build_dir.join("src");
+        std::fs::create_dir_all(&src_dir)
+            .map_err(|e| format!("create {}: {e} (cache root writable?)", src_dir.display()))?;
+        let wrapper = wrapper_source(
+            &source_path.display().to_string(),
+            self.name,
+            self.has_input,
+        );
+        write_file(&src_dir.join("main.rs"), &wrapper)?;
+        write_file(&build_dir.join("Cargo.toml"), WRAPPER_CARGO_TOML)?;
+        write_file(ld_path, crate::recipe::CONTAINER_LD)?;
+        if let Some((name, spec)) = recipe.target_json.as_ref() {
+            write_file(&build_dir.join(name), spec)?;
+            Ok(build_dir.join(name).display().to_string())
+        } else {
+            Ok(recipe.target.clone())
+        }
+    }
+
+    /// Run the cargo build of the wrapper crate (the crate's only process
+    /// spawn besides the version probes). Hermetic: the flag/toolchain env
+    /// vars listed below are scrubbed/overridden so ambient RUSTFLAGS or a
+    /// foreign rustc wrapper cannot reach the kernel build.
+    #[allow(clippy::too_many_arguments)]
+    fn run_cargo(
+        &self,
+        build_dir: &Path,
+        source_path: &Path,
+        recipe: &Recipe,
+        rustc_prog: &str,
+        target_arg: &str,
+        rustflags: &str,
+    ) -> Result<(), String> {
+        let mut argv = tool("FITSHC_CARGO", "cargo");
+        let mut cmd = Command::new(argv.remove(0));
+        cmd.args(&argv)
+            .arg("build")
+            .arg("--release")
+            .arg("--target")
+            .arg(target_arg)
+            .args(cargo_extra_args(recipe))
+            // Hermetic flag/toolchain environment: ambient RUSTFLAGS /
+            // CARGO_ENCODED_RUSTFLAGS / RUSTC would override ours and break
+            // the layout (`-T` lost) or the cache-key/toolchain agreement;
+            // RUSTC_WRAPPER / RUSTC_WORKSPACE_WRAPPER would interpose a
+            // foreign rustc wrapper into the kernel build (recorded in the
+            // key above, scrubbed here).
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTC")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env("CARGO_ENCODED_RUSTFLAGS", rustflags)
+            .env("CARGO_TARGET_DIR", build_dir.join("target"))
+            .current_dir(build_dir);
+        // [toolchain] rustc pin: make cargo resolve rustc through the pinned
+        // toolchain. FITSHC_RUSTC (validated as one program path above)
+        // still selects the binary; the probe ran the exact value cargo
+        // will execute.
+        if let Some(pin) = &self.rustc_pin {
+            cmd.env("RUSTUP_TOOLCHAIN", pin);
+        }
+        if !env_raw("FITSHC_RUSTC").is_empty() {
+            cmd.env("RUSTC", rustc_prog);
+        }
+        if recipe.build_std {
+            cmd.env("RUSTC_BOOTSTRAP", "1");
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("failed to run cargo: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "rustc failed building kernel '{}' from {} — it must define `{}`:\n{}",
+                self.name,
+                source_path.display(),
+                self.expected_signature(),
+                String::from_utf8_lossy(&out.stderr).trim_end()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Pack the linked ELF into its container and verify it under the
+    /// caller's packing cap (the container format's own ceiling; deploy-time
+    /// capacity is decided elsewhere). Returns the container and its encoded
+    /// bytes.
+    fn pack_and_verify(&self, elf: &[u8]) -> Result<(CalcContainer, Vec<u8>), String> {
+        let container = match self.meta.mem_kib {
+            MemSpec::Auto => pack_elf_min_mem(
+                self.cap,
+                elf,
+                self.meta.profile_byte(),
+                self.meta.input_max,
+                self.meta.output_max,
+            ),
+            MemSpec::KiB(kib) => pack_elf(
+                self.cap,
+                elf,
+                self.meta.profile_byte(),
+                kib,
+                self.meta.input_max,
+                self.meta.output_max,
+            ),
+        }
+        .map_err(|e| self.translate_pack_error(e.to_string()))?;
+        verify_container_with_cap(&container, self.cap)
+            .map_err(|e| self.translate_pack_error(e.to_string()))?;
+        let container_bytes = container
+            .encode()
+            .map_err(|e| format!("encode container: {e}"))?;
+        Ok((container, container_bytes))
+    }
+
+    /// Record the build entry inside the private build dir (`out/`: the
+    /// container, the ELF, the cache key, the dep list and the toolchain +
+    /// image manifest) — published atomically by the caller's cache logic.
+    #[allow(clippy::too_many_arguments)]
+    fn write_out_entry(
+        &self,
+        build_dir: &Path,
+        release_dir: &Path,
+        source_path: &Path,
+        elf: &[u8],
+        container: &CalcContainer,
+        container_bytes: &[u8],
+        key: &str,
+        versions: &(String, String),
+        recipe: &Recipe,
+    ) -> Result<(), String> {
+        let out_dir = build_dir.join("out");
+        std::fs::create_dir_all(&out_dir)
+            .map_err(|e| format!("create {}: {e}", out_dir.display()))?;
+        let deps = collect_deps(
+            Some(&release_dir.join("calc_kernel.d")),
+            build_dir,
+            source_path,
+        );
+        write_file(&out_dir.join("kernel.hcf1"), container_bytes)?;
+        write_file(&out_dir.join("kernel.elf"), elf)?;
+        write_file(&out_dir.join("cache.key"), key)?;
+        write_deps_json(&out_dir.join("deps.json"), &deps)?;
+        let manifest = json!({
+            "kernel": self.name,
+            "wrapper_abi": 1,
+            "recipe": recipe.id,
+            "toolchain": { "rustc": versions.0.clone(), "cargo": versions.1.clone() },
+            "meta": manifest_meta(self.meta),
+            "profile_byte": self.meta.profile_byte(),
+            "source_sha256": hex::encode(sha256_bytes(&std::fs::read(source_path).unwrap_or_default())),
+            "elf_sha256": hex::encode(sha256_bytes(elf)),
+            "deps": deps.iter().map(|(p, s)| json!({"path": p.display().to_string(), "sha256": s})).collect::<Vec<_>>(),
+            "image": {
+                "mem_kib": container.mem_kib,
+                "code": container.exec_filesz(),
+                "rodata": container.ro_filesz(),
+                "init": container.rw_filesz(),
+                "total": container_bytes.len(),
+                "id": hex::encode(container.image_id()),
+            },
+        });
+        write_file(
+            &out_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+        )?;
+        Ok(())
+    }
+
     /// [`Self::build`] with an already-canonical source path.
     fn build_at(&self, source_path: &Path) -> Result<KernelBuildResult, String> {
         // Golden T7 C8: no metadata pre-check here — the declared sizes (and
@@ -589,24 +777,7 @@ impl KernelBuildRequest<'_> {
         // FITSHC_RUSTC validation happens before anything else so a
         // value cargo could never run fails with the explicit error.
         let rustc_prog = rustc_tool()?;
-        // [toolchain] rustc pin: probe under RUSTUP_TOOLCHAIN=<pin> so the
-        // recorded versions (and the cache key) match what the build uses,
-        // and refuse to build with any other rustc. The rustc probe runs the
-        // exact program path the cargo build will run (`rustc_prog`).
-        let versions = match &self.rustc_pin {
-            Some(pin) => {
-                let rv = version_of(std::slice::from_ref(&rustc_prog), "rustc", Some(pin))
-                    .map_err(|e| format!("{e}; run `rustup toolchain install {pin}` first"))?;
-                check_rustc_pin(pin, &rv)?;
-                let cv = tool_version("FITSHC_CARGO", "cargo", Some(pin))
-                    .map_err(|e| format!("{e}; run `rustup toolchain install {pin}` first"))?;
-                (rv, cv)
-            }
-            None => (
-                version_of(std::slice::from_ref(&rustc_prog), "rustc", None)?,
-                cargo_version()?,
-            ),
-        };
+        let versions = self.probe_versions(&rustc_prog)?;
 
         // Flags are passed to cargo through CARGO_ENCODED_RUSTFLAGS (\x1f
         // separated) so paths with spaces survive and ambient RUSTFLAGS
@@ -641,74 +812,15 @@ impl KernelBuildRequest<'_> {
             &format!("-Clink-arg=-T{}", ld_path.display()),
         );
 
-        // Materialize the wrapper crate. The user's file is referenced by
-        // absolute `#[path]`, never copied, so `mod helpers;` and rustc
-        // diagnostics keep pointing at the original file.
-        let src_dir = build_dir.join("src");
-        std::fs::create_dir_all(&src_dir)
-            .map_err(|e| format!("create {}: {e} (cache root writable?)", src_dir.display()))?;
-        let wrapper = wrapper_source(
-            &source_path.display().to_string(),
-            self.name,
-            self.has_input,
-        );
-        write_file(&src_dir.join("main.rs"), &wrapper)?;
-        write_file(&build_dir.join("Cargo.toml"), WRAPPER_CARGO_TOML)?;
-        write_file(&ld_path, crate::recipe::CONTAINER_LD)?;
-        let target_arg = if let Some((name, spec)) = recipe.target_json.as_ref() {
-            write_file(&build_dir.join(name), spec)?;
-            build_dir.join(name).display().to_string()
-        } else {
-            recipe.target.clone()
-        };
-
-        let mut argv = tool("FITSHC_CARGO", "cargo");
-        let mut cmd = Command::new(argv.remove(0));
-        cmd.args(&argv)
-            .arg("build")
-            .arg("--release")
-            .arg("--target")
-            .arg(&target_arg)
-            .args(cargo_extra_args(&recipe))
-            // Hermetic flag/toolchain environment: ambient RUSTFLAGS /
-            // CARGO_ENCODED_RUSTFLAGS / RUSTC would override ours and break
-            // the layout (`-T` lost) or the cache-key/toolchain agreement;
-            // RUSTC_WRAPPER / RUSTC_WORKSPACE_WRAPPER would interpose a
-            // foreign rustc wrapper into the kernel build (recorded in the
-            // key above, scrubbed here).
-            .env_remove("RUSTFLAGS")
-            .env_remove("CARGO_ENCODED_RUSTFLAGS")
-            .env_remove("RUSTC")
-            .env_remove("RUSTC_WRAPPER")
-            .env_remove("RUSTC_WORKSPACE_WRAPPER")
-            .env("CARGO_ENCODED_RUSTFLAGS", &rustflags)
-            .env("CARGO_TARGET_DIR", build_dir.join("target"))
-            .current_dir(&build_dir);
-        // [toolchain] rustc pin: make cargo resolve rustc through the pinned
-        // toolchain. FITSHC_RUSTC (validated as one program path above)
-        // still selects the binary; the probe ran the exact value cargo
-        // will execute.
-        if let Some(pin) = &self.rustc_pin {
-            cmd.env("RUSTUP_TOOLCHAIN", pin);
-        }
-        if !env_raw("FITSHC_RUSTC").is_empty() {
-            cmd.env("RUSTC", &rustc_prog);
-        }
-        if recipe.build_std {
-            cmd.env("RUSTC_BOOTSTRAP", "1");
-        }
-        let out = cmd
-            .output()
-            .map_err(|e| format!("failed to run cargo: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "rustc failed building kernel '{}' from {} — it must define `{}`:\n{}",
-                self.name,
-                source_path.display(),
-                self.expected_signature(),
-                String::from_utf8_lossy(&out.stderr).trim_end()
-            ));
-        }
+        let target_arg = self.materialize_wrapper(&build_dir, source_path, &recipe, &ld_path)?;
+        self.run_cargo(
+            &build_dir,
+            source_path,
+            &recipe,
+            &rustc_prog,
+            &target_arg,
+            &rustflags,
+        )?;
 
         // cargo names the output dir after the target triple / JSON stem.
         let triple_dir = target_stem(&target_arg, &recipe.target);
@@ -723,68 +835,19 @@ impl KernelBuildRequest<'_> {
             )
         })?;
 
-        // Pack + verify under the caller's packing cap (the container
-        // format's own ceiling); deploy-time capacity is decided elsewhere.
-        let container = match self.meta.mem_kib {
-            MemSpec::Auto => pack_elf_min_mem(
-                self.cap,
-                &elf,
-                self.meta.profile_byte(),
-                self.meta.input_max,
-                self.meta.output_max,
-            ),
-            MemSpec::KiB(kib) => pack_elf(
-                self.cap,
-                &elf,
-                self.meta.profile_byte(),
-                kib,
-                self.meta.input_max,
-                self.meta.output_max,
-            ),
-        }
-        .map_err(|e| self.translate_pack_error(e.to_string()))?;
-        verify_container_with_cap(&container, self.cap)
-            .map_err(|e| self.translate_pack_error(e.to_string()))?;
-        let container_bytes = container
-            .encode()
-            .map_err(|e| format!("encode container: {e}"))?;
+        let (container, container_bytes) = self.pack_and_verify(&elf)?;
         let container_mem = container.mem_kib;
 
-        // Record the entry (in the private dir first; published atomically).
-        let out_dir = build_dir.join("out");
-        std::fs::create_dir_all(&out_dir)
-            .map_err(|e| format!("create {}: {e}", out_dir.display()))?;
-        let deps = collect_deps(
-            Some(&release_dir.join("calc_kernel.d")),
+        self.write_out_entry(
             &build_dir,
+            &release_dir,
             source_path,
-        );
-        write_file(&out_dir.join("kernel.hcf1"), &container_bytes)?;
-        write_file(&out_dir.join("kernel.elf"), &elf)?;
-        write_file(&out_dir.join("cache.key"), &key)?;
-        write_deps_json(&out_dir.join("deps.json"), &deps)?;
-        let manifest = json!({
-            "kernel": self.name,
-            "wrapper_abi": 1,
-            "recipe": recipe.id,
-            "toolchain": { "rustc": versions.0.clone(), "cargo": versions.1.clone() },
-            "meta": manifest_meta(self.meta),
-            "profile_byte": self.meta.profile_byte(),
-            "source_sha256": hex::encode(sha256_bytes(&std::fs::read(source_path).unwrap_or_default())),
-            "elf_sha256": hex::encode(sha256_bytes(&elf)),
-            "deps": deps.iter().map(|(p, s)| json!({"path": p.display().to_string(), "sha256": s})).collect::<Vec<_>>(),
-            "image": {
-                "mem_kib": container.mem_kib,
-                "code": container.exec_filesz(),
-                "rodata": container.ro_filesz(),
-                "init": container.rw_filesz(),
-                "total": container_bytes.len(),
-                "id": hex::encode(container.image_id()),
-            },
-        });
-        write_file(
-            &out_dir.join("manifest.json"),
-            serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+            &elf,
+            &container,
+            &container_bytes,
+            &key,
+            &versions,
+            &recipe,
         )?;
 
         // Publish atomically. If another process completed the same key in
@@ -939,7 +1002,7 @@ mod build_tests {
         source: &[u8],
     ) -> String {
         let cap = SpaceCap::new(0);
-        let dir = std::env::temp_dir().join("fitshc-keytest");
+        let dir = std::env::temp_dir().join(format!("fitshc-keytest-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join(format!("{name}.rs"));
         std::fs::write(&src, source).unwrap();
@@ -1095,7 +1158,7 @@ mod build_tests {
 
     #[test]
     fn deps_json_roundtrip_detects_change() {
-        let dir = std::env::temp_dir().join("fitshc-depstest");
+        let dir = std::env::temp_dir().join(format!("fitshc-depstest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let helper = dir.join("helpers.rs");
@@ -1195,7 +1258,7 @@ mod build_tests {
 
     #[test]
     fn scan_kernel_dir_finds_nested_rs_only() {
-        let dir = std::env::temp_dir().join("fitshc-scantest");
+        let dir = std::env::temp_dir().join(format!("fitshc-scantest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::create_dir_all(dir.join(".git")).unwrap();

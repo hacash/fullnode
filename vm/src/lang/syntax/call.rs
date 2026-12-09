@@ -207,7 +207,7 @@ impl Syntax {
         // P2-D03 T6: a `$`-prefixed call that survived macro expansion is a
         // macro misuse (undefined name, or a contract-level macro not visible
         // to this body, e.g. the CLI kernel-body path). Diagnose it as such
-        // instead of a bare `not find: '$x'` (doc 66 §5 E13).
+        // instead of a bare `not found: '$x'` (doc 66 §5 E13).
         if id.starts_with('$') {
             return Err(self.err_here(format!(
                 "'{id}' looks like a macro call, but no macro with this name was \
@@ -219,7 +219,7 @@ impl Syntax {
         }
         // WP-C (§3.2.3): unified miss diagnostic — one message, no per-layer
         // explanation; the position prefix carries file:line:col.
-        Err(self.err_here(format!("not find: {id}")))
+        Err(self.err_here(format!("not found: {id}")))
     }
 
     fn track_special_ir_func(&mut self, inst: Bytecode, argvs: &[Box<dyn IRNode>]) -> Rerr {

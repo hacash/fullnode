@@ -24,7 +24,6 @@ use vm::Value;
 use vm::{ContractAddress, VmLog};
 
 use crate::runner::{ChangeRecord, ExecChain, LogRecord, Receipt};
-use crate::teststate::ArgLiteral;
 
 pub struct SimExec {
     pub chain: SimChain,
@@ -247,18 +246,8 @@ pub fn value_text(v: &Value) -> String {
     }
 }
 
-/// ArgLiteral → vm Value (storage writes and state.json values).
-pub fn literal_to_value(lit: &ArgLiteral) -> Value {
-    match lit {
-        ArgLiteral::Int(n) => match u64::try_from(*n) {
-            Ok(v) => Value::U64(v),
-            Err(_) => Value::U128(*n),
-        },
-        ArgLiteral::Bytes(b) => Value::Bytes(b.clone()),
-        ArgLiteral::Address(a) => Value::Address(*a),
-    }
-}
-
+/// ArgLiteral → vm Value conversion lives in `testrt_front` (the sole
+/// consumer); the former unused `literal_to_value` here is gone.
 /// Decode a contract-KV stored value: `height(u40) || live_credit(u32) ||
 /// recover_credit(u32) || Value::encode()`.
 fn stored_value_payload(raw: &[u8]) -> Vec<u8> {

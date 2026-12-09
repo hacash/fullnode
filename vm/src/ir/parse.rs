@@ -70,7 +70,13 @@ pub fn parse_ir_list(stuff: &[u8], seek: &mut usize) -> VmrtRes<IRNodeArray> {
     let u16max = u16::MAX as usize;
     let codelen = stuff.len();
     if codelen > u16max {
-        return itr_err_code!(CodeTooLong);
+        // DEF-h11-2 (hard-b5): a bare `CodeTooLong(12): ` said nothing; name
+        // the window and the size this layer sees.
+        return itr_err_fmt!(
+            CodeTooLong,
+            "serialized IR stream is {codelen} bytes, over the \
+             {u16max}-byte (u16) parse window — the function body is too large"
+        );
     }
     let mut list = IRNodeArray::new_list();
     loop {
@@ -89,7 +95,11 @@ pub fn parse_ir_block(stuff: &[u8], seek: &mut usize) -> VmrtRes<IRNodeArray> {
     let u16max = u16::MAX as usize;
     let codelen = stuff.len();
     if codelen > u16max {
-        return itr_err_code!(CodeTooLong);
+        return itr_err_fmt!(
+            CodeTooLong,
+            "serialized IR block is {codelen} bytes, over the \
+             {u16max}-byte (u16) parse window — the function body is too large"
+        );
     }
     let mut block = IRNodeArray::new_block();
     loop {

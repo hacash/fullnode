@@ -22,6 +22,7 @@
 //! consume. Once the mid-term refactor lands, the divergence exemptions should
 //! be deleted and the whole table becomes "same text, same shape".
 
+use super::tests_common::compile_err_grammar as compile_err;
 use crate::fitshc::collect::{build_call_table, scan_header_signatures, scan_unit_functions};
 use crate::fitshc::parse_func::{parse_func_sig, parse_rv64im_function};
 use crate::fitshc::parse_top::parse_top_level;
@@ -1115,11 +1116,4 @@ fn compile(src: &str) -> Result<crate::contract::Contract, String> {
     crate::fitshc::compile(src)
         .map(|(contract, ..)| contract)
         .map_err(|e| e.to_string())
-}
-
-fn compile_err(src: &str) -> String {
-    match crate::fitshc::compile(src) {
-        Ok(_) => panic!("expected compile error, got success:\n{src}"),
-        Err(e) => e.to_string(),
-    }
 }

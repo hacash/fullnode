@@ -2,18 +2,8 @@
 //! is pinned against its HAND-WRITTEN equivalent — the compiled bytecode of
 //! the struct form and the hand-written fitsh form must be byte-identical.
 
+use super::tests_common::function_code;
 use crate::fitshc::compile;
-
-fn function_code(src: &str, name: &str) -> Vec<u8> {
-    let (contract, ..) = compile(src).unwrap();
-    let sto = contract.into_sto();
-    let func = sto
-        .userfuncs
-        .iter()
-        .find(|f| f.sign.0 == crate::rt::calc_func_sign(name))
-        .unwrap_or_else(|| panic!("compiled function {name}"));
-    func.code_stuff.data.to_vec()
-}
 
 fn assert_twins(struct_form: &str, hand_form: &str, name: &str) {
     let a = function_code(struct_form, name);

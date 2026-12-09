@@ -631,7 +631,8 @@ result = ok
     /// file-level report must be a directed overflow error, not a panic.
     #[test]
     fn full_value_buckets_error_instead_of_overflowing() {
-        let dir = std::env::temp_dir().join("fitshc-gas-report-overflow");
+        let dir =
+            std::env::temp_dir().join(format!("fitshc-gas-report-overflow-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let lock = dir.join("overflow.test.fitsh.lock");
         std::fs::write(

@@ -27,11 +27,7 @@ pub(super) fn cmd_burn(args: &[String]) -> Result<(), String> {
         return Err(format!("unexpected argument '{}'", common.rest[1]));
     }
     let debug_flavor = common.flavor_debug.unwrap_or(false);
-    let flavor = if debug_flavor {
-        fitshcfg::TomlFlavor::Debug
-    } else {
-        fitshcfg::TomlFlavor::Release
-    };
+    let flavor = flavor_of(debug_flavor);
     // The instance spec is the command's whole point: `--unit Unit@instance`.
     let spec = common
         .unit
@@ -55,22 +51,7 @@ pub(super) fn cmd_burn(args: &[String]) -> Result<(), String> {
     // helpers).
     check_path_safe_name("unit name", unit_name)?;
     check_instance_label("instance name", instance)?;
-    let (file_path, fcfg): (String, FitshToml) = match common.rest.first() {
-        Some(f) => {
-            let fcfg = fitshcfg::load_for_entry_flavor(Path::new(f), flavor)?;
-            (f.clone(), fcfg)
-        }
-        None => {
-            let cwd = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
-            let fcfg = fitshcfg::load_flavored(&cwd, flavor)?;
-            let main = fcfg.main.clone().ok_or_else(|| {
-                "missing <file.fitsh> and no [project] main in a fitsh.toml above the cwd \
-                 (try --help)"
-                    .to_string()
-            })?;
-            (main.display().to_string(), fcfg)
-        }
-    };
+    let (file_path, fcfg) = resolve_entry_file(common.rest.first(), flavor)?;
     let source = fs::read_to_string(&file_path).map_err(|e| format!("reading {file_path}: {e}"))?;
     let (assert_lines, require_as_assert) = resolve_rewrites(
         debug_flavor,
@@ -79,9 +60,8 @@ pub(super) fn cmd_burn(args: &[String]) -> Result<(), String> {
         fcfg.build_require_as_assert,
         fcfg.build_assert_as_require_line,
     )?;
-    let mut header_paths = fcfg.header_paths.clone();
-    header_paths.extend(common.header_paths.iter().cloned());
-    let strict = common.strict || fcfg.toolchain_strict.unwrap_or(false);
+    let header_paths = merge_header_paths(&fcfg, &common.header_paths);
+    let strict = resolve_strict(common.strict, &fcfg);
 
     // The binding chain (plan task 9's priority, low → high):
     // fitsh.toml [const]/[addr] < --state < --const/--addr. D2 ruling
@@ -91,45 +71,9 @@ pub(super) fn cmd_burn(args: &[String]) -> Result<(), String> {
     //   --addr) win over the value road (fitsh.toml [const] < state const <
     //   CLI --const), which wins over the source inline default and the
     //   automatic resolution / fresh counter.
-    let mut chain_consts: Vec<(String, vm::fitshc::ConstOverride)> =
-        fitshcfg::const_scalar_overrides(&fcfg)?;
-    let mut state = None;
-    if let Some(state_path) = resolve_state_arg(Path::new(&file_path), &common.state, flavor)? {
-        let text =
-            fs::read_to_string(&state_path).map_err(|e| format!("reading {state_path}: {e}"))?;
-        let parsed = fitshc::teststate::parse_state_json(&text)
-            .map_err(|e| format!("parsing {state_path}: {e}"))?;
-        for (n, v) in fitshc::testrt_front::state_const_layer(&parsed) {
-            upsert(&mut chain_consts, n, v);
-        }
-        state = Some(parsed);
-    }
-    for (n, v) in &common.consts {
-        upsert(&mut chain_consts, n.clone(), v.clone());
-    }
-    // The address road: seed the value road first (lowest), then the
-    // address-specific layers in source order.
-    let mut chain_addrs: Vec<(String, Address)> = Vec::new();
-    for (n, v) in &chain_consts {
-        if let vm::fitshc::ConstOverride::Address(a) = v {
-            upsert_addr(&mut chain_addrs, n.clone(), *a);
-        }
-    }
-    for (n, a) in &fcfg.addr {
-        upsert_addr(&mut chain_addrs, n.clone(), *a);
-    }
-    if let Some(state) = &state {
-        for w in &state.addr {
-            if let fitshc::teststate::WorldAddrForm::Anchor(a) = &w.form
-                && vm::ContractAddress::from_addr(*a).is_ok()
-            {
-                upsert_addr(&mut chain_addrs, w.name.clone(), *a);
-            }
-        }
-    }
-    for (n, a) in &common.addrs {
-        upsert_addr(&mut chain_addrs, n.clone(), *a);
-    }
+    let state_path = resolve_state_arg(Path::new(&file_path), &common.state, flavor)?;
+    let (chain_consts, state) = fold_const_chain(&fcfg, &common.consts, state_path)?;
+    let chain_addrs = fold_addr_chain(&chain_consts, &fcfg.addr, state.as_ref(), &common.addrs);
 
     // The template compile: the same face the burn wiring's template passes
     // use (empty chains, placeholder consts, placeholder addresses).
@@ -182,371 +126,32 @@ pub(super) fn cmd_burn(args: &[String]) -> Result<(), String> {
         .iter()
         .filter(|n| !chain_consts.iter().any(|(bn, _)| bn == *n))
         .collect();
-    let mut outcome_record: Option<fitshc::burn_wire::BurnRecord> = None;
-    let mut artifact_bytes: Vec<u8> = Vec::new();
-    // D7 ruling (2026-12-07): a burned lockscript instance also writes the
-    // `.lockscript.json` manifest (`unlock --unit u@i` needs it, exactly as
-    // a `build` artifact does). `(address, manifest bytes)`.
-    let mut manifest: Option<(String, Vec<u8>)> = None;
-    let mut recompiled_face = false;
-    if !unbound_placeholders.is_empty() {
-        // fsr/c9d review D5: --require-burn refuses the recompile fallback —
-        // no artifact ships (rerun without the flag for the directed error
-        // the full recompile would answer).
-        if common.require_burn {
-            return Err(format!(
-                "burn '{spec}': --require-burn: value-less const(s) [{}] carry no \
-                 binding — the recompile fallback is refused, no artifact ships",
-                unbound_placeholders
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-        // A value-less const no binding covers: the recompile answers the
-        // directed error (the build law — never a placeholder artifact).
-        let (bytes, script_face) = recompile_fallback(
-            &source,
-            Path::new(&file_path),
-            &fcfg,
-            &cfg_t,
-            &chain_consts,
-            &chain_addrs,
-            debug_flavor,
-            unit_name,
-            strict,
-        )?;
-        artifact_bytes = bytes;
-        if let Some(s) = &script_face {
-            manifest = Some((
-                s.address.to_readable(),
-                serde_json::to_string_pretty(&fitshc::lockscript::lockscript_manifest_json(s))
-                    .unwrap_or_default()
-                    .into_bytes(),
-            ));
-        }
-        recompiled_face = true;
-        // fsr/c9d review P3: this fallback face used to carry the empty-hash
-        // placeholder record (the B1 fix only covered the zero-hit arm). The
-        // record gets the REAL template face hashes and the reason.
-        let (template_sha, reloc_sha) = template_face_hashes(principal, tests, bs)?;
-        outcome_record = Some(fitshc::burn_wire::BurnRecord {
-            unit: spec.clone(),
-            template_sha256: template_sha,
-            relocation_sha256: reloc_sha,
-            source_sha256: String::new(),
-            bindings: Vec::new(),
-            output_sha256: String::new(),
-            recompiled: true,
-            reason: Some(format!(
-                "value-less const(s) [{}] carry no binding — served by a full recompile",
-                unbound_placeholders
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )),
-        });
-        eprintln!(
-            "fitshc: warning: burn '{spec}': value-less const(s) [{}] carry no binding — \
-             the artifact comes from a FULL RECOMPILE (the directed error follows if it \
-             cannot take real values)",
-            unbound_placeholders
-                .iter()
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+    let ctx = BurnCtx {
+        spec: &spec,
+        unit_name,
+        source: &source,
+        file_path: Path::new(&file_path),
+        fcfg: &fcfg,
+        cfg_t: &cfg_t,
+        debug_flavor,
+        strict,
+        require_burn: common.require_burn,
+        chain_consts: &chain_consts,
+        chain_addrs: &chain_addrs,
+    };
+    let outcome = if !unbound_placeholders.is_empty() {
+        fallback_lane(&ctx, principal, tests, bs, &unbound_placeholders)?
+    } else if principal.is_lockscript() {
+        lockscript_lane(&ctx, tests, bs)?
     } else {
-        let chain_for_hits: Vec<(String, vm::fitshc::ConstOverride)> = chain_consts.clone();
-        let addrs_for_hits: Vec<(String, Address)> = chain_addrs.clone();
-        if principal.is_lockscript() {
-            let script_t = tests
-                .lockscripts
-                .iter()
-                .find(|s| s.name == principal.name())
-                .ok_or_else(|| format!("lockscript '{}' missing after compile", unit_name))?;
-            let plan = fitshc::burn_wire::build_lockscript_burn_plan(script_t, bs)
-                .map_err(|e| format!("burn relocation table: {e}"))?;
-            let value_slot_names: Vec<String> =
-                plan.consts.iter().map(|c| c.name.clone()).collect();
-            let addr_slot_names: Vec<String> =
-                plan.lib_slots.iter().map(|s| s.name.clone()).collect();
-            // fsr/c9d review D5: --require-burn makes an unmatched binding a
-            // hard error (the burn names ONE unit — a name that hits no slot
-            // is a typo, not another unit's business).
-            let unmatched = unmatched_bindings(
-                &chain_for_hits,
-                &addrs_for_hits,
-                &value_slot_names,
-                &addr_slot_names,
-            );
-            if common.require_burn
-                && (!unmatched.consts.is_empty()
-                    || !unmatched.addrs.is_empty()
-                    || !unmatched.wrong_typed.is_empty())
-            {
-                return Err(format!(
-                    "burn '{spec}': --require-burn: binding(s) hit no slot of this unit \
-                     ([{}]) — no artifact ships",
-                    unmatched
-                        .consts
-                        .iter()
-                        .chain(unmatched.addrs.iter())
-                        .chain(unmatched.wrong_typed.iter())
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            }
-            warn_unmatched(
-                &chain_for_hits,
-                &addrs_for_hits,
-                &value_slot_names,
-                &addr_slot_names,
-                &spec,
-            );
-            // The unified unbound-address-slot law (fsr/c9d): a name-only
-            // slot carries NO source default (`default_addr: None`) — the
-            // chain must provide a binding or no instance ships. D1(b): the
-            // chain's Address VALUES count as coverage (the unified table
-            // binds an address slot through the value road too). The SAME
-            // gate face the contract lane runs, over the plan's lib slots.
-            let unbound_slots: Vec<&str> = fitshc::burn_wire::unbound_addr_slot_names(
-                plan.lib_slots
-                    .iter()
-                    .map(|s| (s.name.as_str(), s.default_addr.is_none())),
-                &chain_addrs,
-                &chain_consts,
-            );
-            if !unbound_slots.is_empty() {
-                return Err(fitshc::burn_wire::unbound_addr_slot_error(
-                    &spec,
-                    &unbound_slots,
-                ));
-            }
-            // B1 (fsr/c9d): the zero-hit record face needs the REAL hashes —
-            // computed here, before the bindings move into the burn law.
-            let template_sha = fitshc::burn_wire::sha256_hex(
-                &vm::fitshc::lockscript::encode_lockscript_bytes(script_t),
-            );
-            let reloc_sha = fitshc::burn_wire::lockscript_plan_sha256(&plan);
-            let mut scratch = std::collections::BTreeSet::new();
-            match fitshc::burn_wire::burn_lockscript_bindings(
-                &spec,
-                script_t,
-                &plan,
-                &[],
-                &[],
-                &chain_consts,
-                &chain_addrs,
-                &mut scratch,
-            ) {
-                fitshc::burn_wire::BurnOutcome::Burned { artifact, record } => {
-                    // fsr/c9d review D5: a zero-hit face serves the pristine
-                    // template — under --require-burn that is a refusal.
-                    if common.require_burn && record.is_none() {
-                        return Err(format!(
-                            "burn '{spec}': --require-burn: no binding hit this unit's \
-                             slots — the pristine template is refused, no artifact ships"
-                        ));
-                    }
-                    artifact_bytes = vm::fitshc::lockscript::encode_lockscript_bytes(&artifact);
-                    manifest = Some((
-                        artifact.address.to_readable(),
-                        serde_json::to_string_pretty(
-                            &fitshc::lockscript::lockscript_manifest_json(&artifact),
-                        )
-                        .unwrap_or_default()
-                        .into_bytes(),
-                    ));
-                    outcome_record =
-                        record.or_else(|| Some(zero_hit_record(&spec, &template_sha, &reloc_sha)));
-                }
-                fitshc::burn_wire::BurnOutcome::Recompile { reason, record } => {
-                    if common.require_burn {
-                        return Err(format!(
-                            "burn '{spec}': --require-burn: the bindings did not burn \
-                             ({reason}) — no artifact ships"
-                        ));
-                    }
-                    eprintln!(
-                        "fitshc: warning: burn '{spec}': the bindings did not burn — \
-                         serving a full recompile ({reason})"
-                    );
-                    let (bytes, script_face) = recompile_fallback(
-                        &source,
-                        Path::new(&file_path),
-                        &fcfg,
-                        &cfg_t,
-                        &chain_consts,
-                        &chain_addrs,
-                        debug_flavor,
-                        unit_name,
-                        strict,
-                    )?;
-                    artifact_bytes = bytes;
-                    if let Some(s) = &script_face {
-                        manifest = Some((
-                            s.address.to_readable(),
-                            serde_json::to_string_pretty(
-                                &fitshc::lockscript::lockscript_manifest_json(s),
-                            )
-                            .unwrap_or_default()
-                            .into_bytes(),
-                        ));
-                    }
-                    recompiled_face = true;
-                    outcome_record = Some(record);
-                }
-                fitshc::burn_wire::BurnOutcome::Invalid { reason } => {
-                    return Err(format!("burn '{spec}': invalid binding: {reason}"));
-                }
-            }
-        } else {
-            let contract_name = principal.name().to_string();
-            let sto_t = tests
-                .contracts
-                .iter()
-                .find(|(n, _)| n == &contract_name)
-                .map(|(_, c)| c.clone())
-                .ok_or_else(|| format!("contract '{contract_name}' missing after compile"))?
-                .into_sto();
-            let rel =
-                fitshc::burn_wire::build_burn_relocation(&contract_name, &sto_t, bs, &bs.unclaimed)
-                    .map_err(|e| format!("burn relocation table: {e}"))?;
-            let value_slot_names: Vec<String> = rel.slots.iter().map(|s| s.name.clone()).collect();
-            let addr_slot_names: Vec<String> = rel
-                .template
-                .addrs
-                .iter()
-                .map(|a| a.name.clone())
-                .collect::<Vec<_>>();
-            // fsr/c9d review D5: --require-burn makes an unmatched binding a
-            // hard error (the contract lane's law, one gate over both lanes).
-            let unmatched = unmatched_bindings(
-                &chain_for_hits,
-                &addrs_for_hits,
-                &value_slot_names,
-                &addr_slot_names,
-            );
-            if common.require_burn
-                && (!unmatched.consts.is_empty()
-                    || !unmatched.addrs.is_empty()
-                    || !unmatched.wrong_typed.is_empty())
-            {
-                return Err(format!(
-                    "burn '{spec}': --require-burn: binding(s) hit no slot of this unit \
-                     ([{}]) — no artifact ships",
-                    unmatched
-                        .consts
-                        .iter()
-                        .chain(unmatched.addrs.iter())
-                        .chain(unmatched.wrong_typed.iter())
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            }
-            warn_unmatched(
-                &chain_for_hits,
-                &addrs_for_hits,
-                &value_slot_names,
-                &addr_slot_names,
-                &spec,
-            );
-            // The unified unbound-address-slot law (fsr/c9d), now over the
-            // table's OWN default_addr face (plan task 11): a name-only slot
-            // has no source default — the chain must bind it or no instance
-            // ships; an inline slot keeps its source default, a bound name
-            // is covered. D1(b): the chain's Address VALUES count as
-            // coverage (the unified table binds an address slot through the
-            // value road too). (Was the parse-level `unresolved_addrs`
-            // list; the table face is the self-describing authority.)
-            let unbound_slots: Vec<&str> = fitshc::burn_wire::unbound_addr_slot_names(
-                rel.template
-                    .addrs
-                    .iter()
-                    .map(|a| (a.name.as_str(), a.default_addr.is_none())),
-                &chain_addrs,
-                &chain_consts,
-            );
-            if !unbound_slots.is_empty() {
-                return Err(fitshc::burn_wire::unbound_addr_slot_error(
-                    &spec,
-                    &unbound_slots,
-                ));
-            }
-            // B1 (fsr/c9d): real hashes for the zero-hit record face.
-            let template_sha = fitshc::burn_wire::sha256_hex(&sto_t.encode());
-            let reloc_sha = fitshc::burn_wire::relocation_sha256(&rel);
-            let mut scratch = std::collections::BTreeSet::new();
-            match fitshc::burn_wire::burn_contract_bindings(
-                &spec,
-                &sto_t,
-                &rel,
-                &[],
-                &[],
-                &chain_consts,
-                &chain_addrs,
-                &mut scratch,
-            ) {
-                fitshc::burn_wire::BurnOutcome::Burned { artifact, record } => {
-                    // fsr/c9d review D5: a zero-hit face serves the pristine
-                    // template — under --require-burn that is a refusal.
-                    if common.require_burn && record.is_none() {
-                        return Err(format!(
-                            "burn '{spec}': --require-burn: no binding hit this unit's \
-                             slots — the pristine template is refused, no artifact ships"
-                        ));
-                    }
-                    artifact_bytes = artifact.encode();
-                    outcome_record =
-                        record.or_else(|| Some(zero_hit_record(&spec, &template_sha, &reloc_sha)));
-                }
-                fitshc::burn_wire::BurnOutcome::Recompile { reason, record } => {
-                    if common.require_burn {
-                        return Err(format!(
-                            "burn '{spec}': --require-burn: the bindings did not burn \
-                             ({reason}) — no artifact ships"
-                        ));
-                    }
-                    eprintln!(
-                        "fitshc: warning: burn '{spec}': the bindings did not burn — \
-                         serving a full recompile ({reason})"
-                    );
-                    let (bytes, script_face) = recompile_fallback(
-                        &source,
-                        Path::new(&file_path),
-                        &fcfg,
-                        &cfg_t,
-                        &chain_consts,
-                        &chain_addrs,
-                        debug_flavor,
-                        unit_name,
-                        strict,
-                    )?;
-                    artifact_bytes = bytes;
-                    if let Some(s) = &script_face {
-                        manifest = Some((
-                            s.address.to_readable(),
-                            serde_json::to_string_pretty(
-                                &fitshc::lockscript::lockscript_manifest_json(s),
-                            )
-                            .unwrap_or_default()
-                            .into_bytes(),
-                        ));
-                    }
-                    recompiled_face = true;
-                    outcome_record = Some(record);
-                }
-                fitshc::burn_wire::BurnOutcome::Invalid { reason } => {
-                    return Err(format!("burn '{spec}': invalid binding: {reason}"));
-                }
-            }
-        }
-    }
+        contract_lane(&ctx, tests, bs)?
+    };
+    let LaneOutcome {
+        artifact_bytes,
+        manifest,
+        record: outcome_record,
+        recompiled: recompiled_face,
+    } = outcome;
 
     // The record: filled/adjusted with the final artifact hash and the
     // recompiled face (plan task 8: the output says where the artifact came
@@ -596,7 +201,399 @@ pub(super) fn cmd_burn(args: &[String]) -> Result<(), String> {
     }
     txn.stage(&flavor_dir, &format!("{spec}.burn.json"), record_bytes);
     txn.commit()?;
-    let artifact_name = if principal.is_lockscript() {
+    print_burn_report(
+        &spec,
+        principal.is_lockscript(),
+        &flavor_dir,
+        &record,
+        &artifact_bytes,
+        recompiled_face,
+        manifest.as_ref(),
+    );
+    Ok(())
+}
+
+// ===========================================================================
+// The burn command's two lanes + the unbound-placeholder fallback face
+// ===========================================================================
+
+/// The burn command's context: the folded binding chain plus everything the
+/// recompile fallback needs (both burn lanes and the fallback face share it).
+struct BurnCtx<'a> {
+    /// The full `Unit@instance` spec (also the artifact file stem).
+    spec: &'a str,
+    /// The unit part of the spec (the compile-side unit selector).
+    unit_name: &'a str,
+    source: &'a str,
+    file_path: &'a Path,
+    fcfg: &'a FitshToml,
+    cfg_t: &'a BuildConfig,
+    debug_flavor: bool,
+    strict: bool,
+    require_burn: bool,
+    chain_consts: &'a [(String, vm::fitshc::ConstOverride)],
+    chain_addrs: &'a [(String, Address)],
+}
+
+/// The outcome of one burn lane: the artifact bytes, the lockscript
+/// manifest face `(address, json bytes)` (lockscript lanes only), the
+/// assembled record and the recompiled marker.
+struct LaneOutcome {
+    artifact_bytes: Vec<u8>,
+    manifest: Option<(String, Vec<u8>)>,
+    record: Option<fitshc::burn_wire::BurnRecord>,
+    recompiled: bool,
+}
+
+/// A lockscript's manifest face: `(address, pretty json bytes)` — the
+/// `(address, manifest bytes)` pair every lockscript artifact carries (D7).
+fn script_manifest(script: &vm::fitshc::CompiledLockscript) -> (String, Vec<u8>) {
+    (
+        script.address.to_readable(),
+        serde_json::to_string_pretty(&fitshc::lockscript::lockscript_manifest_json(script))
+            .unwrap_or_default()
+            .into_bytes(),
+    )
+}
+
+/// fsr/c9d review D5: the unmatched-binding gate shared by both lanes —
+/// under `--require-burn` a chain name that hits no slot of THIS unit is a
+/// hard error (a burn names exactly ONE unit); otherwise it only warns.
+fn gate_unmatched(
+    ctx: &BurnCtx,
+    value_slots: &[String],
+    addr_slots: &[String],
+) -> Result<(), String> {
+    let unmatched = unmatched_bindings(ctx.chain_consts, ctx.chain_addrs, value_slots, addr_slots);
+    if ctx.require_burn
+        && (!unmatched.consts.is_empty()
+            || !unmatched.addrs.is_empty()
+            || !unmatched.wrong_typed.is_empty())
+    {
+        return Err(format!(
+            "burn '{}': --require-burn: binding(s) hit no slot of this unit \
+             ([{}]) — no artifact ships",
+            ctx.spec,
+            unmatched
+                .consts
+                .iter()
+                .chain(unmatched.addrs.iter())
+                .chain(unmatched.wrong_typed.iter())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    warn_unmatched(
+        ctx.chain_consts,
+        ctx.chain_addrs,
+        value_slots,
+        addr_slots,
+        ctx.spec,
+    );
+    Ok(())
+}
+
+/// fsr/c9d review D5: a zero-hit face serves the pristine template — under
+/// `--require-burn` that is a refusal. `hit` = the burn law reported a
+/// binding actually applied (`record.is_some()`); a Burned outcome whose
+/// record is None burned nothing, which is the refused face.
+fn refuse_pristine_template(ctx: &BurnCtx, hit: bool) -> Result<(), String> {
+    if ctx.require_burn && !hit {
+        return Err(format!(
+            "burn '{}': --require-burn: no binding hit this unit's \
+             slots — the pristine template is refused, no artifact ships",
+            ctx.spec
+        ));
+    }
+    Ok(())
+}
+
+/// fsr/c9d review D5: the Recompile arm shared by both lanes — refuse under
+/// `--require-burn`, else warn and serve the full recompile (`with_manifest`
+/// is the lockscript lane's extra manifest face).
+fn recompile_lane_face(
+    ctx: &BurnCtx,
+    reason: &str,
+    record: fitshc::burn_wire::BurnRecord,
+    with_manifest: bool,
+) -> Result<LaneOutcome, String> {
+    if ctx.require_burn {
+        return Err(format!(
+            "burn '{}': --require-burn: the bindings did not burn \
+             ({reason}) — no artifact ships",
+            ctx.spec
+        ));
+    }
+    eprintln!(
+        "fitshc: warning: burn '{}': the bindings did not burn — \
+         serving a full recompile ({reason})",
+        ctx.spec
+    );
+    let (bytes, script_face) = recompile_fallback(
+        ctx.source,
+        ctx.file_path,
+        ctx.fcfg,
+        ctx.cfg_t,
+        ctx.chain_consts,
+        ctx.chain_addrs,
+        ctx.debug_flavor,
+        ctx.unit_name,
+        ctx.strict,
+    )?;
+    let manifest = match (with_manifest, &script_face) {
+        (true, Some(s)) => Some(script_manifest(s)),
+        _ => None,
+    };
+    Ok(LaneOutcome {
+        artifact_bytes: bytes,
+        manifest,
+        record: Some(record),
+        recompiled: true,
+    })
+}
+
+/// The unbound-placeholder fallback face (fsr/c9d review P3): a value-less
+/// const no binding covers — the recompile answers the directed error (the
+/// build law — never a placeholder artifact), the record carries the REAL
+/// template face hashes and the reason.
+fn fallback_lane(
+    ctx: &BurnCtx,
+    principal: &vm::fitshc::Principal,
+    tests: &vm::fitshc::TopLevelTests,
+    bs: &vm::fitshc::state::BurnSources,
+    unbound_placeholders: &[&String],
+) -> Result<LaneOutcome, String> {
+    let missing = || {
+        unbound_placeholders
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if ctx.require_burn {
+        return Err(format!(
+            "burn '{}': --require-burn: value-less const(s) [{}] carry no \
+             binding — the recompile fallback is refused, no artifact ships",
+            ctx.spec,
+            missing()
+        ));
+    }
+    let (bytes, script_face) = recompile_fallback(
+        ctx.source,
+        ctx.file_path,
+        ctx.fcfg,
+        ctx.cfg_t,
+        ctx.chain_consts,
+        ctx.chain_addrs,
+        ctx.debug_flavor,
+        ctx.unit_name,
+        ctx.strict,
+    )?;
+    let manifest = script_face.as_ref().map(script_manifest);
+    // fsr/c9d review P3: this fallback face used to carry the empty-hash
+    // placeholder record (the B1 fix only covered the zero-hit arm). The
+    // record gets the REAL template face hashes and the reason.
+    let (template_sha, reloc_sha) = template_face_hashes(principal, tests, bs)?;
+    let record = fitshc::burn_wire::BurnRecord {
+        unit: ctx.spec.to_string(),
+        template_sha256: template_sha,
+        relocation_sha256: reloc_sha,
+        source_sha256: String::new(),
+        bindings: Vec::new(),
+        output_sha256: String::new(),
+        recompiled: true,
+        reason: Some(format!(
+            "value-less const(s) [{}] carry no binding — served by a full recompile",
+            missing()
+        )),
+    };
+    eprintln!(
+        "fitshc: warning: burn '{}': value-less const(s) [{}] carry no binding — \
+         the artifact comes from a FULL RECOMPILE (the directed error follows if it \
+         cannot take real values)",
+        ctx.spec,
+        missing()
+    );
+    Ok(LaneOutcome {
+        artifact_bytes: bytes,
+        manifest,
+        record: Some(record),
+        recompiled: true,
+    })
+}
+
+/// The lockscript lane of the ONE burn law: the plan face's slots, the
+/// shared gates, then `burn_lockscript_bindings`.
+fn lockscript_lane(
+    ctx: &BurnCtx,
+    tests: &vm::fitshc::TopLevelTests,
+    bs: &vm::fitshc::state::BurnSources,
+) -> Result<LaneOutcome, String> {
+    let script_t = tests
+        .lockscripts
+        .iter()
+        .find(|s| s.name == ctx.unit_name)
+        .ok_or_else(|| format!("lockscript '{}' missing after compile", ctx.unit_name))?;
+    let plan = fitshc::burn_wire::build_lockscript_burn_plan(script_t, bs)
+        .map_err(|e| format!("burn relocation table: {e}"))?;
+    let value_slot_names: Vec<String> = plan.consts.iter().map(|c| c.name.clone()).collect();
+    let addr_slot_names: Vec<String> = plan.lib_slots.iter().map(|s| s.name.clone()).collect();
+    // fsr/c9d review D5: --require-burn makes an unmatched binding a
+    // hard error (the burn names ONE unit — a name that hits no slot
+    // is a typo, not another unit's business).
+    gate_unmatched(ctx, &value_slot_names, &addr_slot_names)?;
+    // The unified unbound-address-slot law (fsr/c9d): a name-only
+    // slot carries NO source default (`default_addr: None`) — the
+    // chain must provide a binding or no instance ships. D1(b): the
+    // chain's Address VALUES count as coverage (the unified table
+    // binds an address slot through the value road too). The SAME
+    // gate face the contract lane runs, over the plan's lib slots.
+    let unbound_slots: Vec<&str> = fitshc::burn_wire::unbound_addr_slot_names(
+        plan.lib_slots
+            .iter()
+            .map(|s| (s.name.as_str(), s.default_addr.is_none())),
+        ctx.chain_addrs,
+        ctx.chain_consts,
+    );
+    if !unbound_slots.is_empty() {
+        return Err(fitshc::burn_wire::unbound_addr_slot_error(
+            ctx.spec,
+            &unbound_slots,
+        ));
+    }
+    // B1 (fsr/c9d): the zero-hit record face needs the REAL hashes —
+    // computed here, before the bindings move into the burn law.
+    let template_sha =
+        fitshc::burn_wire::sha256_hex(&vm::fitshc::lockscript::encode_lockscript_bytes(script_t));
+    let reloc_sha = fitshc::burn_wire::lockscript_plan_sha256(&plan);
+    let mut scratch = std::collections::BTreeSet::new();
+    match fitshc::burn_wire::burn_lockscript_bindings(
+        ctx.spec,
+        script_t,
+        &plan,
+        &[],
+        &[],
+        ctx.chain_consts,
+        ctx.chain_addrs,
+        &mut scratch,
+    ) {
+        fitshc::burn_wire::BurnOutcome::Burned { artifact, record } => {
+            refuse_pristine_template(ctx, record.is_some())?;
+            let manifest = script_manifest(&artifact);
+            let outcome_record =
+                record.or_else(|| Some(zero_hit_record(ctx.spec, &template_sha, &reloc_sha)));
+            Ok(LaneOutcome {
+                artifact_bytes: vm::fitshc::lockscript::encode_lockscript_bytes(&artifact),
+                manifest: Some(manifest),
+                record: outcome_record,
+                recompiled: false,
+            })
+        }
+        fitshc::burn_wire::BurnOutcome::Recompile { reason, record } => {
+            recompile_lane_face(ctx, &reason, record, true)
+        }
+        fitshc::burn_wire::BurnOutcome::Invalid { reason } => {
+            Err(format!("burn '{}': invalid binding: {reason}", ctx.spec))
+        }
+    }
+}
+
+/// The contract lane of the ONE burn law: the relocation table's slots, the
+/// shared gates, then `burn_contract_bindings`.
+fn contract_lane(
+    ctx: &BurnCtx,
+    tests: &vm::fitshc::TopLevelTests,
+    bs: &vm::fitshc::state::BurnSources,
+) -> Result<LaneOutcome, String> {
+    let sto_t = tests
+        .contracts
+        .iter()
+        .find(|(n, _)| n == ctx.unit_name)
+        .map(|(_, c)| c.clone())
+        .ok_or_else(|| format!("contract '{}' missing after compile", ctx.unit_name))?
+        .into_sto();
+    let rel = fitshc::burn_wire::build_burn_relocation(ctx.unit_name, &sto_t, bs, &bs.unclaimed)
+        .map_err(|e| format!("burn relocation table: {e}"))?;
+    let value_slot_names: Vec<String> = rel.slots.iter().map(|s| s.name.clone()).collect();
+    let addr_slot_names: Vec<String> = rel
+        .template
+        .addrs
+        .iter()
+        .map(|a| a.name.clone())
+        .collect::<Vec<_>>();
+    // fsr/c9d review D5: --require-burn makes an unmatched binding a
+    // hard error (the contract lane's law, one gate over both lanes).
+    gate_unmatched(ctx, &value_slot_names, &addr_slot_names)?;
+    // The unified unbound-address-slot law (fsr/c9d), now over the
+    // table's OWN default_addr face (plan task 11): a name-only slot
+    // has no source default — the chain must bind it or no instance
+    // ships; an inline slot keeps its source default, a bound name
+    // is covered. D1(b): the chain's Address VALUES count as
+    // coverage (the unified table binds an address slot through the
+    // value road too). (Was the parse-level `unresolved_addrs`
+    // list; the table face is the self-describing authority.)
+    let unbound_slots: Vec<&str> = fitshc::burn_wire::unbound_addr_slot_names(
+        rel.template
+            .addrs
+            .iter()
+            .map(|a| (a.name.as_str(), a.default_addr.is_none())),
+        ctx.chain_addrs,
+        ctx.chain_consts,
+    );
+    if !unbound_slots.is_empty() {
+        return Err(fitshc::burn_wire::unbound_addr_slot_error(
+            ctx.spec,
+            &unbound_slots,
+        ));
+    }
+    // B1 (fsr/c9d): real hashes for the zero-hit record face.
+    let template_sha = fitshc::burn_wire::sha256_hex(&sto_t.encode());
+    let reloc_sha = fitshc::burn_wire::relocation_sha256(&rel);
+    let mut scratch = std::collections::BTreeSet::new();
+    match fitshc::burn_wire::burn_contract_bindings(
+        ctx.spec,
+        &sto_t,
+        &rel,
+        &[],
+        &[],
+        ctx.chain_consts,
+        ctx.chain_addrs,
+        &mut scratch,
+    ) {
+        fitshc::burn_wire::BurnOutcome::Burned { artifact, record } => {
+            refuse_pristine_template(ctx, record.is_some())?;
+            let outcome_record =
+                record.or_else(|| Some(zero_hit_record(ctx.spec, &template_sha, &reloc_sha)));
+            Ok(LaneOutcome {
+                artifact_bytes: artifact.encode(),
+                manifest: None,
+                record: outcome_record,
+                recompiled: false,
+            })
+        }
+        fitshc::burn_wire::BurnOutcome::Recompile { reason, record } => {
+            recompile_lane_face(ctx, &reason, record, false)
+        }
+        fitshc::burn_wire::BurnOutcome::Invalid { reason } => {
+            Err(format!("burn '{}': invalid binding: {reason}", ctx.spec))
+        }
+    }
+}
+
+/// The stdout report of a committed burn (the wording is pinned: the Burn
+/// face line, the record lock line, the bindings list, the Generated paths).
+#[allow(clippy::too_many_arguments)]
+fn print_burn_report(
+    spec: &str,
+    is_lockscript: bool,
+    flavor_dir: &Path,
+    record: &fitshc::burn_wire::BurnRecord,
+    artifact_bytes: &[u8],
+    recompiled_face: bool,
+    manifest: Option<&(String, Vec<u8>)>,
+) {
+    let artifact_name = if is_lockscript {
         format!("{spec}.lockscript")
     } else {
         format!("{spec}.code")
@@ -623,7 +620,7 @@ pub(super) fn cmd_burn(args: &[String]) -> Result<(), String> {
     }
     println!("Generated: {}/{}", flavor_dir.display(), artifact_name);
     println!("Generated: {}/{}.burn.json", flavor_dir.display(), spec);
-    if let Some((addr, _)) = &manifest {
+    if let Some((addr, _)) = manifest {
         println!(
             "Generated: {}/{}.lockscript.json",
             flavor_dir.display(),
@@ -635,7 +632,6 @@ pub(super) fn cmd_burn(args: &[String]) -> Result<(), String> {
             addr
         );
     }
-    Ok(())
 }
 
 /// The recompile fallback's own compile: the STRICT build channel with the
@@ -751,154 +747,13 @@ fn template_face_hashes(
     }
 }
 
-/// The unmatched-binding report (plan task 9 + fsr/c9d review D5): a chain
-/// name that hits no slot of this unit is another unit's business in the
-/// build loop — a burn names exactly ONE unit, so it warns (and
-/// `--require-burn` refuses). `wrong_typed` carries the D1(b) corner: a
-/// chain value that hit THIS unit's address slot carrying a non-address
-/// value — the unified table skips it (a same-named const of another unit),
-/// and the skip must stay visible instead of counting as a silent hit.
-pub(super) struct UnmatchedBindings {
-    pub consts: Vec<String>,
-    pub addrs: Vec<String>,
-    pub wrong_typed: Vec<String>,
-}
-
-impl UnmatchedBindings {
-    pub fn is_empty(&self) -> bool {
-        self.consts.is_empty() && self.addrs.is_empty() && self.wrong_typed.is_empty()
-    }
-}
-
-pub(super) fn unmatched_bindings(
-    chain_consts: &[(String, vm::fitshc::ConstOverride)],
-    chain_addrs: &[(String, Address)],
-    value_slots: &[String],
-    addr_slots: &[String],
-) -> UnmatchedBindings {
-    let mut consts = Vec::new();
-    let mut wrong_typed = Vec::new();
-    for (n, v) in chain_consts {
-        let is_value_slot = value_slots.iter().any(|s| s == n);
-        let is_addr_slot = addr_slots.iter().any(|s| s == n);
-        if !is_value_slot && !is_addr_slot {
-            consts.push(n.clone());
-        } else if !is_value_slot
-            && is_addr_slot
-            && !matches!(v, vm::fitshc::ConstOverride::Address(_))
-        {
-            wrong_typed.push(n.clone());
-        }
-    }
-    let mut addrs = Vec::new();
-    for (n, _) in chain_addrs {
-        if !value_slots.iter().any(|s| s == n) && !addr_slots.iter().any(|s| s == n) {
-            addrs.push(n.clone());
-        }
-    }
-    UnmatchedBindings {
-        consts,
-        addrs,
-        wrong_typed,
-    }
-}
-
-/// The unmatched-binding warning face (plan task 9): same report, printed.
-pub(super) fn warn_unmatched(
-    chain_consts: &[(String, vm::fitshc::ConstOverride)],
-    chain_addrs: &[(String, Address)],
-    value_slots: &[String],
-    addr_slots: &[String],
-    spec: &str,
-) {
-    let un = unmatched_bindings(chain_consts, chain_addrs, value_slots, addr_slots);
-    for n in &un.consts {
-        eprintln!(
-            "fitshc: warning: burn '{spec}': --const/state/[const] binding '{n}' names \
-             no slot of this unit"
-        );
-    }
-    for n in &un.addrs {
-        eprintln!(
-            "fitshc: warning: burn '{spec}': --addr/state/[addr] binding '{n}' names \
-             no slot of this unit"
-        );
-    }
-    for n in &un.wrong_typed {
-        eprintln!(
-            "fitshc: warning: burn '{spec}': binding '{n}' hits this unit's address \
-             slot carrying a non-address value — the unified table skips it (a \
-             same-named const of another unit)"
-        );
-    }
-}
-
-/// D6 ruling (2026-12-07): `verify --unit u@i` reconstructs the instance's
-/// binding table from its persisted `.burn.json` (the record is the
-/// authoritative description of the artifact). The rendered values parse
-/// through the ONE override grammar.
-pub(super) fn record_bindings_from_json(
-    label: &str,
-    text: &str,
-) -> Result<
-    (
-        Vec<(String, vm::fitshc::ConstOverride)>,
-        Vec<(String, Address)>,
-    ),
-    String,
-> {
-    let doc: serde_json::Value =
-        serde_json::from_str(text).map_err(|e| format!("{label}: not a burn record: {e}"))?;
-    let mut consts: Vec<(String, vm::fitshc::ConstOverride)> = Vec::new();
-    let mut addrs: Vec<(String, Address)> = Vec::new();
-    if let Some(list) = doc.get("bindings").and_then(|v| v.as_array()) {
-        for b in list {
-            let name = b
-                .get("name")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| format!("{label}: binding without a name"))?;
-            let value = b
-                .get("value")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| format!("{label}: binding '{name}' without a value"))?;
-            let over = fitshcfg::parse_const_scalar(name, value)
-                .map_err(|e| format!("{label}: binding '{name}={value}': {e}"))?;
-            if let vm::fitshc::ConstOverride::Address(a) = &over {
-                addrs.push((name.to_string(), *a));
-            }
-            consts.push((name.to_string(), over));
-        }
-    }
-    Ok((consts, addrs))
-}
-
-pub(super) fn upsert(
-    layer: &mut Vec<(String, vm::fitshc::ConstOverride)>,
-    name: String,
-    value: vm::fitshc::ConstOverride,
-) {
-    if let Some(slot) = layer.iter_mut().find(|(n, _)| n == &name) {
-        slot.1 = value;
-    } else {
-        layer.push((name, value));
-    }
-}
-
-pub(super) fn upsert_addr(layer: &mut Vec<(String, Address)>, name: String, addr: Address) {
-    if let Some(slot) = layer.iter_mut().find(|(n, _)| n == &name) {
-        slot.1 = addr;
-    } else {
-        layer.push((name, addr));
-    }
-}
-
 #[cfg(test)]
 mod burn_command_tests {
     use super::*;
     use serde_json::Value;
 
     fn scratch(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("fitshc-burn-cmd-{tag}"));
+        let d = std::env::temp_dir().join(format!("fitshc-burn-cmd-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

@@ -111,6 +111,8 @@ mod fault;
 mod fn_trace_tests;
 mod hooks;
 #[cfg(test)]
+mod testharness;
+#[cfg(test)]
 mod tests;
 
 use std::collections::BTreeMap;

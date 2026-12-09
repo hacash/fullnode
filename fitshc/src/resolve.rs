@@ -313,7 +313,7 @@ mod resolve_tests {
     use std::fs;
 
     fn tmpdir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("fitshc-resolve-{tag}"));
+        let d = std::env::temp_dir().join(format!("fitshc-resolve-{}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d

@@ -8,19 +8,9 @@
 //! `struct_value_tests::decode_guard_runtime_tests` and the golden struct
 //! pair (all negative roots still fail post-C12 — zero guard relaxation).
 
+use super::tests_common::function_code;
 use crate::fitshc::compile;
 use crate::rt::Bytecode;
-
-fn function_code(src: &str, name: &str) -> Vec<u8> {
-    let (contract, ..) = compile(src).unwrap();
-    let sto = contract.into_sto();
-    let func = sto
-        .userfuncs
-        .iter()
-        .find(|f| f.sign.0 == crate::rt::calc_func_sign(name))
-        .unwrap_or_else(|| panic!("compiled function {name}"));
-    func.code_stuff.data.to_vec()
-}
 
 fn count_window(code: &[u8], window: &[u8]) -> usize {
     code.windows(window.len())

@@ -332,7 +332,7 @@ pub enum FunctionBurnStatus {
 /// Classify one function: `codes` from the target's `code_stuff.data`,
 /// `code_type` resolved from its `CodeConf`, `entry` the relocation record
 /// (`None` = the emitter saw no regions in this function).
-pub fn function_burn_status(
+pub(crate) fn function_burn_status(
     codes: &[u8],
     code_type: CodeType,
     entry: Option<&FuncBurnEntry>,
@@ -425,7 +425,7 @@ pub fn const_slot_burnability(slot: &ConstSlotInfo) -> Result<(), SlotRefusal> {
 /// unless a caller passes `false` explicitly; it stays for re-certification
 /// runs against a re-closed switch. Production code only ever calls
 /// [`const_slot_burnability`].
-pub fn const_slot_burnability_with_gate(
+pub(crate) fn const_slot_burnability_with_gate(
     slot: &ConstSlotInfo,
     non_scalar_family_gate_open: bool,
 ) -> Result<(), SlotRefusal> {
@@ -541,7 +541,7 @@ pub fn check_value_binding(
 /// contract-type address; table-level duplicate freedom is checked on the
 /// FINAL tables in [`burn_contract`] / [`burn_lockscript`] (two bindings may
 /// not collide either).
-pub fn check_addr_binding(addr: &Address) -> Result<ContractAddress, BurnRejection> {
+pub(crate) fn check_addr_binding(addr: &Address) -> Result<ContractAddress, BurnRejection> {
     ContractAddress::from_addr(*addr)
         .map_err(|e| BurnRejection::compat(format!("address slot: {}", e.msg)))
 }
@@ -591,7 +591,7 @@ pub fn encode_const_region(
 /// C9 task 6: numeric 0, `false`, empty bytes, placeholder address). The
 /// TEMPLATE compiler must build no-default constants from exactly this value
 /// so template and burn agree on what sits in the code before a rewrite.
-pub fn placeholder_const_override(ty: ValueTy) -> Option<ConstOverride> {
+pub(crate) fn placeholder_const_override(ty: ValueTy) -> Option<ConstOverride> {
     match ty {
         ValueTy::U8 | ValueTy::U16 | ValueTy::U32 | ValueTy::U64 | ValueTy::U128 => {
             Some(ConstOverride::Int(0))
@@ -618,7 +618,7 @@ pub fn placeholder_const_override(ty: ValueTy) -> Option<ConstOverride> {
 /// `new_disp = template_disp + Σ coef × length_delta`; a result outside the
 /// `i16` range refuses the burn ([`BurnRejectionKind::JumpRange`]). Equal-
 /// length replacements fall out naturally: only the operand bytes change.
-pub fn patch_function_code(
+pub(crate) fn patch_function_code(
     codes: &[u8],
     entry: &FuncBurnEntry,
     payloads: &[Vec<u8>],
@@ -683,7 +683,7 @@ pub fn patch_function_code(
 
 /// Structured geometry violation of one relocation entry.
 #[derive(Debug, Clone, PartialEq)]
-pub enum EntryGeometryError {
+pub(crate) enum EntryGeometryError {
     /// Free-form violation: bounds, ordering/overlap, instruction boundaries,
     /// jump-slot containment, displacement-slot sanity, code/table mismatch.
     BadGeometry(String),
@@ -705,7 +705,7 @@ pub enum EntryGeometryError {
 /// Enforces the geometry laws documented on [`BurnRegion`] / [`BurnJump`]
 /// (plan C9 task 2), including recomputing every coefficient from geometry —
 /// the strongest anti-drift gate for the emitter batch.
-pub fn validate_func_entry(
+pub(crate) fn validate_func_entry(
     codes: &[u8],
     insts: &[DecodedInst],
     entry: &FuncBurnEntry,
@@ -865,7 +865,7 @@ pub fn resolve_func_codes<'a>(
 }
 
 /// Number of regions named `name` across the table.
-pub fn region_count_for(funcs: &[FuncBurnEntry], name: &str) -> usize {
+pub(crate) fn region_count_for(funcs: &[FuncBurnEntry], name: &str) -> usize {
     funcs
         .iter()
         .flat_map(|f| f.regions.iter())
@@ -881,7 +881,7 @@ pub fn region_count_for(funcs: &[FuncBurnEntry], name: &str) -> usize {
 /// consts; the reference-count reconciliation (plan C9 task 2: regions named
 /// X == `refs_in_burnable_fns` of X); value/address slot namespaces do not
 /// collide (plan C9 task 9); address slots resolve in bounds.
-pub fn validate_template(template: &BurnTemplate) -> Result<(), BurnRejection> {
+pub(crate) fn validate_template(template: &BurnTemplate) -> Result<(), BurnRejection> {
     for entry in &template.funcs {
         let Some((codes, conf)) = resolve_func_codes(&template.sto, &entry.target) else {
             return Err(BurnRejection::table(format!(
@@ -974,6 +974,88 @@ pub fn validate_template(template: &BurnTemplate) -> Result<(), BurnRejection> {
 }
 
 // ---------------------------------------------------------------------------
+// Shared binding gates (the contract and lockscript burn paths)
+// ---------------------------------------------------------------------------
+
+/// Refuse duplicate value bindings: a caller bug this core refuses loudly
+/// (identical law on both burn paths).
+fn reject_duplicate_value_bindings(
+    value_bindings: &[(String, ConstOverride)],
+) -> Result<(), BurnRejection> {
+    for (name, _) in value_bindings {
+        if value_bindings.iter().filter(|(n, _)| n == name).count() > 1 {
+            return Err(BurnRejection::compat(format!(
+                "duplicate binding for const '{name}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve + gate + encode the value bindings (plan C9 tasks 9 / 6 / 5 / 3,
+/// in that order): each binding's name must exist among `slots`
+/// ([`BurnRejectionKind::UnknownSlot`]), the slot must pass the per-slot
+/// burnability gate (plan C9 task 6), the value must pass the
+/// same-cluster / declared-width compat check (plan C9 task 5), and the
+/// region encoding is built ONCE through [`encode_const_region`]. The
+/// contract path passes [`NON_SCALAR_FAMILY_GATE_OPEN`], so the family gate
+/// is the production one on both roads. Returns the name → new-bytes map
+/// every unbound region falls back from.
+fn resolve_value_encodings(
+    slots: &[ConstSlotInfo],
+    value_bindings: &[(String, ConstOverride)],
+    family_gate_open: bool,
+) -> Result<BTreeMap<String, Vec<u8>>, BurnRejection> {
+    let mut encodings = BTreeMap::new();
+    for (name, value) in value_bindings {
+        let slot = slots.iter().find(|c| &c.name == name).ok_or_else(|| {
+            BurnRejection::new(
+                BurnRejectionKind::UnknownSlot,
+                format!("binding names no value slot '{name}'"),
+            )
+        })?;
+        const_slot_burnability_with_gate(slot, family_gate_open).map_err(|reason| {
+            BurnRejection::new(
+                BurnRejectionKind::NotBurnableSlot,
+                format!(
+                    "const '{name}' is not burnable: {}",
+                    slot_refusal_text(&reason)
+                ),
+            )
+        })?;
+        check_value_binding(slot, value)?;
+        let ty = slot
+            .declared_ty
+            .expect("burnability passed implies a declared type");
+        encodings.insert(name.clone(), encode_const_region(name, value, ty)?);
+    }
+    Ok(encodings)
+}
+
+/// One function's burn payloads, parallel to `entry.regions`: a bound region
+/// takes its new encoding, an unbound region keeps its template bytes cut
+/// from `codes`. `None` = no region of this entry is being rewritten — the
+/// function is left alone entirely.
+fn region_payloads(
+    codes: &[u8],
+    entry: &FuncBurnEntry,
+    encodings: &BTreeMap<String, Vec<u8>>,
+) -> Option<Vec<Vec<u8>>> {
+    let mut payloads = Vec::with_capacity(entry.regions.len());
+    let mut any_bound = false;
+    for region in &entry.regions {
+        match encodings.get(region.name.as_str()) {
+            Some(bytes) => {
+                payloads.push(bytes.clone());
+                any_bound = true;
+            }
+            None => payloads.push(codes[region.start as usize..region.end as usize].to_vec()),
+        }
+    }
+    any_bound.then_some(payloads)
+}
+
+// ---------------------------------------------------------------------------
 // Contract burn entry point (plan C9 tasks 1 / 3 / 5 / 6)
 // ---------------------------------------------------------------------------
 
@@ -1034,13 +1116,7 @@ pub fn burn_contract_with_family_gate(
     validate_template(template)?;
 
     // Duplicates are a caller bug this core refuses loudly.
-    for (name, _) in value_bindings {
-        if value_bindings.iter().filter(|(n, _)| n == name).count() > 1 {
-            return Err(BurnRejection::compat(format!(
-                "duplicate binding for const '{name}'"
-            )));
-        }
-    }
+    reject_duplicate_value_bindings(value_bindings)?;
     for (name, _) in addr_bindings {
         if addr_bindings.iter().filter(|(n, _)| n == name).count() > 1 {
             return Err(BurnRejection::compat(format!(
@@ -1050,33 +1126,7 @@ pub fn burn_contract_with_family_gate(
     }
 
     // Resolve + gate value bindings.
-    let mut encodings: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for (name, value) in value_bindings {
-        let slot = template
-            .consts
-            .iter()
-            .find(|c| &c.name == name)
-            .ok_or_else(|| {
-                BurnRejection::new(
-                    BurnRejectionKind::UnknownSlot,
-                    format!("binding names no value slot '{name}'"),
-                )
-            })?;
-        const_slot_burnability_with_gate(slot, family_gate_open).map_err(|reason| {
-            BurnRejection::new(
-                BurnRejectionKind::NotBurnableSlot,
-                format!(
-                    "const '{name}' is not burnable: {}",
-                    slot_refusal_text(&reason)
-                ),
-            )
-        })?;
-        check_value_binding(slot, value)?;
-        let ty = slot
-            .declared_ty
-            .expect("burnability passed implies a declared type");
-        encodings.insert(name.clone(), encode_const_region(name, value, ty)?);
-    }
+    let encodings = resolve_value_encodings(&template.consts, value_bindings, family_gate_open)?;
 
     // Resolve + gate address bindings. A name may legally appear in BOTH
     // address tables (`library [X]` + `inherit [X]`): one binding names the
@@ -1110,20 +1160,9 @@ pub fn burn_contract_with_family_gate(
         let codes = resolve_func_codes(&template.sto, &entry.target)
             .expect("validate_template resolved every target")
             .0;
-        let mut payloads = Vec::with_capacity(entry.regions.len());
-        let mut any_bound = false;
-        for region in &entry.regions {
-            match encodings.get(region.name.as_str()) {
-                Some(bytes) => {
-                    payloads.push(bytes.clone());
-                    any_bound = true;
-                }
-                None => payloads.push(codes[region.start as usize..region.end as usize].to_vec()),
-            }
-        }
-        if !any_bound {
+        let Some(payloads) = region_payloads(codes, entry, &encodings) else {
             continue; // nothing inside this function is being rewritten
-        }
+        };
         let patched = patch_function_code(codes, entry, &payloads)?;
         if patched != codes {
             write_function_code(&mut sto, &entry.target, patched)?;
@@ -1314,40 +1353,9 @@ pub fn burn_lockscript(
     }
 
     // Value-slot gates identical to the contract path.
-    for (name, _) in value_bindings {
-        if value_bindings.iter().filter(|(n, _)| n == name).count() > 1 {
-            return Err(BurnRejection::compat(format!(
-                "duplicate binding for const '{name}'"
-            )));
-        }
-    }
-    let mut encodings: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for (name, value) in value_bindings {
-        let slot = plan
-            .consts
-            .iter()
-            .find(|c| &c.name == name)
-            .ok_or_else(|| {
-                BurnRejection::new(
-                    BurnRejectionKind::UnknownSlot,
-                    format!("binding names no value slot '{name}'"),
-                )
-            })?;
-        const_slot_burnability(slot).map_err(|reason| {
-            BurnRejection::new(
-                BurnRejectionKind::NotBurnableSlot,
-                format!(
-                    "const '{name}' is not burnable: {}",
-                    slot_refusal_text(&reason)
-                ),
-            )
-        })?;
-        check_value_binding(slot, value)?;
-        let ty = slot
-            .declared_ty
-            .expect("burnability passed implies a declared type");
-        encodings.insert(name.clone(), encode_const_region(name, value, ty)?);
-    }
+    reject_duplicate_value_bindings(value_bindings)?;
+    let encodings =
+        resolve_value_encodings(&plan.consts, value_bindings, NON_SCALAR_FAMILY_GATE_OPEN)?;
 
     // Address slots: resolve against the per-leaf lib slots; the value and
     // address namespaces stay disjoint.
@@ -1399,20 +1407,7 @@ pub fn burn_lockscript(
             .find(|e| e.leaf_index == leaf_idx)
             .map(|e| &e.entry);
         if let Some(entry) = entry {
-            let mut payloads = Vec::with_capacity(entry.regions.len());
-            let mut any_bound = false;
-            for region in &entry.regions {
-                match encodings.get(region.name.as_str()) {
-                    Some(bytes) => {
-                        payloads.push(bytes.clone());
-                        any_bound = true;
-                    }
-                    None => {
-                        payloads.push(lockbox[region.start as usize..region.end as usize].to_vec())
-                    }
-                }
-            }
-            if any_bound {
+            if let Some(payloads) = region_payloads(&lockbox, entry, &encodings) {
                 let patched = patch_function_code(&lockbox, entry, &payloads)?;
                 if patched.len() > plan.lockbox_size_cap {
                     return Err(BurnRejection::new(

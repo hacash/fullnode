@@ -10,33 +10,8 @@
 //! so the fold never sees a cross-cluster pair and G4 pins never see a
 //! folded node replace their operands — both pinned below.
 
+use super::tests_common::{compile_err, function_code};
 use crate::rt::Bytecode;
-
-fn compile_ok(src: &str) {
-    match crate::fitshc::compile(src) {
-        Ok(_) => {}
-        Err(e) => panic!("expected compile success for:\n{src}\nerror: {e}"),
-    }
-}
-
-fn compile_err(src: &str) -> String {
-    match crate::fitshc::compile(src) {
-        Ok(_) => panic!("expected compile failure, but succeeded for:\n{src}"),
-        Err(e) => e.to_string(),
-    }
-}
-
-fn function_code(src: &str, name: &str) -> Vec<u8> {
-    let (contract, ..) = crate::fitshc::compile(src).unwrap();
-    let sto = contract.into_sto();
-    sto.userfuncs
-        .iter()
-        .find(|f| f.sign.0 == crate::rt::calc_func_sign(name))
-        .unwrap_or_else(|| panic!("compiled function {name}"))
-        .code_stuff
-        .data
-        .to_vec()
-}
 
 fn count_window(code: &[u8], window: &[u8]) -> usize {
     code.windows(window.len())

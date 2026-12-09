@@ -1,3 +1,25 @@
+//! Shared parse state and the parse-pass data records.
+//!
+//! [`ParseState`] is the mutable carrier the top-level parser drives: the
+//! token cursor plus every sidecar the parse accumulates (contracts, consts,
+//! macros, per-unit address tables, C9 burn relocation records, flavor /
+//! guard switches). Its position helpers ([`ParseState::pos_prefix`],
+//! [`ParseState::err_here`], …) are one source of the `{file}:{line}:{col}: `
+//! prefixes for parse-phase diagnostics; the sibling `debug_flavor` strip
+//! reuses [`span_pos_prefix`] for the same shape.
+//!
+//! The rest of the module holds the pass's value types: the const overlay
+//! grammar ([`ConstOverride`]), the source-order principal record
+//! ([`Principal`]), the externally supplied body/header texts
+//! ([`ExternalBody`] / [`ExternalHeader`]), macro / version records, and
+//! [`BurnSources`] — the relocation material one compile pass hands to the
+//! burn-table builder (`compiler.rs::build_burn_relocation`).
+//!
+//! Dependency direction: this module depends on `crate::rt` / `crate::ir` /
+//! `crate::contract` and the sibling `debug_flavor` / `lockscript` types;
+//! the parser modules (`parse_top` / `parse_func` / `compile_body`) depend
+//! on it, never the reverse.
+
 use std::collections::{HashMap, HashSet};
 
 use crate::IRNode;
@@ -347,6 +369,22 @@ impl BurnSources {
     }
 }
 
+/// `{file}:{line}:{col}: ` prefix for a KNOWN span: the file name comes from
+/// the loader table (`TokenSpan::file` indexes it) with the single-file name
+/// as the fallback, and the span renders as `{line}:{col}`. Shared by
+/// [`ParseState::pos_prefix`] (parse-phase diagnostics) and the
+/// `debug_flavor` strip's position prefixes.
+pub(crate) fn span_pos_prefix(span: TokenSpan, files: &[String], file: Option<&str>) -> String {
+    let named = files
+        .get(span.file as usize)
+        .cloned()
+        .or_else(|| file.map(|f| f.to_string()));
+    match named {
+        Some(f) => format!("{f}:{span}: "),
+        None => format!("{span}: "),
+    }
+}
+
 impl ParseState {
     /// C9 unit bucketing: flush the FINISHED block's `library` / `inherit`
     /// tables into the per-unit sidecars under its unit's name. Called at
@@ -388,14 +426,7 @@ impl ParseState {
     /// (plan §8.6 items 2/3). `nargs` sizes the L1 sideband so it stays
     /// parallel to the compile args even when shapes are missing.
     pub fn struct_env_for_sig(&self, nargs: usize) -> super::compile_body::StructEnv {
-        let mut env = super::compile_body::StructEnv::default();
-        // CHANGES C4: the build's guard level rides into every body compile
-        // through the struct environment (single channel — the same env
-        // already carries the framed/param/ret shapes).
-        env.guard_level = self.guard_level;
-        let mut schemas = self.struct_schemas_file.clone();
-        schemas.extend(self.struct_schemas_block.clone());
-        env.schemas = schemas;
+        let mut env = self.scope_struct_env();
         for i in 0..nargs {
             let shape = self.sig_structs.params.get(i).cloned().flatten();
             // M3-container (cross-zone seam with M3-pin): propagate flat
@@ -446,10 +477,21 @@ impl ParseState {
     /// cause ①): with it, struct grammar becomes visible inside kernel
     /// bodies and the rv64 backend's real accepts/rejects decide.
     pub fn struct_env_for_kernel(&self) -> super::compile_body::StructEnv {
-        let mut env = super::compile_body::StructEnv::default();
         // C3-B3 R5/IV-1: the kernel body's guard level rides the build's
         // level (the A-family ladder follows the contract with no special
         // rule; the param-entry arming stays L3-only)
+        self.scope_struct_env()
+    }
+
+    /// The scope's base struct environment, shared by
+    /// [`Self::struct_env_for_sig`] and [`Self::struct_env_for_kernel`]:
+    /// the build's guard level (CHANGES C4: it rides into every body compile
+    /// through the struct environment — single channel, the same env already
+    /// carries the framed/param/ret shapes) plus the merged file-level +
+    /// block-level schema table. The two tables are DISJOINT by the D-S20
+    /// no-shadow law, so the extend merge is lossless.
+    fn scope_struct_env(&self) -> super::compile_body::StructEnv {
+        let mut env = super::compile_body::StructEnv::default();
         env.guard_level = self.guard_level;
         let mut schemas = self.struct_schemas_file.clone();
         schemas.extend(self.struct_schemas_block.clone());
@@ -711,17 +753,7 @@ impl ParseState {
     /// when no span is known) prefix for error messages.
     pub fn pos_prefix(&self, idx: usize) -> String {
         match self.span_at(idx) {
-            Some(span) => {
-                let named = self
-                    .files
-                    .get(span.file as usize)
-                    .cloned()
-                    .or_else(|| self.file.clone());
-                match named {
-                    Some(file) => format!("{file}:{span}: "),
-                    None => format!("{span}: "),
-                }
-            }
+            Some(span) => span_pos_prefix(span, &self.files, self.file.as_deref()),
             None => String::new(),
         }
     }

@@ -337,7 +337,7 @@ impl Syntax {
                 "not a value: '{name}' is a function of this unit; call it as {name}(..) \
                  (a bare-name call splices its body here)",
             ))),
-            None => Err(self.err_here(format!("not find: {name}"))),
+            None => Err(self.err_here(format!("not found: {name}"))),
         }
     }
 

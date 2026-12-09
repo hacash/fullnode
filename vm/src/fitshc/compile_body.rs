@@ -1,3 +1,17 @@
+//! The shared function-body compile pipeline: every fitsh body (contract
+//! functions, abstract hooks, call bodies, test units, kernel payloads)
+//! funnels through [`compile_body_with_macros`] — macro expansion
+//! ([`super::macro_expand`]), the auto-appended terminal `end`, the
+//! hand-written-`param` guard, `Syntax` option wiring (libs, consts,
+//! params, header call checks, unit splices, struct environment), the
+//! parse, and the C9 emission window that closes into IR or bytecode.
+//!
+//! Dependency direction: token/AST work below this module is
+//! [`crate::lang::Syntax`]; the wrapper family above (`compile_body`,
+//! `compile_unit_body`, `compile_body_with_spans`,
+//! the call-body entries in [`super::call_body`]) only projects caller
+//! shapes onto this one pipeline.
+
 use super::state::MacroDef;
 use crate::IRNode;
 use crate::ir::{IRNodeArray, convert_ir_to_runtime_bytecode, drop_irblock_wrap};
@@ -23,6 +37,17 @@ pub use crate::lang::syntax::{GuardLevel, StructEnv};
 /// library rows, maincall referenced contracts); injected bindings pass
 /// their fixed band slots (`debug` segments' `main` = 255 / `test` = 254).
 pub type LibSlotEntry = (String, u8, Option<Address>);
+
+/// Project ascending `(name, address)` lib bindings to the slot-entry form
+/// (slot = list position, address always present) — the historical law the
+/// contract/abstract-function callers and the pre-slot compile wrappers
+/// share.
+pub(super) fn libs_to_slot_entries(libs: &[(String, Address)]) -> Vec<LibSlotEntry> {
+    libs.iter()
+        .enumerate()
+        .map(|(i, (n, a))| (n.clone(), i as u8, Some(*a)))
+        .collect()
+}
 
 /// T5: instruction / local-slot statistics of one compiled body's runtime
 /// bytecode — the numbers `fitshc fn --stats` and `fn --all --json` report.
@@ -238,11 +263,7 @@ pub fn compile_body(
     consts: &[(String, Box<dyn IRNode>)],
     is_ircode: bool,
 ) -> Ret<(IRNodeArray, CompiledCode, SourceMap)> {
-    let libs: Vec<LibSlotEntry> = libs
-        .iter()
-        .enumerate()
-        .map(|(i, (n, a))| (n.clone(), i as u8, Some(*a)))
-        .collect();
+    let libs: Vec<LibSlotEntry> = libs_to_slot_entries(libs);
     compile_body_with_macros(
         body_tokens,
         args,
@@ -308,37 +329,6 @@ pub fn compile_unit_body(
     )
 }
 
-/// T6: lib bindings with optional addresses (the call-body path binds the
-/// addrlist index 0 — the `by` account — as an addressless dummy).
-pub fn compile_body_optlibs(
-    body_tokens: Vec<Token>,
-    args: Vec<(String, ValueTy)>,
-    libs: &[LibSlotEntry],
-    consts: &[(String, Box<dyn IRNode>)],
-    is_ircode: bool,
-) -> Ret<(IRNodeArray, CompiledCode, SourceMap)> {
-    let mut warnings = Vec::new();
-    compile_body_with_macros(
-        body_tokens,
-        args,
-        libs,
-        consts,
-        is_ircode,
-        &[],
-        &[],
-        None,
-        &Default::default(),
-        &mut warnings,
-        false,
-        Vec::new(),
-        // WP5 (C-2): assert-lines off on every pre-WP5 wrapper.
-        false,
-        false,
-        // Struct-free path (no schema table in scope).
-        &StructEnv::default(),
-    )
-}
-
 /// P2-D03 T1: same with the tokenizer's parallel span table (positions in
 /// error messages only; the token stream and output are identical).
 pub fn compile_body_with_spans(
@@ -349,11 +339,7 @@ pub fn compile_body_with_spans(
     consts: &[(String, Box<dyn IRNode>)],
     is_ircode: bool,
 ) -> Ret<(IRNodeArray, CompiledCode, SourceMap)> {
-    let libs: Vec<LibSlotEntry> = libs
-        .iter()
-        .enumerate()
-        .map(|(i, (n, a))| (n.clone(), i as u8, Some(*a)))
-        .collect();
+    let libs: Vec<LibSlotEntry> = libs_to_slot_entries(libs);
     let mut warnings = Vec::new();
     compile_body_with_macros(
         body_tokens,

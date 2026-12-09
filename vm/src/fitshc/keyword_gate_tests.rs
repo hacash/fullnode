@@ -12,6 +12,7 @@
 
 #![cfg(test)]
 
+use super::tests_common::compile_err_keyword as compile_err;
 use crate::Token::*;
 use crate::lang::{Tokenizer, format_ircode_to_lang, lang_to_bytecode};
 use crate::rt::{KwTy, Token, calc_func_sign};
@@ -21,13 +22,6 @@ fn compile_contract(src: &str) -> crate::contract::ContractSto {
         .unwrap_or_else(|e| panic!("corpus must compile: {e}\n---\n{src}"))
         .0
         .into_sto()
-}
-
-fn compile_err(src: &str) -> String {
-    match crate::fitshc::compile(src) {
-        Ok(_) => panic!("expected a compile error:\n{src}"),
-        Err(e) => e.to_string(),
-    }
 }
 
 fn code_of(sto: &crate::contract::ContractSto, name: &str) -> Vec<u8> {

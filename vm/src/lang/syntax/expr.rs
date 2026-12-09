@@ -379,10 +379,14 @@ impl Syntax {
                 | OpTy::BSHL
                 | OpTy::BSHR
         ) {
-            let value = Self::fold_uint_pair_value(op, a, b)?;
-            return Ok(UintLiteralCombine::Folded(Self::fold_uint_literal_result(
-                typed, target, value,
-            )?));
+            // DEF-h1-1: the C3 fold face answers at the expression cursor —
+            // same placement law the parse errors use.
+            let value =
+                Self::fold_uint_pair_value(op, a, b).map_err(|e| self.err_here(e.to_string()))?;
+            return Ok(UintLiteralCombine::Folded(
+                Self::fold_uint_literal_result(typed, target, value)
+                    .map_err(|e| self.err_here(e.to_string()))?,
+            ));
         }
         if matches!(op, OpTy::CAT) {
             return Ok(UintLiteralCombine::Keep(left, right));
@@ -1119,7 +1123,7 @@ impl Syntax {
         let Some((ty, inst)) = Self::parse_uint_suffix_cast(&token) else {
             return Ok(num_node);
         };
-        Self::check_uint_literal_overflow(n, ty)?;
+        Self::check_uint_literal_overflow(n, ty).map_err(|e| self.err_here(e.to_string()))?;
         // `push_num` already wraps range-wide literals in their natural cast
         // (`1e29u128` → CU128(PBUF)); the suffix must not stack a second one,
         // or the decompiled text and the source would compile to different IR.
@@ -1528,7 +1532,8 @@ impl Syntax {
                         _ => {}
                     }
                 }
-                Self::check_literal_as_cast(left.as_ref(), target_ty)?;
+                Self::check_literal_as_cast(left.as_ref(), target_ty)
+                    .map_err(|e| self.err_here(e.to_string()))?;
                 // The explicit cast node must survive even when the literal's
                 // natural width already matches the target: `1 as u8` and
                 // `1u8` are the same program and must serialize identically,

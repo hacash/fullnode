@@ -133,6 +133,19 @@ struct Piece {
     spans: Vec<TokenSpan>,
 }
 
+/// The `include cycle: A -> B -> A` error for `stack` from the closing
+/// repeat's position (`from` = index of the first occurrence; the repeated
+/// path is already pushed). Both cycle sites render through here so the
+/// message stays one law.
+fn cycle_error(stack: &[PathBuf], from: usize) -> String {
+    let cycle = stack[from..]
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(" -> ");
+    format!("include cycle: {cycle}")
+}
+
 /// One splice site found during the scan. `block_open` is the token index of
 /// the enclosing block's `{` when the site sits at depth 1 (a
 /// contract/lockscript block or debug section) — each such block is its own
@@ -157,12 +170,7 @@ fn load_one(
     let canon = lexical(file);
     if let Some(i) = stack.iter().position(|p| p == &canon) {
         stack.push(canon);
-        let cycle = stack[i..]
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(" -> ");
-        return Err(format!("include cycle: {cycle}"));
+        return Err(cycle_error(stack, i));
     }
     stack.push(canon.clone());
     let file_id = u16::try_from(files.len())
@@ -172,7 +180,7 @@ fn load_one(
 
     let (tokens, mut spans) = Tokenizer::new(source.as_bytes())
         .parse_with_spans()
-        .map_err(|e| format!("{}: {e}", file.display()))?;
+        .map_err(|e| format!("{}:{e}", file.display()))?;
     for span in &mut spans {
         span.file = file_id;
     }
@@ -277,12 +285,7 @@ fn load_one(
         // one scope, so the file compiled green instead of failing.
         if let Some(i) = stack.iter().position(|p| p == &inc_path) {
             stack.push(inc_path);
-            let cycle = stack[i..]
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join(" -> ");
-            return Err(format!("include cycle: {cycle}"));
+            return Err(cycle_error(stack, i));
         }
         // Per-scope dedup: pick the site's scope set — the inherited one for
         // a file-top site, the enclosing block's own set otherwise (created
@@ -421,7 +424,7 @@ mod tests {
     use super::*;
 
     fn tmp(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("fitshc-include-{tag}"));
+        let dir = std::env::temp_dir().join(format!("fitshc-include-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

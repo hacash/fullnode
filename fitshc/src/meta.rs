@@ -59,14 +59,6 @@ impl ProfileName {
             ProfileName::Rv64imcb => CALC_PROFILE_BITMANIP | CALC_PROFILE_COMPRESSED,
         }
     }
-
-    pub fn has_bitmanip(&self) -> bool {
-        self.profile_bits() & CALC_PROFILE_BITMANIP != 0
-    }
-
-    pub fn has_compressed(&self) -> bool {
-        self.profile_bits() & CALC_PROFILE_COMPRESSED != 0
-    }
 }
 
 /// `mem_kib` admission: the smallest memory that fits the image plus the
@@ -756,7 +748,7 @@ mod meta_tests {
 /// Extract the raw source text of `function rv64im <name>(...) { ... }`'s
 /// body from a contract source (comment- and string-aware raw scan — the
 /// tokenizer drops comments, and the `// fitshc:` metadata lives in them).
-pub fn fitsh_body_source(source: &str, name: &str) -> Option<String> {
+fn fitsh_body_source(source: &str, name: &str) -> Option<String> {
     let b = source.as_bytes();
     let n = b.len();
     let mut i = 0usize;

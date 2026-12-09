@@ -14,6 +14,7 @@
 use super::burn::{BurnReport, burn_contract};
 use super::compiler::{BurnRelocation, build_burn_relocation};
 use super::state::{BurnSources, ConstOverride, ParseState};
+use super::tests_common::readable_addr;
 use crate::contract::ContractSto;
 use crate::lang::Tokenizer;
 use field::Encode;
@@ -889,14 +890,6 @@ fn default_addr_faces_inline_vs_name_only() {
 /// Compile a MULTI-unit file and hand back every contract's sto (source
 /// order) next to the pass's BurnSources — the unit-bucketing pins' helper
 /// (`compile_unit` covers single-contract files only).
-fn readable_addr(version: u8, seed: u8) -> (field::Address, String) {
-    let mut raw = [0u8; field::Address::SIZE];
-    raw[0] = version;
-    raw[4] = seed;
-    let addr = field::Address::from(raw);
-    (addr, addr.to_readable())
-}
-
 fn compile_file_units(src: &str) -> (Vec<(String, ContractSto)>, BurnSources) {
     crate::ir::c9_reset_session();
     let (tokens, spans) = Tokenizer::new(src.as_bytes())

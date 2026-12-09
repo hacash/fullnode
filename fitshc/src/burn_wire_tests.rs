@@ -16,7 +16,7 @@ use vm::lang::syntax::GuardLevel;
 use crate::testrt_front::{RunOverrides, prepare_file_in_flavor};
 
 fn scratch(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("fitshc-burn-wire-{tag}"));
+    let d = std::env::temp_dir().join(format!("fitshc-burn-wire-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d

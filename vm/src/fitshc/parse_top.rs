@@ -1,8 +1,27 @@
+//! Top-level source walk of the vm-side fitshc parser: the optional
+//! `pragma fitsh <version>` directive, file-level `struct` declarations
+//! (D-S20 shared table), every `contract` / `lockscript` block (per-block
+//! struct tables, `define` macro collection, the block's domain-table items
+//! — consts, library/inherit rows, functions, inline helpers, rv64im
+//! kernels, abstract hooks — with their redeclaration/cap laws), and the
+//! post-block `debug <name> { .. }` / `include "path"` trailer.
+//!
+//! Dependency direction: declaration grammar lives in [`super::parse_func`]
+//! (signatures, bodies, external `.fi` acquisition), pre-scan tables in
+//! [`super::collect`], the compile step in [`super::compile_body`], and all
+//! mutable parse state in [`super::state`]. This module owns the sequential
+//! cursor over `ParseState` and the cross-file naming gates
+//! (unit-namespace redeclaration, C9 value/address slot separation).
+//!
+//! Grammar covered: the file level of the fitsh language (everything
+//! outside a function body — see the plan's §domain-table and §8.11
+//! D-S20 struct-scope law).
+
 use super::USER_SLOT_MAX;
 use super::compile_body::{CompiledCode, compile_body_with_macros};
 use super::parse_func::{
-    parse_func_body_tokens_spans, parse_func_sig, parse_function, parse_inline_function,
-    parse_optional_code_modifier, parse_rv64im_function,
+    parse_func_sig, parse_function, parse_inline_function, parse_optional_code_modifier,
+    parse_rv64im_function,
 };
 use super::state::{FITSH_CURRENT_VERSION, FitshVersion, MacroDef, ParseState};
 use std::collections::HashSet;
@@ -116,79 +135,14 @@ pub fn parse_top_level(state: &mut ParseState) -> Ret<()> {
             // tables were already flushed into the per-unit sidecars at its
             // completion (C9 unit bucketing) — `libs`/`inherit_slots` are
             // empty here and the per-block reset below stays for clarity.
-            state.struct_schemas_block.clear();
-            state.contract = Contract::new();
-            state.contract_name = String::new();
-            state.lockscript_name = String::new();
-            state.lockscript_leaves = Vec::new();
-            state.lockscript_last_libs = Vec::new();
-            state.libs = Vec::new();
-            state.library_addrs = HashSet::new();
-            state.inherit_addrs = HashSet::new();
-            state.abst_signs = HashSet::new();
-            state.userfunc_signs = HashSet::new();
-            state.unit_fns = Vec::new();
-            state.source_maps.clear();
+            reset_per_block_state(state);
         }
-        state.in_lockscript = is_lockscript;
-        if is_lockscript {
-            state.lockscript_name = name.clone();
-        } else {
-            state.contract_name = name.clone();
-        }
-        // The name token was already consumed by `take_ident_name`.
-        state.eat_partition('{')?;
-        {
-            let body_start = state.idx;
-            let block_end = block_close_index(&state.tokens, body_start);
-            let block_spans = state.spans.get(body_start..block_end).unwrap_or(&[]);
-            state.unit_fns = super::collect::scan_unit_functions(
-                &state.tokens[body_start..block_end],
-                block_spans,
-                state.file.as_deref(),
-            )?;
-            // D-S20: build this block's struct table up front (macros-style)
-            // so function bodies resolve struct names regardless of the
-            // declaration's textual position (forward references).
-            let mut decls = Vec::new();
-            super::collect::scan_block_struct_decls(
-                &state.tokens[body_start..block_end],
-                body_start,
-                &mut decls,
-            );
-            build_scope_structs(state, &decls)?;
-        }
-        // Plan §preprocess — macro collection runs AFTER `include` completes (the
-        // loader spliced every fragment into this block's token range already)
-        // and BEFORE any function body compiles. A block's macros are visible
-        // block-wide regardless of textual position: a function declared
-        // before a `define` expands it exactly like one declared after. The
-        // old sequential law (a body only saw the macros declared above it)
-        // is retired; `hygienize_locals` still receives the full avoid-name
-        // set because every body compiles with this complete table.
-        for (def, at) in collect_block_macros(
+        open_contract_block(
             state,
-            state.idx,
-            block_close_index(&state.tokens, state.idx),
-        )? {
-            if state.macros.iter().any(|m| m.name == def.name) {
-                return Err(state.errf_at(at, format!("duplicate macro '{}'", def.name)));
-            }
-            // WP-C (§3.2.3): macros share the unit namespace with unit
-            // functions and consts.
-            if state.unit_fns.iter().any(|f| f.name == def.name) {
-                return Err(state.errf_at(
-                    at,
-                    format!(
-                        "redeclaration: macro '{}' is already declared as a function \
-                         or inline function of this unit",
-                        def.name
-                    ),
-                ));
-            }
-            state.macros.push(def);
-        }
-        state.call_table = block_tables.get(parsed_blocks).cloned().unwrap_or_default();
+            &name,
+            is_lockscript,
+            block_tables.get(parsed_blocks).cloned().unwrap_or_default(),
+        )?;
         parsed_blocks += 1;
 
         loop {
@@ -199,33 +153,7 @@ pub fn parse_top_level(state: &mut ParseState) -> Ret<()> {
             }
             parse_contract_body_item(state)?;
         }
-        if is_lockscript {
-            let compiled = super::lockscript::finish_lockscript(
-                state.lockscript_name.clone(),
-                std::mem::take(&mut state.lockscript_leaves),
-            )?;
-            state
-                .units_order
-                .push(super::state::Principal::Lockscript(compiled.name.clone()));
-            state.all_lockscripts.push(compiled);
-            state.source_maps.clear();
-        } else {
-            let name = state.contract_name.clone();
-            state
-                .all_source_maps
-                .push((name.clone(), state.source_maps.clone()));
-            state
-                .all_contracts
-                .push((name.clone(), state.contract.clone()));
-            state
-                .units_order
-                .push(super::state::Principal::Contract(name));
-        }
-        // C9 unit bucketing: flush the finished block's address tables while
-        // `is_lockscript` still names the block's kind (the flag resets
-        // below, and the name fields alone cannot identify a finished
-        // lockscript vs a stale contract name).
-        state.flush_unit_addr_tables(is_lockscript);
+        finish_principal_block(state, is_lockscript)?;
         state.in_lockscript = false;
         saw_block = true;
     }
@@ -260,6 +188,123 @@ pub fn parse_top_level(state: &mut ParseState) -> Ret<()> {
         }
     }
 
+    Ok(())
+}
+
+/// The per-block state reset a SECOND contract/lockscript block performs at
+/// its opening (see the call site for the C9/D-S20 rationale).
+fn reset_per_block_state(state: &mut ParseState) {
+    state.struct_schemas_block.clear();
+    state.contract = Contract::new();
+    state.contract_name = String::new();
+    state.lockscript_name = String::new();
+    state.lockscript_leaves = Vec::new();
+    state.lockscript_last_libs = Vec::new();
+    state.libs = Vec::new();
+    state.library_addrs = HashSet::new();
+    state.inherit_addrs = HashSet::new();
+    state.abst_signs = HashSet::new();
+    state.userfunc_signs = HashSet::new();
+    state.unit_fns = Vec::new();
+    state.source_maps.clear();
+}
+
+/// Block-opening phase of [`parse_top_level`]: name routing, the `{` and
+/// the pre-parse tables every block of a contract/lockscript needs — the
+/// unit-function scan, the D-S20 block struct table, the block-wide macro
+/// collection, and this block's cross-contract call-check table.
+fn open_contract_block(
+    state: &mut ParseState,
+    name: &str,
+    is_lockscript: bool,
+    block_table: crate::rt::HeaderCallTable,
+) -> Ret<()> {
+    state.in_lockscript = is_lockscript;
+    if is_lockscript {
+        state.lockscript_name = name.to_string();
+    } else {
+        state.contract_name = name.to_string();
+    }
+    // The name token was already consumed by `take_ident_name`.
+    state.eat_partition('{')?;
+    {
+        let body_start = state.idx;
+        let block_end = block_close_index(&state.tokens, body_start);
+        let block_spans = state.spans.get(body_start..block_end).unwrap_or(&[]);
+        state.unit_fns = super::collect::scan_unit_functions(
+            &state.tokens[body_start..block_end],
+            block_spans,
+            state.file.as_deref(),
+        )?;
+        // D-S20: build this block's struct table up front (macros-style)
+        // so function bodies resolve struct names regardless of the
+        // declaration's textual position (forward references).
+        let mut decls = Vec::new();
+        super::collect::scan_block_struct_decls(
+            &state.tokens[body_start..block_end],
+            body_start,
+            &mut decls,
+        );
+        build_scope_structs(state, &decls)?;
+    }
+    // Plan §preprocess — macro collection runs AFTER `include` completes (the
+    // loader spliced every fragment into this block's token range already)
+    // and BEFORE any function body compiles. A block's macros are visible
+    // block-wide regardless of textual position: a function declared
+    // before a `define` expands it exactly like one declared after. The
+    // old sequential law (a body only saw the macros declared above it)
+    // is retired; `hygienize_locals` still receives the full avoid-name
+    // set because every body compiles with this complete table.
+    for (def, at) in collect_block_macros(
+        state,
+        state.idx,
+        block_close_index(&state.tokens, state.idx),
+    )? {
+        if state.macros.iter().any(|m| m.name == def.name) {
+            return Err(state.errf_at(at, format!("duplicate macro '{}'", def.name)));
+        }
+        // WP-C (§3.2.3): macros share the unit namespace with unit
+        // functions and consts.
+        if state.unit_fns.iter().any(|f| f.name == def.name) {
+            return Err(err_unit_fn_redeclaration(state, at, "macro", &def.name));
+        }
+        state.macros.push(def);
+    }
+    state.call_table = block_table;
+    Ok(())
+}
+
+/// Block-finish phase of [`parse_top_level`]: fold the parsed block into
+/// its principal output (the compiled lockscript unit, or the contract +
+/// source-map pair), in file order.
+fn finish_principal_block(state: &mut ParseState, is_lockscript: bool) -> Ret<()> {
+    if is_lockscript {
+        let compiled = super::lockscript::finish_lockscript(
+            state.lockscript_name.clone(),
+            std::mem::take(&mut state.lockscript_leaves),
+        )?;
+        state
+            .units_order
+            .push(super::state::Principal::Lockscript(compiled.name.clone()));
+        state.all_lockscripts.push(compiled);
+        state.source_maps.clear();
+    } else {
+        let name = state.contract_name.clone();
+        state
+            .all_source_maps
+            .push((name.clone(), state.source_maps.clone()));
+        state
+            .all_contracts
+            .push((name.clone(), state.contract.clone()));
+        state
+            .units_order
+            .push(super::state::Principal::Contract(name));
+    }
+    // C9 unit bucketing: flush the finished block's address tables while
+    // `is_lockscript` still names the block's kind (the flag resets
+    // below, and the name fields alone cannot identify a finished
+    // lockscript vs a stale contract name).
+    state.flush_unit_addr_tables(is_lockscript);
     Ok(())
 }
 
@@ -447,176 +492,7 @@ fn parse_contract_body_item(state: &mut ParseState) -> Ret<()> {
         return Ok(());
     }
     match state.current() {
-        Some(Keyword(KwTy::Const)) => {
-            // Parse top-level const: const NAME = VALUE
-            state.advance(); // consume 'const'
-            let name = state
-                .take_ident_name()
-                .ok_or_else(|| state.expected_ident_error("const name"))?;
-            let explicit_ty = parse_optional_const_type(state)?;
-            // C9 wire-A (plan task 6): the slot's declared type — `Some` with
-            // a `: T` annotation or (annotation-less) a face that pins one
-            // type (suffix / typed expression); `None` for the bare
-            // unsuffixed spelling whose override law stays whole-uint-cluster
-            // (no single declared width → the slot is not burnable). Same
-            // derivation source as `default_override_ty` below.
-            let mut inferred_declared: Option<ValueTy> = None;
-
-            // PLAN §value: the initial value is OPTIONAL (`const NAME: ty`) — the
-            // value comes from the override chain (fitsh.toml [const] <
-            // state.json `const`/`addr` < CLI --const); the parse fails only
-            // when no source provides one. A written initial value stays the
-            // lowest-priority default (an override of the same name replaces
-            // it).
-            //
-            // C8 (plan §C8 task 3): a written value is a full constant
-            // EXPRESSION — integer arithmetic / shift / bitwise ops over
-            // bare literals and earlier consts (the shared C3 folder, same
-            // width law), the `++` bytes chain, or a plain literal. The
-            // expression evaluates NOW; the const's stored node is its
-            // single folded face.
-            let literal = if let Some(Keyword(KwTy::Assign)) = state.current() {
-                state.advance();
-
-                let base = state.idx;
-                let toks = &state.tokens[state.idx..state.max];
-                let consts = state.consts.clone();
-                let (mut expr, consumed) =
-                    crate::lang::parse_const_expr(toks, &consts, |off, msg| {
-                        state.errf_at(base + off, msg)
-                    })?;
-                state.idx = base + consumed;
-                // C9 definition-dependency gate: every const this definition
-                // folded in by name gains a definition dependent — the burn
-                // slot gate refuses it (a binding would not reach the
-                // dependent's fold; the recompile road refolds it).
-                state
-                    .const_def_dep_names
-                    .extend(expr.def_dep_names.iter().cloned());
-                // Override inference rides the expression's own face: the
-                // bare-unsuffixed-int spelling keeps the whole-uint-cluster
-                // law (`inferred_const_override_ty`'s Integer/Character
-                // answer), every other face pins its produced family.
-                let default_override_ty = if expr.bare_unsuffixed_int {
-                    Some(DefaultOverrideTy::UintCluster)
-                } else {
-                    Some(DefaultOverrideTy::Pinned(expr.value.ty()))
-                };
-                if !expr.bare_unsuffixed_int {
-                    inferred_declared = Some(expr.value.ty());
-                }
-                // Same declared-type face as the plain-literal path
-                // (parse_const_literal): the WRITTEN default is checked
-                // against its annotation BEFORE an override replaces it —
-                // an ill-typed default fails even when a chain layer would
-                // overwrite it (Golden T7 C4).
-                if let Some(ty) = explicit_ty {
-                    expr.node = crate::lang::cast_const_node_same_cluster(expr.node, ty)?;
-                    expr.display = format!("{} as {}", expr.display, ty.name());
-                }
-                let mut literal = crate::lang::ConstLiteral {
-                    node: expr.node,
-                    display: expr.display,
-                };
-                if let Some((_, over)) = state.const_overrides.iter().find(|(n, _)| n == &name) {
-                    literal.node = apply_const_override(explicit_ty, default_override_ty, over)?;
-                }
-                literal
-            } else {
-                // C8 (plan §C8 task 3): a value-less const MUST declare its
-                // type — the declared width is what a burn binding's compat
-                // check and the C9 placeholder value (numeric 0 / false /
-                // empty bytes / placeholder address) ride.
-                if explicit_ty.is_none() {
-                    return errf!(
-                        "{}const '{}' has no default value and no type annotation \
-                         (plan C8: a value-less const must declare its type — \
-                         write `const {name}: u64`)",
-                        state.pos_here(),
-                        name
-                    );
-                }
-                let overridden = state.const_overrides.iter().find(|(n, _)| n == &name);
-                let (over, is_placeholder) = match overridden {
-                    Some((_, over)) => (over.clone(), false),
-                    None if state.placeholder_missing_consts => {
-                        // C9 wire-B (plan task 8): template-compile mode bakes
-                        // the burn placeholder face (numeric 0 / false / empty
-                        // bytes / version-1 placeholder address — the same
-                        // construction `apply_const_override` gives a real
-                        // binding, so the template and the burned artifact
-                        // stay byte-law compatible). Everywhere else (flag
-                        // off) the missing value stays the directed error.
-                        let ty = explicit_ty.expect("typed by the value-less guard above");
-                        match super::burn::placeholder_const_override(ty) {
-                            Some(p) => {
-                                // C9 wire-B: the unbound-placeholder gate's
-                                // input (BurnSources.placeholder_consts).
-                                state.placeholder_consts.push(name.clone());
-                                (p, true)
-                            }
-                            None => {
-                                return errf!(
-                                    "{}const '{}' has no initial value and its type carries \
-                                     no burn placeholder (internal: value-less consts must \
-                                     declare a scalar type)",
-                                    state.pos_here(),
-                                    name
-                                );
-                            }
-                        }
-                    }
-                    None => {
-                        return errf!(
-                            "{}const '{}' has no initial value and no override provides one \
-                             (set [const] {name} = … in fitsh.toml, pass --const {name}=…, \
-                             or add a state.json const/addr entry)",
-                            state.pos_here(),
-                            name
-                        );
-                    }
-                };
-                crate::lang::ConstLiteral {
-                    node: apply_const_override(explicit_ty, None, &over)?,
-                    display: if is_placeholder {
-                        format!("placeholder({name})")
-                    } else {
-                        format!("override({name})")
-                    },
-                }
-            };
-
-            if state.consts.iter().any(|(n, _)| n == &name) {
-                return errf!("{}duplicate const '{}'", state.pos_here(), name);
-            }
-            // C9 wire-B (plan C9 task 9): a value slot and an address slot of
-            // one unit may not share a name — the binding table matches by
-            // slot name, so one name naming both kinds is a redeclaration.
-            if state.addr_slot_names.iter().any(|n| n == &name) {
-                return errf!(
-                    "{}redeclaration: const '{}' is already declared as a library/inherit \
-                     slot of this unit (a value slot and an address slot may not share a \
-                     name — plan C9 task 9)",
-                    state.pos_here(),
-                    name
-                );
-            }
-            // WP-C (§3.2.3): consts share the unit namespace with functions
-            // and inline helpers — a repeat across kinds is a redeclaration.
-            if state.unit_fns.iter().any(|f| f.name == name) {
-                return errf!(
-                    "{}redeclaration: const '{}' is already declared as a function or \
-                     inline function of this unit",
-                    state.pos_here(),
-                    name
-                );
-            }
-            state.consts.push((name.clone(), literal.node));
-            // C9 wire-A: parallel declared-type sidecar (see the field doc).
-            state
-                .const_declared_tys
-                .push((name, explicit_ty.or(inferred_declared)));
-        }
+        Some(Keyword(KwTy::Const)) => parse_const_item(state)?,
         Some(Keyword(KwTy::Deploy)) => {
             // `deploy { }` left the language (PLAN T8): deploy options live
             // in the [deploy] section of fitsh.toml instead.
@@ -641,377 +517,10 @@ fn parse_contract_body_item(state: &mut ParseState) -> Ret<()> {
                 state.pos_here()
             );
         }
-        Some(Keyword(KwTy::Library)) => {
-            state.advance();
-            let libs = parse_addr_list_kind(state, "library")?;
-            // WP-C (§3.2.3): lib bindings share the unit namespace.
-            for (name, _) in &libs {
-                if state.unit_fns.iter().any(|f| &f.name == name) {
-                    return errf!(
-                        "{}redeclaration: library '{}' is already declared as a function \
-                         or inline function of this unit",
-                        state.pos_here(),
-                        name
-                    );
-                }
-                // C9 wire-B (plan C9 task 9): no value slot under the same
-                // name (consts are file-level; see the const arm).
-                if state.consts.iter().any(|(n, _)| n == name) {
-                    return errf!(
-                        "{}redeclaration: library '{}' is already declared as a const of \
-                         this unit (an address slot and a value slot may not share a \
-                         name — plan C9 task 9)",
-                        state.pos_here(),
-                        name
-                    );
-                }
-                if !state.addr_slot_names.iter().any(|n| n == name) {
-                    state.addr_slot_names.push(name.clone());
-                }
-            }
-            for (name, addr) in libs {
-                // plan §domain-table: the projected lib table tops at 200 user
-                // slots (0..=199) — a compile error beyond the cap.
-                if state.libs.len() > usize::from(USER_SLOT_MAX) {
-                    return errf!(
-                        "{}too many contract libraries: the projected lib table tops at {} \
-                         user slots (0..={}; chain caps are tighter still)",
-                        state.pos_here(),
-                        usize::from(USER_SLOT_MAX) + 1,
-                        USER_SLOT_MAX
-                    );
-                }
-                // WP2 F2.11: each library name binds once per contract block —
-                // a same-name second binding would leave two entries under one
-                // name (the binding lookup silently picking one).
-                if state.libs.iter().any(|(n, _)| n == &name) {
-                    return errf!(
-                        "{}duplicate library '{}': each library name binds once per contract block",
-                        state.pos_here(),
-                        name
-                    );
-                }
-                if !state.library_addrs.insert(addr) {
-                    return errf!(
-                        "{}duplicate library address {}",
-                        state.pos_here(),
-                        addr.to_readable()
-                    );
-                }
-                // libidx is 0-based order
-                state.libs.push((name, addr));
-                if !state.in_lockscript {
-                    state.contract = state.contract.clone().lib(addr);
-                }
-            }
-        }
-        Some(Keyword(KwTy::Inherit)) => {
-            if state.in_lockscript {
-                return errf!(
-                    "{}'inherit' is not allowed in a lockscript",
-                    state.pos_here()
-                );
-            }
-            state.advance();
-            let inherit_list = parse_addr_list_kind(state, "inherit")?;
-            for (name, _) in &inherit_list {
-                if state.consts.iter().any(|(n, _)| n == name) {
-                    return errf!(
-                        "{}redeclaration: inherit '{}' is already declared as a const of \
-                         this unit (an address slot and a value slot may not share a \
-                         name — plan C9 task 9)",
-                        state.pos_here(),
-                        name
-                    );
-                }
-            }
-            for (name, addr) in inherit_list {
-                if state.inherit_addrs.len() >= u8::MAX as usize {
-                    return errf!(
-                        "{}too many inherit contracts: max {}",
-                        state.pos_here(),
-                        u8::MAX
-                    );
-                }
-                if !state.inherit_addrs.insert(addr) {
-                    return errf!(
-                        "{}duplicate inherit address {}",
-                        state.pos_here(),
-                        addr.to_readable()
-                    );
-                }
-                state.contract = state.contract.clone().inh(addr);
-                if !state.addr_slot_names.iter().any(|n| n == &name) {
-                    state.addr_slot_names.push(name.clone());
-                }
-                state.inherit_slots.push((name, addr));
-            }
-        }
-        Some(Keyword(KwTy::Abstract)) => {
-            if state.in_lockscript {
-                return errf!(
-                    "{}'abstract' is not allowed in a lockscript",
-                    state.pos_here()
-                );
-            }
-            // T5: inspection mode skips abstract hooks whole — `fitshc fn`
-            // targets functions; the hook stays in the source for the next
-            // full compile to check.
-            if state.only_fn.is_some() {
-                state.idx = super::collect::skip_abstract_decl(&state.tokens, state.idx);
-                return Ok(());
-            }
-            let decl_start = state.idx; // `abstract` keyword (signature anchor)
-            state.advance(); // consume abstract
-
-            let is_ircode = parse_optional_code_modifier(state, "abstract")?;
-            // WP-C (§3.2.5): 'inline' never combines with 'abstract' — same
-            // one-condition rule of the modifier pass.
-            if matches!(state.current(), Some(Keyword(KwTy::Inline)))
-                && matches!(state.tokens.get(state.idx + 1), Some(t) if t.ident_text().is_some())
-            {
-                return errf!(
-                    "{}modifier conflict: 'inline' cannot combine with 'abstract' \
-                     (an abstract hook is never a spliceable unit function)",
-                    state.pos_here()
-                );
-            }
-
-            let (name, args, ret_ty) = parse_func_sig(state)?;
-            // CN23 (plan §8.11 D-S20): `ref Struct` is not allowed in abstract
-            // hook signatures (value-form structs are allowed, wire=Bytes).
-            if let Some(shape) = state
-                .sig_structs
-                .params
-                .iter()
-                .flatten()
-                .chain(state.sig_structs.ret.iter())
-                .find(|s| s.is_ref())
-            {
-                return errf!(
-                    "{}abstract hook '{}': reference-form struct 'ref {}' is not allowed \
-                     in abstract hook signatures (plan §8.11 D-S20/CN23 — use value-form \
-                     '{}' instead)",
-                    state.pos_here(),
-                    name,
-                    shape.name(),
-                    shape.name()
-                );
-            }
-            // Abstract hooks dispatch through the fixed hook table: a
-            // parameter type cannot be omitted (T4).
-            if let Some((pname, _)) = args.iter().find(|(_, t)| t.is_none()) {
-                return errf!(
-                    "{}abstract '{}' parameter '{}' cannot omit its type",
-                    state.pos_here(),
-                    name,
-                    pname
-                );
-            }
-            // return type must be integer error code if declared
-            if let Some(rty) = ret_ty {
-                let ok = matches!(
-                    rty,
-                    ValueTy::U8 | ValueTy::U16 | ValueTy::U32 | ValueTy::U64 | ValueTy::U128
-                );
-                if !ok {
-                    return errf!(
-                        "{}abstract '{}' return type must be integer (error code)",
-                        state.pos_here(),
-                        name
-                    );
-                }
-            }
-            // parse body for abstract code (T2: a declaration without `{` takes
-            // its body from an externally supplied text; inline wins, and a
-            // signature followed by garbage falls through to the inline parser's
-            // `expected '{' but got …` diagnostic)
-            let (body_tokens, body_spans, body_file): (Vec<_>, Vec<_>, Option<String>) =
-                if matches!(state.current(), Some(Partition('{'))) {
-                    let (tokens, spans) = parse_func_body_tokens_spans(state)?;
-                    (tokens, spans, state.file.clone())
-                } else if super::collect::ends_bodyless_decl(state.current()) {
-                    let (tokens, spans, file) =
-                        super::parse_func::take_external_body(state, decl_start, &name, true)?;
-                    (tokens, spans, Some(file))
-                } else {
-                    let (tokens, spans) = parse_func_body_tokens_spans(state)?;
-                    (tokens, spans, state.file.clone())
-                };
-            let aid = AbstCall::from_name(&name).map_err(|e| e.to_string())?;
-            // validate param types
-            let expect = aid.param_types();
-            if expect.len() != args.len() {
-                return errf!(
-                    "{}abstract '{}' params length mismatch: expected {}, got {}",
-                    state.pos_here(),
-                    name,
-                    expect.len(),
-                    args.len()
-                );
-            }
-            for (i, (_, ty)) in args.iter().enumerate() {
-                let ty = ty.unwrap_or(ValueTy::Nil);
-                if ty != expect[i] {
-                    return errf!(
-                        "{}abstract '{}' param {} type mismatch: expected {:?}, got {:?}",
-                        state.pos_here(),
-                        name,
-                        i,
-                        expect[i],
-                        ty
-                    );
-                }
-            }
-
-            // compile abstract body using shared compile function
-            let typed_args: Vec<(String, ValueTy)> = args
-                .iter()
-                .map(|(n, t)| (n.clone(), t.expect("abstract parameters are typed")))
-                .collect();
-            let mut warnings = Vec::new();
-            let libs_some: Vec<super::compile_body::LibSlotEntry> = state
-                .libs
-                .iter()
-                .enumerate()
-                .map(|(i, (n, a))| (n.clone(), i as u8, Some(*a)))
-                .collect();
-            let (_irnodes, compiled, source_map) = compile_body_with_macros(
-                body_tokens,
-                typed_args,
-                &libs_some,
-                &state.consts,
-                is_ircode,
-                &state.macros,
-                &body_spans,
-                body_file.as_deref().or(state.file.as_deref()),
-                &state.call_table,
-                &mut warnings,
-                false,
-                state.unit_fns.clone(),
-                // WP5 (C-2): contract `assert`/`abort` line receipts follow
-                // the compile option; off unless `--assert-lines` armed it.
-                state.assert_lines,
-                state.require_as_assert,
-                &{
-                    let mut env = state.struct_env_for_sig(args.len());
-                    // CHANGES C4 (plan §2.4): an abstract hook is an
-                    // instance-internal path (its body executes inside the
-                    // inheriting instance, not on the external edge), so at
-                    // L2 and below its framed boundary stays UNGUARDED; only
-                    // the L3 insurance tier arms it (C⑦).
-                    env.framed_entry = state.guard_level.framed_entry_arming(false);
-                    env
-                },
-            )?;
-            state.warnings.extend(warnings);
-            // C9 wire-A (plan task 2): claim this hook's emission record and
-            // pair it with its abstract-hook id — hook code enters the
-            // relocation table exactly like a user function. The record is
-            // keyed by the owning unit (C9 unit bucketing).
-            if let Some(rec) = crate::ir::c9_take_body_record() {
-                state.burn_records.push((
-                    state.contract_name.clone(),
-                    crate::fitshc::burn::FuncCodeTarget::Abst(aid),
-                    rec,
-                ));
-            }
-
-            let abst = match compiled {
-                CompiledCode::IrCode(ircodes) => Abst::new(aid).ircode(ircodes)?,
-                CompiledCode::Bytecode(bts) => Abst::new(aid).bytecode(bts)?,
-            };
-            if !state.abst_signs.insert(aid.uint()) {
-                return errf!("duplicate abstract '{}'", name);
-            }
-            state.contract = state.contract.clone().syst(abst);
-            state
-                .source_maps
-                .push((format!("abstract::{}", name), source_map));
-        }
-        Some(Keyword(KwTy::Function)) => {
-            // WP-C: `function inline name(..) { .. }` — the inline helper
-            // dispatch (same identifier-convention pair as `function rv64im`
-            // below). `inline` only routes here when a name follows it; a
-            // function actually named "inline" falls through to the plain
-            // parse and is rejected there (reserved modifier shape).
-            if super::collect::is_unit_helper_head(&state.tokens, state.idx) {
-                return parse_inline_function(state);
-            }
-            let next_is_rv64im =
-                matches!(state.tokens.get(state.idx + 1), Some(Keyword(KwTy::Rv64im)));
-            if next_is_rv64im {
-                if state.in_lockscript {
-                    return errf!(
-                        "{}'function rv64im' is not allowed in a lockscript",
-                        state.pos_here()
-                    );
-                }
-                // T5: a non-target rv64im declaration is skipped whole in
-                // inspection mode — no external container bytes are demanded
-                // for kernels `fitshc fn` is not looking at.
-                if let Some(only) = state.only_fn.as_deref() {
-                    let name = super::collect::peek_rv64im_func_name(&state.tokens, state.idx);
-                    if name.as_deref() != Some(only) {
-                        state.idx = super::collect::skip_rv64im_decl(&state.tokens, state.idx);
-                        return Ok(());
-                    }
-                }
-                state.advance();
-                take_rv64im_func(state)?;
-            } else {
-                let fn_kw_idx = state.idx;
-                // T5: every function but the only_fn target only registers
-                // its signature (the T3 pre-scan tables already carry it) —
-                // its body is skipped, so errors in other functions cannot
-                // block inspecting the target.
-                if let Some(only) = state.only_fn.as_deref() {
-                    let name = super::collect::peek_plain_func_name(&state.tokens, state.idx);
-                    if name.as_deref() != Some(only) {
-                        state.idx = super::collect::skip_plain_func_decl(&state.tokens, state.idx);
-                        return Ok(());
-                    }
-                }
-                let (func, smap, name) = parse_function(state, true)?;
-                let sign = calc_func_sign(&name);
-                if !state.userfunc_signs.insert(sign) {
-                    return errf!(
-                        "{}duplicate function '{}' signature",
-                        state.pos_here(),
-                        name
-                    );
-                }
-                if state.in_lockscript {
-                    let codeconf = crate::rt::CodeConf::parse(func.codeconf_raw())
-                        .map_err(|e| e.to_string())?;
-                    state
-                        .lockscript_leaves
-                        .push(super::lockscript::PendingLockscriptLeaf {
-                            name: name.clone(),
-                            lockbox: func.lockbox_bytes(),
-                            codeconf,
-                            libs: std::mem::take(&mut state.lockscript_last_libs),
-                        });
-                    state.source_maps.push((name, smap));
-                } else {
-                    state.contract = state.contract.clone().func(func);
-                    state.source_maps.push((name, smap));
-                }
-                // T5: the target's declaration line range (entry-file
-                // spans): first token of `function ...` through the token
-                // before the current index (the body's closing `}`).
-                if state.only_fn.is_some() {
-                    let from = state.span_at(fn_kw_idx).map(|s| s.line);
-                    let to = state
-                        .idx
-                        .checked_sub(1)
-                        .and_then(|i| state.span_at(i).map(|s| s.line));
-                    if let (Some(f), Some(t)) = (from, to) {
-                        state.only_fn_lines = Some((f, t));
-                    }
-                }
-            }
-        }
+        Some(Keyword(KwTy::Library)) => parse_library_item(state)?,
+        Some(Keyword(KwTy::Inherit)) => parse_inherit_item(state)?,
+        Some(Keyword(KwTy::Abstract)) => parse_abstract_hook_item(state)?,
+        Some(Keyword(KwTy::Function)) => parse_function_item(state)?,
         Some(token) => {
             return errf!(
                 "{}unexpected token {} in contract body",
@@ -1038,6 +547,589 @@ fn parse_contract_body_item(state: &mut ParseState) -> Ret<()> {
                 );
             }
             return errf!("{}unexpected EOF while parsing contract body", at);
+        }
+    }
+    Ok(())
+}
+
+/// The WP-C (§3.2.3) unit-namespace gate shared by the const / library /
+/// macro-collection sites: `{kind}` is already declared as a unit function
+/// or inline helper of this unit. One wording, three kinds.
+fn err_unit_fn_redeclaration(state: &ParseState, at: usize, kind: &str, name: &str) -> sys::Error {
+    state.errf_at(
+        at,
+        format!(
+            "redeclaration: {kind} '{name}' is already declared as a function or \
+             inline function of this unit"
+        ),
+    )
+}
+
+/// The C9 task 9 address-slot gate shared by the library / inherit sites:
+/// `{kind}` is already declared as a const (an address slot and a value
+/// slot may not share a name). One wording, two kinds.
+fn err_const_slot_redeclaration(
+    state: &ParseState,
+    at: usize,
+    kind: &str,
+    name: &str,
+) -> sys::Error {
+    state.errf_at(
+        at,
+        format!(
+            "redeclaration: {kind} '{name}' is already declared as a const of this \
+             unit (an address slot and a value slot may not share a name — plan \
+             C9 task 9)"
+        ),
+    )
+}
+
+/// T5: in `fitshc fn` inspection mode a declaration that is not the target
+/// function is skipped whole (the T3 pre-scan tables already carry its
+/// signature; errors in other functions cannot block inspecting the
+/// target). Returns true when the cursor jumped (the caller returns Ok).
+fn skip_decl_unless_target(
+    state: &mut ParseState,
+    peek: fn(&[crate::rt::Token], usize) -> Option<String>,
+    skip: fn(&[crate::rt::Token], usize) -> usize,
+) -> bool {
+    if let Some(only) = state.only_fn.as_deref() {
+        let name = peek(&state.tokens, state.idx);
+        if name.as_deref() != Some(only) {
+            state.idx = skip(&state.tokens, state.idx);
+            return true;
+        }
+    }
+    false
+}
+
+/// One `const` declaration of a contract/lockscript block (the value face,
+/// the value-less override/placeholder face, and the namespace/cap checks).
+fn parse_const_item(state: &mut ParseState) -> Ret<()> {
+    // Parse top-level const: const NAME = VALUE
+    state.advance(); // consume 'const'
+    let name_at = state.idx; // anchor for const-check diagnostics (DEF-h1-1)
+    let name = state
+        .take_ident_name()
+        .ok_or_else(|| state.expected_ident_error("const name"))?;
+    let explicit_ty = parse_optional_const_type(state)?;
+    // C9 wire-A (plan task 6): the slot's declared type — `Some` with
+    // a `: T` annotation or (annotation-less) a face that pins one
+    // type (suffix / typed expression); `None` for the bare
+    // unsuffixed spelling whose override law stays whole-uint-cluster
+    // (no single declared width → the slot is not burnable). Same
+    // derivation source as `default_override_ty` below.
+    let mut inferred_declared: Option<ValueTy> = None;
+
+    // PLAN §value: the initial value is OPTIONAL (`const NAME: ty`) — the
+    // value comes from the override chain (fitsh.toml [const] <
+    // state.json `const`/`addr` < CLI --const); the parse fails only
+    // when no source provides one. A written initial value stays the
+    // lowest-priority default (an override of the same name replaces
+    // it).
+    //
+    // C8 (plan §C8 task 3): a written value is a full constant
+    // EXPRESSION — integer arithmetic / shift / bitwise ops over
+    // bare literals and earlier consts (the shared C3 folder, same
+    // width law), the `++` bytes chain, or a plain literal. The
+    // expression evaluates NOW; the const's stored node is its
+    // single folded face.
+    let literal = if let Some(Keyword(KwTy::Assign)) = state.current() {
+        state.advance();
+
+        let base = state.idx;
+        let toks = &state.tokens[state.idx..state.max];
+        let consts = state.consts.clone();
+        let (mut expr, consumed) = crate::lang::parse_const_expr(toks, &consts, |off, msg| {
+            state.errf_at(base + off, msg)
+        })?;
+        state.idx = base + consumed;
+        // C9 definition-dependency gate: every const this definition
+        // folded in by name gains a definition dependent — the burn
+        // slot gate refuses it (a binding would not reach the
+        // dependent's fold; the recompile road refolds it).
+        state
+            .const_def_dep_names
+            .extend(expr.def_dep_names.iter().cloned());
+        // Override inference rides the expression's own face: the
+        // bare-unsuffixed-int spelling keeps the whole-uint-cluster
+        // law (`inferred_const_override_ty`'s Integer/Character
+        // answer), every other face pins its produced family.
+        let default_override_ty = if expr.bare_unsuffixed_int {
+            Some(DefaultOverrideTy::UintCluster)
+        } else {
+            Some(DefaultOverrideTy::Pinned(expr.value.ty()))
+        };
+        if !expr.bare_unsuffixed_int {
+            inferred_declared = Some(expr.value.ty());
+        }
+        // Same declared-type face as the plain-literal path
+        // (parse_const_literal): the WRITTEN default is checked
+        // against its annotation BEFORE an override replaces it —
+        // an ill-typed default fails even when a chain layer would
+        // overwrite it (Golden T7 C4).
+        if let Some(ty) = explicit_ty {
+            // DEF-h1-1: the same-cluster / width check answers at the
+            // const declaration (name token) — the one anchor the
+            // plain-literal and override faces share, so the T7 C4
+            // byte-equality law survives the position prefix.
+            expr.node = crate::lang::cast_const_node_same_cluster(expr.node, ty)
+                .map_err(|e| state.errf_at(name_at, e.to_string()))?;
+            expr.display = format!("{} as {}", expr.display, ty.name());
+        }
+        let mut literal = crate::lang::ConstLiteral {
+            node: expr.node,
+            display: expr.display,
+        };
+        if let Some((_, over)) = state.const_overrides.iter().find(|(n, _)| n == &name) {
+            literal.node = apply_const_override(explicit_ty, default_override_ty, over)
+                .map_err(|e| state.errf_at(name_at, e.to_string()))?;
+        }
+        literal
+    } else {
+        // C8 (plan §C8 task 3): a value-less const MUST declare its
+        // type — the declared width is what a burn binding's compat
+        // check and the C9 placeholder value (numeric 0 / false /
+        // empty bytes / placeholder address) ride.
+        if explicit_ty.is_none() {
+            return errf!(
+                "{}const '{}' has no default value and no type annotation \
+                     (plan C8: a value-less const must declare its type — \
+                     write `const {name}: u64`)",
+                state.pos_here(),
+                name
+            );
+        }
+        let overridden = state.const_overrides.iter().find(|(n, _)| n == &name);
+        let (over, is_placeholder) = match overridden {
+            Some((_, over)) => (over.clone(), false),
+            None if state.placeholder_missing_consts => {
+                // C9 wire-B (plan task 8): template-compile mode bakes
+                // the burn placeholder face (numeric 0 / false / empty
+                // bytes / version-1 placeholder address — the same
+                // construction `apply_const_override` gives a real
+                // binding, so the template and the burned artifact
+                // stay byte-law compatible). Everywhere else (flag
+                // off) the missing value stays the directed error.
+                let ty = explicit_ty.expect("typed by the value-less guard above");
+                match super::burn::placeholder_const_override(ty) {
+                    Some(p) => {
+                        // C9 wire-B: the unbound-placeholder gate's
+                        // input (BurnSources.placeholder_consts).
+                        state.placeholder_consts.push(name.clone());
+                        (p, true)
+                    }
+                    None => {
+                        return errf!(
+                            "{}const '{}' has no initial value and its type carries \
+                                 no burn placeholder (internal: value-less consts must \
+                                 declare a scalar type)",
+                            state.pos_here(),
+                            name
+                        );
+                    }
+                }
+            }
+            None => {
+                return errf!(
+                    "{}const '{}' has no initial value and no override provides one \
+                         (set [const] {name} = … in fitsh.toml, pass --const {name}=…, \
+                         or add a state.json const/addr entry)",
+                    state.pos_here(),
+                    name
+                );
+            }
+        };
+        crate::lang::ConstLiteral {
+            node: apply_const_override(explicit_ty, None, &over)
+                .map_err(|e| state.errf_at(name_at, e.to_string()))?,
+            display: if is_placeholder {
+                format!("placeholder({name})")
+            } else {
+                format!("override({name})")
+            },
+        }
+    };
+
+    if state.consts.iter().any(|(n, _)| n == &name) {
+        return errf!("{}duplicate const '{}'", state.pos_here(), name);
+    }
+    // C9 wire-B (plan C9 task 9): a value slot and an address slot of
+    // one unit may not share a name — the binding table matches by
+    // slot name, so one name naming both kinds is a redeclaration.
+    if state.addr_slot_names.iter().any(|n| n == &name) {
+        return errf!(
+            "{}redeclaration: const '{}' is already declared as a library/inherit \
+                 slot of this unit (a value slot and an address slot may not share a \
+                 name — plan C9 task 9)",
+            state.pos_here(),
+            name
+        );
+    }
+    // WP-C (§3.2.3): consts share the unit namespace with functions
+    // and inline helpers — a repeat across kinds is a redeclaration.
+    if state.unit_fns.iter().any(|f| f.name == name) {
+        return Err(err_unit_fn_redeclaration(state, state.idx, "const", &name));
+    }
+    state.consts.push((name.clone(), literal.node));
+    // C9 wire-A: parallel declared-type sidecar (see the field doc).
+    state
+        .const_declared_tys
+        .push((name, explicit_ty.or(inferred_declared)));
+    Ok(())
+}
+/// One `library [..]` row group: unit-namespace checks, the 200-slot cap,
+/// duplicate name/address checks, and the projected lib table push.
+fn parse_library_item(state: &mut ParseState) -> Ret<()> {
+    state.advance();
+    let libs = parse_addr_list_kind(state, "library")?;
+    // WP-C (§3.2.3): lib bindings share the unit namespace.
+    for (name, _) in &libs {
+        if state.unit_fns.iter().any(|f| &f.name == name) {
+            return Err(err_unit_fn_redeclaration(state, state.idx, "library", name));
+        }
+        // C9 wire-B (plan C9 task 9): no value slot under the same
+        // name (consts are file-level; see the const arm).
+        if state.consts.iter().any(|(n, _)| n == name) {
+            return Err(err_const_slot_redeclaration(
+                state, state.idx, "library", name,
+            ));
+        }
+        if !state.addr_slot_names.iter().any(|n| n == name) {
+            state.addr_slot_names.push(name.clone());
+        }
+    }
+    for (name, addr) in libs {
+        // plan §domain-table: the projected lib table tops at 200 user
+        // slots (0..=199) — a compile error beyond the cap.
+        if state.libs.len() > usize::from(USER_SLOT_MAX) {
+            return errf!(
+                "{}too many contract libraries: the projected lib table tops at {} \
+                     user slots (0..={}; chain caps are tighter still)",
+                state.pos_here(),
+                usize::from(USER_SLOT_MAX) + 1,
+                USER_SLOT_MAX
+            );
+        }
+        // WP2 F2.11: each library name binds once per contract block —
+        // a same-name second binding would leave two entries under one
+        // name (the binding lookup silently picking one).
+        if state.libs.iter().any(|(n, _)| n == &name) {
+            return errf!(
+                "{}duplicate library '{}': each library name binds once per contract block",
+                state.pos_here(),
+                name
+            );
+        }
+        if !state.library_addrs.insert(addr) {
+            return errf!(
+                "{}duplicate library address {}",
+                state.pos_here(),
+                addr.to_readable()
+            );
+        }
+        // libidx is 0-based order
+        state.libs.push((name, addr));
+        if !state.in_lockscript {
+            state.contract = state.contract.clone().lib(addr);
+        }
+    }
+    Ok(())
+}
+/// One `inherit [..]` row group: contract-only, namespace/cap/duplicate
+/// checks, and the parent-contract push.
+fn parse_inherit_item(state: &mut ParseState) -> Ret<()> {
+    if state.in_lockscript {
+        return errf!(
+            "{}'inherit' is not allowed in a lockscript",
+            state.pos_here()
+        );
+    }
+    state.advance();
+    let inherit_list = parse_addr_list_kind(state, "inherit")?;
+    for (name, _) in &inherit_list {
+        if state.consts.iter().any(|(n, _)| n == name) {
+            return Err(err_const_slot_redeclaration(
+                state, state.idx, "inherit", name,
+            ));
+        }
+    }
+    for (name, addr) in inherit_list {
+        if state.inherit_addrs.len() >= u8::MAX as usize {
+            return errf!(
+                "{}too many inherit contracts: max {}",
+                state.pos_here(),
+                u8::MAX
+            );
+        }
+        if !state.inherit_addrs.insert(addr) {
+            return errf!(
+                "{}duplicate inherit address {}",
+                state.pos_here(),
+                addr.to_readable()
+            );
+        }
+        state.contract = state.contract.clone().inh(addr);
+        if !state.addr_slot_names.iter().any(|n| n == &name) {
+            state.addr_slot_names.push(name.clone());
+        }
+        state.inherit_slots.push((name, addr));
+    }
+    Ok(())
+}
+/// One `abstract <name>(..) { .. }` hook: signature law, hook-table
+/// identity checks, body acquisition, shared-body compile, and the
+/// abstract-table registration.
+fn parse_abstract_hook_item(state: &mut ParseState) -> Ret<()> {
+    if state.in_lockscript {
+        return errf!(
+            "{}'abstract' is not allowed in a lockscript",
+            state.pos_here()
+        );
+    }
+    // T5: inspection mode skips abstract hooks whole — `fitshc fn`
+    // targets functions; the hook stays in the source for the next
+    // full compile to check.
+    if state.only_fn.is_some() {
+        state.idx = super::collect::skip_abstract_decl(&state.tokens, state.idx);
+        return Ok(());
+    }
+    let decl_start = state.idx; // `abstract` keyword (signature anchor)
+    state.advance(); // consume abstract
+
+    let is_ircode = parse_optional_code_modifier(state, "abstract")?;
+    // WP-C (§3.2.5): 'inline' never combines with 'abstract' — same
+    // one-condition rule of the modifier pass.
+    if matches!(state.current(), Some(Keyword(KwTy::Inline)))
+        && matches!(state.tokens.get(state.idx + 1), Some(t) if t.ident_text().is_some())
+    {
+        return errf!(
+            "{}modifier conflict: 'inline' cannot combine with 'abstract' \
+                 (an abstract hook is never a spliceable unit function)",
+            state.pos_here()
+        );
+    }
+
+    let (name, args, ret_ty) = parse_func_sig(state)?;
+    // CN23 (plan §8.11 D-S20): `ref Struct` is not allowed in abstract
+    // hook signatures (value-form structs are allowed, wire=Bytes).
+    if let Some(shape) = state
+        .sig_structs
+        .params
+        .iter()
+        .flatten()
+        .chain(state.sig_structs.ret.iter())
+        .find(|s| s.is_ref())
+    {
+        return errf!(
+            "{}abstract hook '{}': reference-form struct 'ref {}' is not allowed \
+                 in abstract hook signatures (plan §8.11 D-S20/CN23 — use value-form \
+                 '{}' instead)",
+            state.pos_here(),
+            name,
+            shape.name(),
+            shape.name()
+        );
+    }
+    // Abstract hooks dispatch through the fixed hook table: a
+    // parameter type cannot be omitted (T4).
+    if let Some((pname, _)) = args.iter().find(|(_, t)| t.is_none()) {
+        return errf!(
+            "{}abstract '{}' parameter '{}' cannot omit its type",
+            state.pos_here(),
+            name,
+            pname
+        );
+    }
+    // return type must be integer error code if declared
+    if let Some(rty) = ret_ty {
+        let ok = matches!(
+            rty,
+            ValueTy::U8 | ValueTy::U16 | ValueTy::U32 | ValueTy::U64 | ValueTy::U128
+        );
+        if !ok {
+            return errf!(
+                "{}abstract '{}' return type must be integer (error code)",
+                state.pos_here(),
+                name
+            );
+        }
+    }
+    // parse body for abstract code (T2 body acquisition: inline `{ .. }`
+    // wins, a bodyless declaration takes the external `.fi` body — see
+    // `parse_func::take_decl_body_tokens`)
+    let (body_tokens, body_spans, body_file): (Vec<_>, Vec<_>, Option<String>) =
+        super::parse_func::take_decl_body_tokens(state, decl_start, &name, true)?;
+    let aid = AbstCall::from_name(&name).map_err(|e| e.to_string())?;
+    // validate param types
+    let expect = aid.param_types();
+    if expect.len() != args.len() {
+        return errf!(
+            "{}abstract '{}' params length mismatch: expected {}, got {}",
+            state.pos_here(),
+            name,
+            expect.len(),
+            args.len()
+        );
+    }
+    for (i, (_, ty)) in args.iter().enumerate() {
+        let ty = ty.unwrap_or(ValueTy::Nil);
+        if ty != expect[i] {
+            return errf!(
+                "{}abstract '{}' param {} type mismatch: expected {:?}, got {:?}",
+                state.pos_here(),
+                name,
+                i,
+                expect[i],
+                ty
+            );
+        }
+    }
+
+    // compile abstract body using shared compile function
+    let typed_args: Vec<(String, ValueTy)> = args
+        .iter()
+        .map(|(n, t)| (n.clone(), t.expect("abstract parameters are typed")))
+        .collect();
+    let mut warnings = Vec::new();
+    let libs_some: Vec<super::compile_body::LibSlotEntry> =
+        super::compile_body::libs_to_slot_entries(&state.libs);
+    let (_irnodes, compiled, source_map) = compile_body_with_macros(
+        body_tokens,
+        typed_args,
+        &libs_some,
+        &state.consts,
+        is_ircode,
+        &state.macros,
+        &body_spans,
+        body_file.as_deref().or(state.file.as_deref()),
+        &state.call_table,
+        &mut warnings,
+        false,
+        state.unit_fns.clone(),
+        // WP5 (C-2): contract `assert`/`abort` line receipts follow
+        // the compile option; off unless `--assert-lines` armed it.
+        state.assert_lines,
+        state.require_as_assert,
+        &{
+            let mut env = state.struct_env_for_sig(args.len());
+            // CHANGES C4 (plan §2.4): an abstract hook is an
+            // instance-internal path (its body executes inside the
+            // inheriting instance, not on the external edge), so at
+            // L2 and below its framed boundary stays UNGUARDED; only
+            // the L3 insurance tier arms it (C⑦).
+            env.framed_entry = state.guard_level.framed_entry_arming(false);
+            env
+        },
+    )?;
+    state.warnings.extend(warnings);
+    // C9 wire-A (plan task 2): claim this hook's emission record and
+    // pair it with its abstract-hook id — hook code enters the
+    // relocation table exactly like a user function. The record is
+    // keyed by the owning unit (C9 unit bucketing).
+    if let Some(rec) = crate::ir::c9_take_body_record() {
+        state.burn_records.push((
+            state.contract_name.clone(),
+            super::burn::FuncCodeTarget::Abst(aid),
+            rec,
+        ));
+    }
+
+    let abst = match compiled {
+        CompiledCode::IrCode(ircodes) => Abst::new(aid).ircode(ircodes)?,
+        CompiledCode::Bytecode(bts) => Abst::new(aid).bytecode(bts)?,
+    };
+    if !state.abst_signs.insert(aid.uint()) {
+        return errf!("duplicate abstract '{}'", name);
+    }
+    state.contract = state.contract.clone().syst(abst);
+    state
+        .source_maps
+        .push((format!("abstract::{}", name), source_map));
+    Ok(())
+}
+/// One `function` declaration of a contract/lockscript block: the inline
+/// helper dispatch, the rv64im branch, or the plain user function branch
+/// (duplicate-signature check, leaf/contract routing, T5 line capture).
+fn parse_function_item(state: &mut ParseState) -> Ret<()> {
+    // WP-C: `function inline name(..) { .. }` — the inline helper
+    // dispatch (same identifier-convention pair as `function rv64im`
+    // below). `inline` only routes here when a name follows it; a
+    // function actually named "inline" falls through to the plain
+    // parse and is rejected there (reserved modifier shape).
+    if super::collect::is_unit_helper_head(&state.tokens, state.idx) {
+        return parse_inline_function(state);
+    }
+    let next_is_rv64im = matches!(state.tokens.get(state.idx + 1), Some(Keyword(KwTy::Rv64im)));
+    if next_is_rv64im {
+        if state.in_lockscript {
+            return errf!(
+                "{}'function rv64im' is not allowed in a lockscript",
+                state.pos_here()
+            );
+        }
+        // T5: a non-target rv64im declaration is skipped whole in
+        // inspection mode — no external container bytes are demanded
+        // for kernels `fitshc fn` is not looking at.
+        if skip_decl_unless_target(
+            state,
+            super::collect::peek_rv64im_func_name,
+            super::collect::skip_rv64im_decl,
+        ) {
+            return Ok(());
+        }
+        state.advance();
+        take_rv64im_func(state)?;
+    } else {
+        let fn_kw_idx = state.idx;
+        // T5: every function but the only_fn target only registers
+        // its signature (the T3 pre-scan tables already carry it) —
+        // its body is skipped, so errors in other functions cannot
+        // block inspecting the target.
+        if skip_decl_unless_target(
+            state,
+            super::collect::peek_plain_func_name,
+            super::collect::skip_plain_func_decl,
+        ) {
+            return Ok(());
+        }
+        let (func, smap, name) = parse_function(state, true)?;
+        let sign = calc_func_sign(&name);
+        if !state.userfunc_signs.insert(sign) {
+            return errf!(
+                "{}duplicate function '{}' signature",
+                state.pos_here(),
+                name
+            );
+        }
+        if state.in_lockscript {
+            let codeconf =
+                crate::rt::CodeConf::parse(func.codeconf_raw()).map_err(|e| e.to_string())?;
+            state
+                .lockscript_leaves
+                .push(super::lockscript::PendingLockscriptLeaf {
+                    name: name.clone(),
+                    lockbox: func.lockbox_bytes(),
+                    codeconf,
+                    libs: std::mem::take(&mut state.lockscript_last_libs),
+                });
+            state.source_maps.push((name, smap));
+        } else {
+            state.contract = state.contract.clone().func(func);
+            state.source_maps.push((name, smap));
+        }
+        // T5: the target's declaration line range (entry-file
+        // spans): first token of `function ...` through the token
+        // before the current index (the body's closing `}`).
+        if state.only_fn.is_some() {
+            let from = state.span_at(fn_kw_idx).map(|s| s.line);
+            let to = state
+                .idx
+                .checked_sub(1)
+                .and_then(|i| state.span_at(i).map(|s| s.line));
+            if let (Some(f), Some(t)) = (from, to) {
+                state.only_fn_lines = Some((f, t));
+            }
         }
     }
     Ok(())
@@ -1107,7 +1199,7 @@ fn resolve_scope_struct_table(
         }
     }
     let (group, schema_warnings) = crate::ir::struct_schema::resolve_struct_group_with_warnings(
-        &pairs, &outer,
+        &pairs, outer,
     )
     .map_err(|e| {
         // Attach the position of the declaration the message names (the
@@ -1156,7 +1248,7 @@ pub fn kernel_struct_env_for_kernel(
     guard_level: crate::lang::syntax::GuardLevel,
 ) -> Ret<super::compile_body::StructEnv> {
     use crate::Token::Partition;
-    use crate::rt::{KwTy, Token};
+    use crate::rt::Token;
     let scan = super::collect::scan_unit_structs(tokens)?;
     // Locate the kernel's owning block: walk the contract/lockscript blocks
     // (same ranges the struct pre-scan uses) and scan each body's top level
@@ -1478,10 +1570,7 @@ fn parse_struct_field_ty(state: &mut ParseState) -> Ret<crate::ir::StructFieldTy
                  a field named after a keyword needs the backtick escape `{desc}`"
             )))
         }
-        other => {
-            let _ = other;
-            errf!("{}struct field type format invalid", state.pos_here())
-        }
+        _ => errf!("{}struct field type format invalid", state.pos_here()),
     }
 }
 
@@ -1610,11 +1699,6 @@ fn parse_macro_definition(state: &mut ParseState) -> Ret<()> {
     let (_def, next) = parse_macro_def_tokens(state, state.idx)?;
     state.idx = next;
     Ok(())
-}
-
-#[allow(dead_code)]
-fn parse_addr_list(state: &mut ParseState) -> Ret<Vec<(String, field::Address)>> {
-    parse_addr_list_kind(state, "")
 }
 
 enum DefaultOverrideTy {
@@ -1991,18 +2075,10 @@ mod addr_list_inline_tests {
     //! the same address — both flow through the call-site `*_addrs` sets).
 
     use super::*;
+    // The seed-offset-9 `readable_addr` face of this suite (tests_common's
+    // default seeds byte 4 — different addresses for the same arguments).
+    use crate::fitshc::tests_common::readable_addr_seed_at_9 as readable_addr;
     use crate::lang::Tokenizer;
-
-    /// An address of the given version and its source spelling (readable
-    /// base58check). The seed lands mid-body so distinct seeds give distinct
-    /// addresses.
-    fn readable_addr(version: u8, seed: u8) -> (field::Address, String) {
-        let mut bytes = [0u8; field::Address::SIZE];
-        bytes[0] = version;
-        bytes[9] = seed;
-        let a = field::Address::from(bytes);
-        (a, a.to_readable())
-    }
 
     fn parse_src(src: &str, addr_overrides: &[(String, field::Address)]) -> ParseState {
         let (tokens, spans) = Tokenizer::new(src.as_bytes())

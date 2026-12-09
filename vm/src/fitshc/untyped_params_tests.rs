@@ -8,6 +8,9 @@
 
 #![cfg(test)]
 
+use super::tests_common::{
+    compile_err_untyped as compile_err, compile_ok_with_warnings as compile_ok,
+};
 use crate::contract::ContractSto;
 use crate::ir::IRNode;
 use crate::rt::FnParamShape;
@@ -17,20 +20,6 @@ fn sto_of(src: &str) -> ContractSto {
     match crate::fitshc::compile(src) {
         Ok((contract, _, _)) => contract.into_sto(),
         Err(e) => panic!("{src}: {e}"),
-    }
-}
-
-fn compile_ok(src: &str) -> (ContractSto, Vec<String>) {
-    match crate::fitshc::compile_with_warnings(src) {
-        Ok(((contract, _, _), warnings)) => (contract.into_sto(), warnings),
-        Err(e) => panic!("{src}: {e}"),
-    }
-}
-
-fn compile_err(src: &str) -> String {
-    match crate::fitshc::compile(src) {
-        Ok(_) => panic!("expected error: {src}"),
-        Err(e) => e.to_string(),
     }
 }
 

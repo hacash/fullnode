@@ -167,15 +167,63 @@ pub fn unbound_addr_slot_error(spec: &str, unbound_slots: &[&str]) -> String {
     )
 }
 
-fn relocation_hash(rel: &BurnRelocation) -> String {
-    sha256_hex(burn_relocation_json(rel).to_string().as_bytes())
+/// The shared burn-rejection mapping (plan task 8), one law for the
+/// contract lane and the lockscript lane: user-input refusals (compat /
+/// unknown slot) and emitter-table bugs are HARD errors — never a fallback
+/// that would silently ignore or reinterpret the binding; template
+/// capability refusals (non-burnable slot / jump range / post-burn verify)
+/// take the recompile fallback, with the reason riding the PERSISTED
+/// record (fsr/c9d review P3: the stderr warning is transient, the record
+/// is the audit face). `bindings` are the requested-face (name, rendered
+/// value) pairs sorted by name.
+fn rejection_outcome<T>(
+    rej: burn::BurnRejection,
+    unit: &str,
+    template_sha256: String,
+    relocation_sha256: String,
+    bindings: Vec<(String, String)>,
+) -> BurnOutcome<T> {
+    match rej.kind {
+        // D3 ruling (2026-12-07): user-input class refusals are hard errors.
+        // A fallback compile would either ignore the binding or reinterpret
+        // it — never a legitimate outcome.
+        BurnRejectionKind::Compat | BurnRejectionKind::UnknownSlot => BurnOutcome::Invalid {
+            reason: rej.message,
+        },
+        // Emitter/table bug: also hard (never "serve something else").
+        BurnRejectionKind::TableInvalid => BurnOutcome::Invalid {
+            reason: format!(
+                "burn rejected (internal table error: {}) — please report",
+                rej.message
+            ),
+        },
+        // Template-capability refusals: the plan-task-8 fallback.
+        BurnRejectionKind::NotBurnableSlot
+        | BurnRejectionKind::JumpRange
+        | BurnRejectionKind::Verify => {
+            let reason = format!("{} ({:?})", rej.message, rej.kind);
+            BurnOutcome::Recompile {
+                reason: reason.clone(),
+                record: BurnRecord {
+                    unit: unit.to_string(),
+                    template_sha256,
+                    relocation_sha256,
+                    source_sha256: String::new(),
+                    bindings,
+                    output_sha256: String::new(),
+                    recompiled: true,
+                    reason: Some(reason),
+                },
+            }
+        }
+    }
 }
 
 /// The relocation table's canonical hash (the burn record's
 /// `relocation_sha256` face) — public so a caller assembling its own record
 /// (the burn command's zero-hit template face) hashes the SAME serialization.
 pub fn relocation_sha256(rel: &BurnRelocation) -> String {
-    relocation_hash(rel)
+    sha256_hex(burn_relocation_json(rel).to_string().as_bytes())
 }
 
 /// The lockscript plan's canonical hash — the lockscript lane's
@@ -289,7 +337,7 @@ pub fn burn_contract_bindings(
     hits: &mut BTreeSet<String>,
 ) -> BurnOutcome<vm::contract::ContractSto> {
     let template_sha = sha256_hex(&template_sto.encode());
-    let reloc_sha = relocation_hash(rel);
+    let reloc_sha = relocation_sha256(rel);
     let base_record = |bindings: Vec<(String, String)>| BurnRecord {
         unit: unit.to_string(),
         template_sha256: template_sha.clone(),
@@ -419,36 +467,7 @@ pub fn burn_contract_bindings(
                 record: Some(record),
             }
         }
-        Err(rej) => match rej.kind {
-            // D3 ruling (2026-12-07): user-input class refusals are hard
-            // errors. A fallback compile would either ignore the binding or
-            // reinterpret it — never a legitimate outcome.
-            BurnRejectionKind::Compat | BurnRejectionKind::UnknownSlot => BurnOutcome::Invalid {
-                reason: rej.message,
-            },
-            // Emitter/table bug: also hard (never "serve something else").
-            BurnRejectionKind::TableInvalid => BurnOutcome::Invalid {
-                reason: format!(
-                    "burn rejected (internal table error: {}) — please report",
-                    rej.message
-                ),
-            },
-            // Template-capability refusals: the plan-task-8 fallback.
-            BurnRejectionKind::NotBurnableSlot
-            | BurnRejectionKind::JumpRange
-            | BurnRejectionKind::Verify => {
-                let reason = format!("{} ({:?})", rej.message, rej.kind);
-                BurnOutcome::Recompile {
-                    reason: reason.clone(),
-                    record: BurnRecord {
-                        recompiled: true,
-                        reason: Some(reason),
-                        output_sha256: String::new(),
-                        ..base_record(rendered)
-                    },
-                }
-            }
-        },
+        Err(rej) => rejection_outcome(rej, unit, template_sha.clone(), reloc_sha.clone(), rendered),
     }
 }
 
@@ -663,32 +682,7 @@ pub fn burn_lockscript_bindings(
                 record: Some(record),
             }
         }
-        Err(rej) => match rej.kind {
-            // D3 ruling: user-input class refusals are hard errors.
-            BurnRejectionKind::Compat | BurnRejectionKind::UnknownSlot => BurnOutcome::Invalid {
-                reason: rej.message,
-            },
-            BurnRejectionKind::TableInvalid => BurnOutcome::Invalid {
-                reason: format!(
-                    "burn rejected (internal table error: {}) — please report",
-                    rej.message
-                ),
-            },
-            BurnRejectionKind::NotBurnableSlot
-            | BurnRejectionKind::JumpRange
-            | BurnRejectionKind::Verify => {
-                let reason = format!("{} ({:?})", rej.message, rej.kind);
-                BurnOutcome::Recompile {
-                    reason: reason.clone(),
-                    record: BurnRecord {
-                        recompiled: true,
-                        reason: Some(reason),
-                        output_sha256: String::new(),
-                        ..base_record(rendered)
-                    },
-                }
-            }
-        },
+        Err(rej) => rejection_outcome(rej, unit, template_sha.clone(), reloc_sha.clone(), rendered),
     }
 }
 

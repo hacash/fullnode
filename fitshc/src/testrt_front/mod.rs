@@ -99,7 +99,7 @@
 //! selector-collision check within the main-call set; referencing an
 //! `inline` function is a compile error). A bare-name call from the
 //! orchestration domain must hit an `inline` helper (anything else is
-//! outside the root unit — `not find`). An unreferenced non-inline function
+//! outside the root unit — `not found`). An unreferenced non-inline function
 //! is a test root and must take zero parameters. Error shapes fall out of
 //! the resolution order naturally; v1 adds no hardening diagnostics beyond
 //! these grammar-owned checks.
@@ -115,6 +115,7 @@ mod resolve;
 mod amount_literal_tests;
 #[cfg(test)]
 mod c8_section_const_tests;
+#[cfg(test)]
 mod parse_tests;
 #[cfg(test)]
 mod tests;
@@ -301,9 +302,12 @@ pub use vm::fitshc::{INJECTED_SLOT_MIN, MAIN_LIB_SLOT, TEST_LIB_SLOT, USER_SLOT_
 // surface (the run backend records the same tables the planner uses; the
 // lockscript lane sinks its burn records into the same run-wide pool).
 pub(crate) use resolve::{
-    binding_hits_fold, binding_sweep_begin, binding_sweep_report, burn_record_sink,
-    burn_records_drain, merge_bindings,
+    binding_sweep_begin, binding_sweep_report, burn_record_sink, burn_records_drain, merge_bindings,
 };
+// `binding_hits_fold` has no release-face consumer (only the burn_wire_tests
+// pin reaches it through this path), so it re-exports under `cfg(test)` only.
+#[cfg(test)]
+pub(crate) use resolve::binding_hits_fold;
 
 // ---------------------------------------------------------------------------
 // Parsed section model (production closed set + function area)
@@ -464,14 +468,6 @@ enum StepRt {
     Deploy(DeployRt),
 }
 
-/// One parsed debug section (the closed production set + function area).
-///
-/// This struct IS the segment's domain table (plan §domain-table): top-level
-/// functions, `const`, `deploy`, `account` and `lib` rows all land here in
-/// source order; `include` completed before the table was built (A1), and
-/// `define` macros are collected after include without occupying rows.
-/// Call slot indexes are determined when a compile unit projects this table
-/// (`compose.rs` / `resolve.rs`), never at declaration time.
 /// One field type of a section `struct` declaration, as written (plan
 /// §8.6.5). The parse layer records the SHAPE; the nominal struct identity
 /// (schema table, `Point` vs `ref Point` forms) is M2-core wiring:
@@ -506,6 +502,14 @@ pub(crate) struct SectionStructRt {
     pub(crate) line: u32,
 }
 
+/// One parsed debug section (the closed production set + function area).
+///
+/// This struct IS the segment's domain table (plan §domain-table): top-level
+/// functions, `const`, `deploy`, `account` and `lib` rows all land here in
+/// source order; `include` completed before the table was built (A1), and
+/// `define` macros are collected after include without occupying rows.
+/// Call slot indexes are determined when a compile unit projects this table
+/// (`compose.rs` / `resolve.rs`), never at declaration time.
 pub(crate) struct SectionRt {
     name: String,
     /// File label for diagnostics (the section's own origin path).

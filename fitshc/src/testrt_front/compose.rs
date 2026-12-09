@@ -117,12 +117,113 @@ fn prepare_section(
     let world_forms = std::mem::take(&mut ctx.world_forms);
 
     // ---- const table (uniform injection across all units) ----
-    // WP-R4 (REFACTOR-LIST §4.3) value-slot projection narrowing: only `caller` (system base)
-    // and DECLARED names inject — un-imported world-layer names stay out of
-    // the unit scopes (the precondition of entry 5.2's blind-use error; the
-    // two arrive together in WP-R35). Iterating `names.accounts` (BTreeMap
-    // order) with a declared-name filter keeps the pre-R4 injection order
-    // byte-identical when no world names exist.
+    let consts = build_section_const_table(&rt, &names, &contract_order, file_consts, &file)?;
+
+    // ---- roles (§3.2.7; REFACTOR §1.A: referenced through `main.<name>`) ----
+    let (main_refs, roots) = resolve_section_roles(&rt, &file, &section)?;
+
+    // ---- unit compositions (§3.2.6, WP-C interface) ----
+    let maincall_unit: Vec<SpliceFn> = rt
+        .functions
+        .iter()
+        .filter(|f| main_refs.contains(&f.name) || f.inline)
+        .map(|f| f.to_splice_fn(&file))
+        .collect::<Result<Vec<_>, String>>()?;
+    let inline_unit: Vec<SpliceFn> = rt
+        .functions
+        .iter()
+        .filter(|f| f.inline)
+        .map(|f| f.to_splice_fn(&file))
+        .collect::<Result<Vec<_>, String>>()?;
+
+    // ---- main-call templates ×N ----
+    let maincalls = compile_maincall_templates(
+        &rt,
+        &names,
+        &consts,
+        &maincall_unit,
+        &main_refs,
+        &file,
+        world_names,
+    )?;
+
+    // ---- test-body units + main points (static checks) ----
+    let prepared_roots = compile_test_roots(
+        &rt,
+        RootUnitInputs {
+            consts: &consts,
+            inline_unit: &inline_unit,
+        },
+        &maincalls,
+        &main_refs,
+        &roots,
+        &file,
+        world_names,
+    )?;
+
+    // ---- driver lint (RULES-MAPPING §5.3, D-H1-4) ----
+    let lints = driver_lints(&rt, &roots, &main_refs);
+
+    // ---- state.json name table (old-backend law) over the merged table ----
+    let state_names = build_state_names(&names);
+
+    // ---- render table (§4.5 case B) ----
+    let render_names = build_render_names(&names, world_names, &rt);
+
+    Ok(PreparedSection {
+        section,
+        names,
+        state_names,
+        render_names,
+        prelude_steps,
+        deploy_nonces: post_prelude_counters,
+        maincalls,
+        roots: prepared_roots,
+        default_by,
+        lints,
+        // G-13: the section's struct-schema advisories (test-track warning
+        // parity with the build path — see SectionRt::struct_warnings).
+        warnings: rt.struct_warnings(),
+        entry_contracts: entry_contracts.to_vec(),
+        assert_lines,
+        require_as_assert,
+        guard_level,
+        lockscripts,
+        kernel_ids: ctx.kernel_ids.into_iter().collect(),
+        const_overrides,
+        runtime_bound,
+        addr_cli,
+        world_forms,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// prepare_section phase functions (const table → roles → unit compiles →
+// lint → name tables; the caller keeps the phase ORDER — every error path
+// fires in the original sequence)
+// ---------------------------------------------------------------------------
+
+/// The uniform unit-scope const table (WP-R4 value-slot projection
+/// narrowing): only `caller` (system base) and DECLARED names inject —
+/// un-imported world-layer names stay out of the unit scopes (the
+/// precondition of entry 5.2's blind-use error; the two arrive together in
+/// WP-R35). Iterating `names.accounts` (BTreeMap order) with a declared-name
+/// filter keeps the pre-R4 injection order byte-identical when no world
+/// names exist. Bare imports of passless world anchors (§5.1) ride
+/// `names.passless` (the retired explicit-address library injected through
+/// the contract table; the value-position projection follows the name).
+/// Order mirrors the state.json names law (accounts + contracts + passless);
+/// empty on the frozen track, so pre-R4 layouts stay byte-identical. The
+/// entry file's top-level consts join last — a collision with a
+/// section-declared name (const, account, contract or function) is a
+/// directed error.
+fn build_section_const_table(
+    rt: &SectionRt,
+    names: &Names,
+    contract_order: &[String],
+    file_consts: &[(String, Box<dyn IRNode>)],
+    file: &str,
+) -> Result<Vec<(String, Box<dyn IRNode>)>, String> {
     let mut injectable: BTreeSet<&str> = BTreeSet::new();
     injectable.insert(CALLER_NAME);
     for (name, _, _) in &rt.accounts {
@@ -136,17 +237,10 @@ fn prepare_section(
         }
         consts.push((name.clone(), push_addr(Address::from(*acc.address()))));
     }
-    for name in &contract_order {
+    for name in contract_order {
         let addr = names.addr_of(name).unwrap();
         consts.push((name.clone(), push_addr(addr)));
     }
-    // Bare imports of passless world anchors (§5.1): the name joins the
-    // injectable set through `rt.accounts`, and its address-only entry rides
-    // `names.passless` — inject the address const here (the retired
-    // explicit-address library injected through the contract table; the
-    // value-position projection follows the name). Order mirrors the
-    // state.json names law (accounts + contracts + passless); empty on the
-    // frozen track, so pre-R4 layouts stay byte-identical.
     for (name, addr) in &names.passless {
         if !injectable.contains(name.as_str()) {
             continue; // world-layer anchor: not imported — no injection
@@ -170,12 +264,23 @@ fn prepare_section(
         }
         consts.push((name.clone(), dyn_clone::clone_box(node.as_ref())));
     }
+    Ok(consts)
+}
 
-    // ---- roles (§3.2.7; REFACTOR §1.A: referenced through `main.<name>`) ----
+/// Role classification (§3.2.7; REFACTOR §1.A) in the pinned error order:
+/// F8.3 hook-name validation first, then the maincall set (F8.10
+/// `test.submit` spellings included), the missing/inline reference checks,
+/// the §1.A.5 selector-collision check, and finally the zero-parameter root
+/// selection (§3.2.7). Returns the maincall name set and the ordered roots.
+fn resolve_section_roles<'a>(
+    rt: &'a SectionRt,
+    file: &str,
+    section: &str,
+) -> Result<(Vec<String>, Vec<&'a FuncRt>), String> {
     // F8.3: hook names are validated against the one hook table first; the
     // unknown-hook error is a compile error with a nearest-term hint.
     for f in &rt.functions {
-        check_hook_names(&f.body_tokens, &f.body_spans, &file)?;
+        check_hook_names(&f.body_tokens, &f.body_spans, file)?;
     }
     let mut main_refs: Vec<String> = Vec::new();
     for f in &rt.functions {
@@ -186,7 +291,7 @@ fn prepare_section(
         }
         // F8.10: `test.submit("<name>", …)` also classifies the named
         // function as a maincall (the inline envelope primitive).
-        for name in collect_submit_refs(&f.body_tokens, &f.body_spans, &file)? {
+        for name in collect_submit_refs(&f.body_tokens, &f.body_spans, file)? {
             if !main_refs.contains(&name) {
                 main_refs.push(name);
             }
@@ -220,10 +325,9 @@ fn prepare_section(
             hex::encode(sign)
         ));
     }
-    let is_maincall = |f: &FuncRt| main_refs.contains(&f.name);
     let mut roots: Vec<&FuncRt> = Vec::new();
     for f in &rt.functions {
-        if is_maincall(f) || f.inline {
+        if main_refs.contains(&f.name) || f.inline {
             continue;
         }
         if !f.params.is_empty() {
@@ -240,26 +344,22 @@ fn prepare_section(
             "{file}: section '{section}' declares no test root function"
         ));
     }
+    Ok((main_refs, roots))
+}
 
-    // ---- unit compositions (§3.2.6, WP-C interface) ----
-    let maincall_unit: Vec<SpliceFn> = rt
-        .functions
-        .iter()
-        .filter(|f| is_maincall(f) || f.inline)
-        .map(|f| f.to_splice_fn(&file))
-        .collect::<Result<Vec<_>, String>>()?;
-    let inline_unit: Vec<SpliceFn> = rt
-        .functions
-        .iter()
-        .filter(|f| f.inline)
-        .map(|f| f.to_splice_fn(&file))
-        .collect::<Result<Vec<_>, String>>()?;
-
-    // ---- main-call templates ×N ----
-    // The lib table must cover the template's whole splice closure: a bare
-    // call splices the callee's body in, and that body's own contract calls
-    // (`Shell.begin(..)` inside a spliced `tx_open`) resolve against THIS
-    // unit's lib table (the prototype's tx_open_pay_hac shape).
+/// Main-call templates ×N. The lib table must cover the template's whole
+/// splice closure: a bare call splices the callee's body in, and that body's
+/// own contract calls (`Shell.begin(..)` inside a spliced `tx_open`) resolve
+/// against THIS unit's lib table (the prototype's tx_open_pay_hac shape).
+fn compile_maincall_templates(
+    rt: &SectionRt,
+    names: &Names,
+    consts: &[(String, Box<dyn IRNode>)],
+    maincall_unit: &[SpliceFn],
+    main_refs: &[String],
+    file: &str,
+    world_names: &[crate::teststate::WorldAddrEntry],
+) -> Result<BTreeMap<String, MaincallTemplate>, String> {
     let bare_graph: HashMap<String, Vec<String>> = rt
         .functions
         .iter()
@@ -288,7 +388,7 @@ fn prepare_section(
     };
     let mut maincalls: BTreeMap<String, MaincallTemplate> = BTreeMap::new();
     for f in &rt.functions {
-        if !is_maincall(f) {
+        if !main_refs.contains(&f.name) {
             continue;
         }
         let mut used: Vec<String> = Vec::new();
@@ -310,8 +410,8 @@ fn prepare_section(
         // signer slot 0 + the referenced callable contracts only. `main` /
         // `test` never project here: a `main.*`/`test.*` call inside a
         // main-call unit is the natural `no lib binding` compile error.
-        let (libs, contracts) = maincall_libs(&names, &own)
-            .map_err(|e| blind_use_hint(with_prefix(&file, e), world_names))?;
+        let (libs, contracts) = maincall_libs(names, &own)
+            .map_err(|e| blind_use_hint(with_prefix(file, e), world_names))?;
         // M2-core: the section's struct table rides this template's compile
         // state (schemas + this signature's L1 shapes).
         let structs = rt
@@ -321,18 +421,18 @@ fn prepare_section(
                 &f.param_containers,
                 &f.ret_container,
             )
-            .map_err(|e| blind_use_hint(with_prefix(&file, e), world_names))?;
+            .map_err(|e| blind_use_hint(with_prefix(file, e), world_names))?;
         let codes = compile_maincall_template(
             f,
             &libs,
-            &consts,
-            &file,
-            maincall_unit.clone(),
+            consts,
+            file,
+            maincall_unit.to_vec(),
             // C7: no macro table — the segment's macros expanded at parse
             // (the role scan above saw the expanded bodies).
             &structs,
         )
-        .map_err(|e| blind_use_hint(with_prefix(&file, e), world_names))?;
+        .map_err(|e| blind_use_hint(with_prefix(file, e), world_names))?;
         maincalls.insert(
             f.name.clone(),
             MaincallTemplate {
@@ -343,19 +443,52 @@ fn prepare_section(
             },
         );
     }
+    Ok(maincalls)
+}
 
-    // ---- test-body units + main points (static checks) ----
+/// Test-body units + main points (static checks). Each root compiles as the
+/// root itself ∪ all inline helpers; the root unit projects ONLY the
+/// injected main/test slot bindings; `main.<name>(…)` occurrences get the
+/// static resolution + argument-count check (BTP T4: the compile-time
+/// folding loop is gone — every parameterized submit goes through the
+/// runtime burn at execution).
+/// The per-section inputs every root unit compiles with: the value-slot
+/// const table and the inline-helper splice set.
+struct RootUnitInputs<'a> {
+    consts: &'a [(String, Box<dyn IRNode>)],
+    inline_unit: &'a [SpliceFn],
+}
+
+/// Test-body units + main points (static checks). Each root compiles as the
+/// root itself ∪ all inline helpers; the root unit projects ONLY the
+/// injected main/test slot bindings; `main.<name>(…)` occurrences get the
+/// static resolution + argument-count check (BTP T4: the compile-time
+/// folding loop is gone — every parameterized submit goes through the
+/// runtime burn at execution).
+fn compile_test_roots(
+    rt: &SectionRt,
+    units: RootUnitInputs<'_>,
+    maincalls: &BTreeMap<String, MaincallTemplate>,
+    main_refs: &[String],
+    roots: &[&FuncRt],
+    file: &str,
+    world_names: &[crate::teststate::WorldAddrEntry],
+) -> Result<Vec<PreparedRoot>, String> {
+    let RootUnitInputs {
+        consts,
+        inline_unit,
+    } = units;
     let mut prepared_roots = Vec::new();
     for f in roots.iter() {
         // REFACTOR §2 site pre-check: `test.deploy(name, construct?)` — a
         // third top-level argument is a directed compile error.
         check_deploy_site_arity(&f.body_tokens, &f.body_spans)?;
-        let mut unit = inline_unit.clone();
-        unit.insert(0, f.to_splice_fn(&file)?);
+        let mut unit = inline_unit.to_vec();
+        unit.insert(0, f.to_splice_fn(file)?);
         // plan §domain-table: the root unit projects ONLY the injected main/test
         // slot bindings (declared by the segment's lib rows); link and
         // account rows stay address values.
-        let libs = root_libs(&rt);
+        let libs = root_libs(rt);
         // M2-core: the section's struct table rides this root's compile
         // state (schemas + this signature's L1 shapes).
         let structs = rt
@@ -375,8 +508,8 @@ fn prepare_section(
             &f.body_tokens,
             &f.body_spans,
             &libs,
-            &consts,
-            Some(&file),
+            consts,
+            Some(file),
             unit,
             // C7: no macro table — the segment's macros expanded at parse,
             // before the role scan; the compile path stays table-free.
@@ -392,7 +525,7 @@ fn prepare_section(
             std::iter::once((&f.body_tokens[..], &f.body_spans[..])).chain(
                 rt.functions
                     .iter()
-                    .filter(|g| g.inline || is_maincall(g))
+                    .filter(|g| g.inline || main_refs.contains(&g.name))
                     .map(|g| (&g.body_tokens[..], &g.body_spans[..])),
             ),
             &rt.body_text,
@@ -430,21 +563,26 @@ fn prepare_section(
             codes,
             libs: lib_table,
             assert_lines,
-            file: file.clone(),
+            file: file.to_string(),
             line: f.line,
         });
     }
+    Ok(prepared_roots)
+}
 
-    // ---- driver lint (RULES-MAPPING §5.3, D-H1-4) ----
+/// The cross-old-step splice lint (RULES-MAPPING §5.3, D-H1-4): a root that
+/// submits two maincalls where one bare-name calls into the other gets one
+/// report per unordered pair. Reports, never gates.
+fn driver_lints(rt: &SectionRt, roots: &[&FuncRt], main_refs: &[String]) -> Vec<LintReport> {
     let maincall_names: BTreeSet<String> = rt
         .functions
         .iter()
-        .filter(|f| is_maincall(f))
+        .filter(|f| main_refs.contains(&f.name))
         .map(|f| f.name.clone())
         .collect();
     let mut edges: HashMap<String, Vec<String>> = HashMap::new();
     for f in &rt.functions {
-        if !is_maincall(f) {
+        if !main_refs.contains(&f.name) {
             continue;
         }
         edges.insert(
@@ -469,7 +607,7 @@ fn prepare_section(
         false
     };
     let mut lints = Vec::new();
-    for f in &roots {
+    for f in roots {
         let main_names_of_root: BTreeSet<String> =
             collect_main_refs(&f.body_tokens).into_iter().collect();
         let mut reported: BTreeSet<(String, String)> = BTreeSet::new();
@@ -502,12 +640,15 @@ fn prepare_section(
             }
         }
     }
+    lints
+}
 
-    // ---- state.json name table (old-backend law) over the merged table ----
-    // WP-R4: accounts + contracts + passless (caller rides `accounts`) —
-    // balances/issuer/storage keys resolve on the full merged table, so
-    // world data under an overridden name lands on the overriding identity
-    // automatically (§4.3, zero special-casing).
+/// The state.json key-resolution map (old-backend law) over the full merged
+/// table: WP-R4 — accounts + contracts + passless (caller rides `accounts`)
+/// — balances/issuer/storage keys resolve on the full merged table, so
+/// world data under an overridden name lands on the overriding identity
+/// automatically (§4.3, zero special-casing).
+fn build_state_names(names: &Names) -> HashMap<String, Address> {
     let mut state_names = HashMap::new();
     for (name, acc) in &names.accounts {
         state_names.insert(name.clone(), Address::from(*acc.address()));
@@ -518,12 +659,19 @@ fn prepare_section(
     for (name, addr) in &names.passless {
         state_names.insert(name.clone(), *addr);
     }
+    state_names
+}
 
-    // ---- render table (§4.5 case B): merge order = caller → world JSON
-    // order → declaration-layer new names in source order; same-name
-    // overrides replace in place. The rendered name of an address is the
-    // FIRST hit (testrt-side law; the frozen track's name_or_addr stays the
-    // shared two-segment dict-order component). ----
+/// The render projection's lookup table (§4.5 case B): merge order = caller
+/// → world JSON order → declaration-layer new names in source order;
+/// same-name overrides replace in place. The rendered name of an address is
+/// the FIRST hit (testrt-side law; the frozen track's name_or_addr stays the
+/// shared two-segment dict-order component).
+fn build_render_names(
+    names: &Names,
+    world_names: &[crate::teststate::WorldAddrEntry],
+    rt: &SectionRt,
+) -> Vec<(String, Address)> {
     let mut render_names: Vec<(String, Address)> = Vec::new();
     let render_upsert = |table: &mut Vec<(String, Address)>, name: &str, addr: Address| {
         match table.iter_mut().find(|(n, _)| n == name) {
@@ -544,32 +692,7 @@ fn prepare_section(
             render_upsert(&mut render_names, name, addr);
         }
     }
-
-    Ok(PreparedSection {
-        section,
-        names,
-        state_names,
-        render_names,
-        prelude_steps,
-        deploy_nonces: post_prelude_counters,
-        maincalls,
-        roots: prepared_roots,
-        default_by,
-        lints,
-        // G-13: the section's struct-schema advisories (test-track warning
-        // parity with the build path — see SectionRt::struct_warnings).
-        warnings: rt.struct_warnings(),
-        entry_contracts: entry_contracts.to_vec(),
-        assert_lines,
-        require_as_assert,
-        guard_level,
-        lockscripts,
-        kernel_ids: ctx.kernel_ids.into_iter().collect(),
-        const_overrides,
-        runtime_bound,
-        addr_cli,
-        world_forms,
-    })
+    render_names
 }
 
 // ---------------------------------------------------------------------------
