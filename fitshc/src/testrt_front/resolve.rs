@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use field::{Address, Encode};
+use field::{Address, Decode, Encode};
 use vm::fitshc::call_body::{CallBodyLib, compile_call_body_unit_structs, rewrite_asserts};
 use vm::fitshc::compile_body::StructEnv;
 use vm::fitshc::{CompiledCode, compile_unit_body};
@@ -115,12 +115,18 @@ pub(super) fn check_hook_names(
     Ok(())
 }
 
-/// F8.10: the maincall names referenced through the inline
-/// `test.submit("<name>", …)` primitive. The role classification (maincall
-/// vs root) is a compile-time decision driven by `main.<name>` references;
-/// a submit-only maincall must join the same set. The name must be a string
-/// literal (the runtime hook resolves it against the section's maincall
-/// table), so anything else is a directed compile error here.
+/// F8.10: the maincall names referenced through the inline `test.submit`
+/// primitive. The role classification (maincall vs root) is a compile-time
+/// decision driven by `main.<name>` references; a submit-only maincall must
+/// join the same set. T5 (retirement completed): the runtime hook takes
+/// zero arguments (envelope-only) or ONE map literal — every positional
+/// spelling (`"<name>"`, `"<name>", args…`) is a directed compile error
+/// pointing at the three legal shapes. The named map form statically
+/// extracts the `"call"` key's string-literal value, so the name must be
+/// statically known here: a variable argument or a computed `call` value is
+/// a directed compile error (F8.10 cannot classify a runtime-only name). A
+/// map WITHOUT a `call` key is envelope-only-with-overrides at runtime, so
+/// it passes like bare `test.submit()` (no name collected).
 pub(super) fn collect_submit_refs(
     tokens: &[Token],
     spans: &[TokenSpan],
@@ -136,26 +142,112 @@ pub(super) fn collect_submit_refs(
         }
         let line = spans.get(i).map(|s| s.line).unwrap_or(0);
         match tokens.get(i + 4) {
-            Some(Token::Bytes(b)) => {
-                let name = String::from_utf8(b.clone())
-                    .map_err(|_| format!("{file}:{line}: test.submit name must be UTF-8"))?;
-                if !out.contains(&name) {
-                    out.push(name);
-                }
+            Some(Token::Bytes(_)) => {
+                // T5 retirement completed: the runtime hook only accepts
+                // zero args or one map — a positional string here compiled
+                // green and faulted at run time, the worst retirement UX.
+                return Err(format!(
+                    "{file}:{line}: positional test.submit(\"<name>\", …) is retired — \
+                     submit a draft with main.<name>(..), name the maincall with \
+                     test.submit(map {{ \"call\": \"<name>\" }}), or submit envelope-only \
+                     with test.submit()"
+                ));
             }
             Some(Token::Partition(')')) => {
                 // `test.submit()` — envelope-only, no user-written maincall.
             }
+            // T5 map form: `test.submit(map { "call": "name", … })` — the
+            // one named spelling the runtime hook accepts. The `"call"`
+            // value must be a plain string literal for the compile-time
+            // role classification; a map without `"call"` rides the
+            // envelope-only track (runtime: overrides on the draft).
+            Some(Token::Keyword(KwTy::Map)) => {
+                if let Some(name) = static_submit_call_name(tokens, i + 5, file, line)? {
+                    if !out.contains(&name) {
+                        out.push(name);
+                    }
+                }
+            }
+            Some(Token::Identifier(_) | Token::RawIdentifier(_)) => {
+                return Err(format!(
+                    "{file}:{line}: test.submit's maincall name must be statically known — \
+                     pass an inline map literal (e.g. test.submit(map {{ \"call\": \
+                     \"add_ok_tx\" }})), not a variable"
+                ));
+            }
             _ => {
                 return Err(format!(
-                    "{file}:{line}: test.submit's first argument must be the maincall \
-                     name as a string literal (e.g. test.submit(\"add_ok_tx\", [])), \
-                     or omitted for an envelope-only submit"
+                    "{file}:{line}: test.submit takes either no arguments (envelope-only \
+                     submit) or one map literal naming the maincall \
+                     (e.g. test.submit(map {{ \"call\": \"add_ok_tx\" }}))"
                 ));
             }
         }
     }
     Ok(out)
+}
+
+/// The statically known maincall name of a `map { … }` literal whose `{`
+/// opens at `tokens[open]` (T5 submit map form): the value of the top-level
+/// `"call"` key when it is a plain string literal (`"call": "<bytes>"` as a
+/// whole value — a computed value like `"call": name ~ "_tx"` is not
+/// statically known, and is a directed error). `None` = no top-level
+/// `"call"` key (envelope-only-with-overrides: passes, no name collected)
+/// or an unbalanced literal (the body compiler reports the shape).
+fn static_submit_call_name(
+    tokens: &[Token],
+    open: usize,
+    file: &str,
+    line: u32,
+) -> Result<Option<String>, String> {
+    if !matches!(tokens.get(open), Some(Token::Partition('{'))) {
+        // `map` not followed by its literal braces — leave the shape to the
+        // expression compiler; the classification sees no static name.
+        return Err(format!(
+            "{file}:{line}: test.submit's maincall name must be statically known — \
+             pass an inline map literal (e.g. test.submit(map {{ \"call\": \
+             \"add_ok_tx\" }})), not a variable"
+        ));
+    }
+    let mut depth = 0usize;
+    let mut j = open;
+    while j < tokens.len() {
+        match &tokens[j] {
+            Token::Partition('{') => depth += 1,
+            Token::Partition('}') => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    // The literal closed without a static `"call"` value.
+                    return Ok(None);
+                }
+            }
+            _ => {}
+        }
+        // Top level of the literal only: the key expression must be exactly
+        // the `"call"` string literal, and the value exactly one string
+        // literal (a trailing `,` or `}` pins the end of the value expr).
+        if depth == 1
+            && matches!(&tokens[j], Token::Bytes(k) if k.as_slice() == b"call")
+            && matches!(tokens.get(j + 1), Some(Token::Keyword(KwTy::Colon)))
+        {
+            return match (tokens.get(j + 2), tokens.get(j + 3)) {
+                (Some(Token::Bytes(v)), Some(Token::Partition(',' | '}'))) => {
+                    String::from_utf8(v.clone())
+                        .map(Some)
+                        .map_err(|_| format!("{file}:{line}: test.submit name must be UTF-8"))
+                }
+                _ => Err(format!(
+                    "{file}:{line}: test.submit's map key \"call\" must be a plain string \
+                     literal (e.g. \"call\": \"add_ok_tx\") — the maincall name must be \
+                     statically known at compile time"
+                )),
+            };
+        }
+        j += 1;
+    }
+    // Unbalanced literal: the body compiler reports the shape error; the
+    // classification sees no static name.
+    Ok(None)
 }
 
 /// Collect the main points of a token stream (statement order).
@@ -915,7 +1007,18 @@ impl PreludeCtx {
             }
             let bytes = std::fs::read(&path)
                 .map_err(|e| format!("line {line}: reading {}: {e}", path.display()))?;
-            (vm::contract::ContractSto::default(), Some(bytes))
+            // U2: when the bytes are a real ContractSto, keep the function
+            // table in `stos` so callplan can choose edit vs view. Opaque /
+            // fixture placeholders still silent-load with an empty sto
+            // (previous behavior).
+            let sto = match vm::contract::ContractSto::decode(&bytes) {
+                Ok((sto, used)) if used == bytes.len() => {
+                    self.stos.insert(name.clone(), sto.clone());
+                    sto
+                }
+                _ => vm::contract::ContractSto::default(),
+            };
+            (sto, Some(bytes))
         } else {
             let sto = self.compile_with_backfill(
                 &path,
@@ -2226,28 +2329,30 @@ pub(super) fn compile_maincall_template(
 /// The bindings carry NO address: the host redirect answers both slots
 /// before any lib_table lookup (plan §domain-table — injected slots never enter an
 /// on-chain lib/addr table).
-pub(super) fn root_libs(rt: &SectionRt) -> Vec<CallBodyLib> {
+pub(super) fn root_libs(rt: &SectionRt, names: &Names) -> Vec<CallBodyLib> {
     let mut libs = vec![CallBodyLib {
         name: "__main__".to_string(),
         slot: 0,
         addr: None,
     }];
     for l in &rt.libs {
-        if !l.is_main() && !l.is_test() {
-            continue; // other lib rows are table entries only — nothing projects them
-        }
-        // The parse layer validated main == 255 / test == 254 exactly; the
-        // projection reads the TABLE's slot (plan §domain-table — the declaration
-        // stores, the projection fixes the call index).
         let slot = l.slot;
-        debug_assert!(
-            slot == MAIN_LIB_SLOT || slot == TEST_LIB_SLOT,
-            "the reserved pair carries the injected slots"
-        );
+        // main/test stay on the external seam (addr None). User slots
+        // project with a resolved address when known; unresolved still
+        // enter the table (T3) and fault at call time.
+        let addr = if l.is_main() || l.is_test() {
+            debug_assert!(
+                slot == MAIN_LIB_SLOT || slot == TEST_LIB_SLOT,
+                "the reserved pair carries the injected slots"
+            );
+            None
+        } else {
+            names.addr_of(&l.name)
+        };
         libs.push(CallBodyLib {
             name: l.name.clone(),
             slot,
-            addr: None,
+            addr,
         });
     }
     libs

@@ -7,10 +7,8 @@ use std::sync::Arc;
 
 use base::{Env, ExecFrom, TexLedger, VmDiagLevel};
 use field::{Address, Amount, Decode};
-use sys::{Ret, errf};
 use vm::action::P2SHScriptProve;
-use vm::ir as vir;
-use vm::{Bytecode, IRNode, Value};
+use vm::{Bytecode, Value};
 
 use crate::lockfile::{LockEntry, LockFile, LockHeader};
 use crate::plan::{DEFAULT_BASE_TIMESTAMP, DEFAULT_GAS_MAX};
@@ -25,7 +23,7 @@ use crate::testrt_front::{
 use crate::txbuild::{self, Names};
 
 use super::dispatch::{deploy_receipt_value, receipt_items, receipt_value};
-use super::fault::{FaultLayer, GuardConfig, StubTx};
+use super::fault::{FaultLayer, GuardConfig, SandboxTx};
 use super::hooks::HookSigns;
 use super::{Modifiers, ReceiptRecord, RevertedNote, TestRtHost, UpdatePayload};
 
@@ -105,117 +103,79 @@ fn record_change_merged(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Level-2 burn-in: runtime Value → bytecode prologue (the argv single value
-// lands on the stack top; the template's param prelude consumes it)
-// ---------------------------------------------------------------------------
+// V3: argv ABI lives in `argv_abi` (pack / unpack / burn_nodes).
+pub(super) use super::argv_abi::burn_prologue;
+#[cfg(test)]
+pub(super) use super::argv_abi::{codegen_nodes, value_ir_nodes};
 
-pub(super) fn value_ir_nodes(v: &Value, out: &mut Vec<Box<dyn IRNode>>) -> Ret<()> {
-    match v {
-        Value::Nil => out.push(vir::push_nil()),
-        Value::Bool(b) => out.push(vir::push_inst(if *b {
-            Bytecode::PTRUE
-        } else {
-            Bytecode::PFALSE
-        })),
-        Value::U8(n) => out.push(vir::push_num(*n as u128)),
-        Value::U16(n) => out.push(vir::push_num(*n as u128)),
-        Value::U32(n) => out.push(vir::push_num(*n as u128)),
-        Value::U64(n) => out.push(vir::push_num(*n as u128)),
-        Value::U128(n) => out.push(vir::push_num(*n)),
-        Value::Bytes(b) => out.push(vir::push_bytes(b)?),
-        Value::Address(a) => out.push(vir::push_addr(*a)),
-        Value::Tuple(t) => {
-            for item in t.to_vec() {
-                value_ir_nodes(&item, out)?;
-            }
-            out.push(vir::push_num(t.len() as u128));
-            out.push(vir::push_inst(Bytecode::PACKTUPLE));
-        }
-        Value::Compo(c) if c.is_list() => {
-            let list = c.list_ref()?;
-            if list.is_empty() {
-                // The frontend's `[]` law: NEWLIST (PACKLIST rejects count 0).
-                out.push(vir::push_inst(Bytecode::NEWLIST));
-            } else {
-                for item in list.iter() {
-                    value_ir_nodes(item, out)?;
-                }
-                out.push(vir::push_num(list.len() as u128));
-                out.push(vir::push_inst(Bytecode::PACKLIST));
-            }
-        }
-        Value::Compo(c) if c.is_map() => {
-            let map = c.map_ref()?;
-            for (k, val) in map.iter() {
-                value_ir_nodes(&Value::Bytes(k.clone()), out)?;
-                value_ir_nodes(val, out)?;
-            }
-            // PACKMAP's count is the total item count (k and v separately).
-            out.push(vir::push_num((map.len() * 2) as u128));
-            out.push(vir::push_inst(Bytecode::PACKMAP));
-        }
-        Value::Handle(..) => return errf!("cannot burn a handle value into a maincall payload"),
-        Value::Compo(_) => return errf!("cannot burn a non-list compo value"),
-    }
-    Ok(())
-}
-
-pub(super) fn codegen_nodes(nodes: &[Box<dyn IRNode>]) -> Ret<Vec<u8>> {
-    let mut buf = Vec::new();
-    for n in nodes {
-        n.codegen_into(&mut buf)?;
-    }
-    Ok(buf)
-}
-
-/// The submit-time burn-in prologue (§3.2.6): the packed argv (0 = Nil /
-/// 1 = Raw / ≥2 = Tuple, the §3.3.1 ABI) as a bytecode prefix. The
-/// template's param prelude consumes exactly this one stack value.
-///
-/// Each argument is cast to its declared parameter type (the old bodies'
-/// `50 as u64` law — a literal's natural width must not leak into the
-/// action encodings through an untyped burn).
-pub(super) fn burn_prologue(args: &[Value], params: &[(String, vm::ValueTy)]) -> Ret<Vec<u8>> {
-    let mut nodes: Vec<Box<dyn IRNode>> = Vec::new();
-    match args.len() {
-        0 => nodes.push(vir::push_nil()),
-        1 => {
-            value_ir_nodes(&args[0], &mut nodes)?;
-            if let Some((_, ty)) = params.first() {
-                emit_declared_cast(&mut nodes, *ty);
-            }
-        }
-        n => {
-            for (i, a) in args.iter().enumerate() {
-                value_ir_nodes(a, &mut nodes)?;
-                if let Some((_, ty)) = params.get(i) {
-                    emit_declared_cast(&mut nodes, *ty);
-                }
-            }
-            nodes.push(vir::push_num(n as u128));
-            nodes.push(vir::push_inst(Bytecode::PACKTUPLE));
+/// V2: runtime submit addrlist — `[by, contracts..., signers..., scriptmh, from/to]`.
+/// The `contracts` slice is the same order `maincall_libs` projected at
+/// compile time (CALLEXT slot indices).
+pub(super) fn project_addrlist(
+    by: Address,
+    contracts: &[Address],
+    signers: &[String],
+    names: &Names,
+    p2sh_proves: &[(Address, P2SHScriptProve)],
+    transfers_before: &[txbuild::TransferSpec],
+    transfers_after: &[txbuild::TransferSpec],
+) -> Result<Vec<Address>, String> {
+    let mut addrs = vec![by];
+    for addr in contracts {
+        if !addrs.contains(addr) {
+            addrs.push(*addr);
         }
     }
-    codegen_nodes(&nodes)
+    for s in signers {
+        let Some(addr) = names.addr_of(s) else {
+            return Err(format!("unknown signer '{s}'"));
+        };
+        if !addrs.contains(&addr) {
+            addrs.push(addr);
+        }
+    }
+    for (scriptmh, _) in p2sh_proves {
+        if !addrs.contains(scriptmh) {
+            addrs.push(*scriptmh);
+        }
+    }
+    for spec in transfers_before.iter().chain(transfers_after.iter()) {
+        if let Some(from) = spec.from_addr()
+            && !addrs.contains(from)
+        {
+            addrs.push(*from);
+        }
+        let to = spec.to();
+        if !addrs.contains(to) {
+            addrs.push(*to);
+        }
+    }
+    Ok(addrs)
 }
 
-/// Wrap the last emitted node in the cast to the declared parameter type
-/// (scalars only; list/map/tuple/nil/bool declarations pass through).
-fn emit_declared_cast(out: &mut Vec<Box<dyn IRNode>>, ty: vm::ValueTy) {
-    use vm::ValueTy::*;
-    let Some(last) = out.pop() else { return };
-    let casted = match ty {
-        U8 => vir::push_single(Bytecode::CU8, last),
-        U16 => vir::push_single(Bytecode::CU16, last),
-        U32 => vir::push_single(Bytecode::CU32, last),
-        U64 => vir::push_single(Bytecode::CU64, last),
-        U128 => vir::push_single(Bytecode::CU128, last),
-        Bytes => vir::push_single(Bytecode::CBYTES, last),
-        Address => vir::push_single_p1_hr(true, Bytecode::CTO, vm::ValueTy::Address as u8, last),
-        _ => last,
+/// V5/T3: expand the orchestration addrlist to cover the highest user lib
+/// slot; 254/255 stay off the table (external seam).
+pub(super) fn project_host_lib_table(sec: &PreparedSection, root: &str) -> Vec<Address> {
+    let Some(root_p) = sec.roots.iter().find(|r| r.name == root) else {
+        return vec![Address::default()];
     };
-    out.push(casted);
+    let mut max_slot = 0u8;
+    for (n, sl) in &root_p.libs {
+        if *sl == TEST_LIB_SLOT || *sl == MAIN_LIB_SLOT || n == "__main__" {
+            continue;
+        }
+        max_slot = max_slot.max(*sl);
+    }
+    let mut table = vec![Address::default(); usize::from(max_slot) + 1];
+    for (n, sl) in &root_p.libs {
+        if *sl == TEST_LIB_SLOT || *sl == MAIN_LIB_SLOT || n == "__main__" {
+            continue;
+        }
+        if let Some(addr) = sec.names.addr_of(n) {
+            table[usize::from(*sl)] = addr;
+        }
+    }
+    table
 }
 
 impl<'a> TestRtHost<'a> {
@@ -224,41 +184,42 @@ impl<'a> TestRtHost<'a> {
         chain: SimExec,
         names: &'a Names,
         section: &'a PreparedSection,
-        lib_table: Vec<Address>,
         deploy_nonces: DeployCounters,
         default_by: String,
         fee: Amount,
-        timestamp: u64,
         guards: GuardConfig,
         debug_mode: bool,
         verbose: bool,
         test_id: String,
         file: String,
     ) -> Result<Self, String> {
-        let services = chain.chain.services();
+        let services = chain.services();
         let height = chain.height();
-        let mut vm = chain
-            .chain
-            .assign_vm(height)
+        // V7: diag level is an assign_vm argument — no post-create patch-up.
+        let vm = chain
+            .assign_vm(height, VmDiagLevel::Full)
             .ok_or("assigning the orchestration VM failed")?;
-        // O3 (plan §6 O3, spec B1): the orchestration VM rides `SimChain::
-        // assign_vm` — the un-metered source registry, NOT the metered
-        // assigner that sets the diag level — so its level must be set here,
-        // after creation and before the first entry (plan §4.2). Full: the
-        // root's failure report carries the call path (§4.4/§4.5).
-        vm.set_diag_level(VmDiagLevel::Full);
+        // V5: lib_table is projected inside the host (T3 expansion), not a
+        // caller-supplied parameter. Root name is the trailing `::name` of
+        // test_id (`section::root`).
+        let root_name = test_id
+            .rsplit_once("::")
+            .map(|(_, r)| r)
+            .unwrap_or(&test_id);
+        let lib_table = project_host_lib_table(section, root_name);
         let mut env = Env::default();
+        // V12: SandboxTx Context — env.tx.ty holds the VM entry floor (3).
         env.tx.ty = 3;
         env.tx.main = Address::default();
         env.tx.addrs = lib_table;
-        env.block.height = height;
+        // V1: height is pulled from the fork in Context::env().
         let gas_left = guards.gas_budget;
         Ok(TestRtHost {
             chain,
             services,
             vm: Some(vm),
             env,
-            tx_stub: StubTx(Address::default()),
+            tx_stub: SandboxTx(Address::default()),
             exec_from: ExecFrom::Top,
             layer: FaultLayer,
             tex: TexLedger::default(),
@@ -276,7 +237,6 @@ impl<'a> TestRtHost<'a> {
             mods: Modifiers::default(),
             default_by,
             fee,
-            timestamp,
             guards,
             dispatch_count: 0,
             gas_left,
@@ -366,7 +326,7 @@ impl<'a> TestRtHost<'a> {
                 &|addr| {
                     vm::ContractAddress::from_addr(*addr)
                         .ok()
-                        .and_then(|c| self.chain.chain.contract_sto(&c).ok().flatten())
+                        .and_then(|c| self.chain.contract_sto(&c).ok().flatten())
                 },
             )
         };
@@ -470,7 +430,7 @@ impl<'a> TestRtHost<'a> {
                         &|addr| {
                             vm::ContractAddress::from_addr(*addr)
                                 .ok()
-                                .and_then(|c| self.chain.chain.contract_sto(&c).ok().flatten())
+                                .and_then(|c| self.chain.contract_sto(&c).ok().flatten())
                         },
                     ),
                     None => FnNameIndex::default(),
@@ -620,51 +580,23 @@ impl<'a> TestRtHost<'a> {
     ) -> Result<Value, sys::Error> {
         self.last_submitted_codes = codes.clone();
         let by = mods.by.clone().unwrap_or_else(|| self.default_by.clone());
-        // addrlist law: [by, contracts..., signers..., scriptmh, from/to]
-        // — plan §domain-table: the template's resolved `contracts` vec is EXACTLY
-        // the referenced callable contracts (slot 0 = the signer, slots
-        // 1.. = first-use order, dedup by address), so the compile-time
-        // CALLEXT slots align with this list exactly (no injected slot
-        // entry ever rides in front).
-        let mut addrs = vec![match self.names.addr_of(&by) {
+        let by_addr = match self.names.addr_of(&by) {
             Some(a) => a,
             None => return Err(self.fault(&format!("{label}: unknown account '{by}'"))),
-        }];
-        for addr in contracts {
-            if !addrs.contains(addr) {
-                addrs.push(*addr);
-            }
-        }
-        for s in &mods.signers {
-            let Some(addr) = self.names.addr_of(s) else {
-                return Err(self.fault(&format!("{label}: unknown signer '{s}'")));
-            };
-            if !addrs.contains(&addr) {
-                addrs.push(addr);
-            }
-        }
-        for (scriptmh, _) in &mods.p2sh_proves {
-            if !addrs.contains(scriptmh) {
-                addrs.push(*scriptmh);
-            }
-        }
-        for spec in mods
-            .transfers_before
-            .iter()
-            .chain(mods.transfers_after.iter())
-        {
-            if let Some(from) = spec.from_addr()
-                && !addrs.contains(from)
-            {
-                addrs.push(*from);
-            }
-            let to = spec.to();
-            if !addrs.contains(to) {
-                addrs.push(*to);
-            }
-        }
-        let t = self.timestamp;
-        self.timestamp += 1;
+        };
+        // V2: compile-time CALLEXT slots and runtime addrlist share this
+        // projection (contracts order from maincall_libs).
+        let addrs = project_addrlist(
+            by_addr,
+            contracts,
+            &mods.signers,
+            self.names,
+            &mods.p2sh_proves,
+            &mods.transfers_before,
+            &mods.transfers_after,
+        )
+        .map_err(|e| self.fault(&format!("{label}: {e}")))?;
+        let t = self.chain.alloc_timestamp();
         let fee = mods.fee.clone().unwrap_or_else(|| self.fee.clone());
         let proves: Vec<P2SHScriptProve> =
             mods.p2sh_proves.iter().map(|(_, p)| p.clone()).collect();
@@ -709,11 +641,9 @@ impl<'a> TestRtHost<'a> {
         name: &str,
         construct: &[u8],
     ) -> Result<Value, sys::Error> {
-        let by = self
-            .mods
-            .by
-            .clone()
-            .unwrap_or_else(|| self.default_by.clone());
+        // V8: unified draft snapshot (same shape as submit_run / envelope).
+        let snap = self.mods.clone();
+        let by = snap.by.clone().unwrap_or_else(|| self.default_by.clone());
         let by_addr = match self.names.addr_of(&by) {
             Some(a) => a,
             None => return Err(self.fault(&format!("test.deploy: unknown account '{by}'"))),
@@ -804,15 +734,13 @@ impl<'a> TestRtHost<'a> {
         let nonce_val = self.deploy_nonces.nonce_value(&by_addr);
         // F9.1: the draft `fee` applies to test.deploy as well (one draft
         // law for every submit); unset falls back to the file default.
-        let fee = self.mods.fee.clone().unwrap_or_else(|| self.fee.clone());
+        let fee = snap.fee.clone().unwrap_or_else(|| self.fee.clone());
         let protocol_cost = crate::plan::estimate_deploy_cost(&sto, &fee, nonce_val, construct);
-        let t = self.timestamp;
-        self.timestamp += 1;
+        let t = self.chain.alloc_timestamp();
         let tx = match txbuild::build_deploy_tx(
             self.names,
             &by,
-            self.mods
-                .gas
+            snap.gas
                 .map(u64::from)
                 .unwrap_or(u64::from(DEFAULT_GAS_MAX)),
             &fee,
@@ -859,18 +787,16 @@ impl<'a> TestRtHost<'a> {
         target: Address,
         payload: UpdatePayload,
     ) -> Result<Value, sys::Error> {
+        // V8: unified draft snapshot.
+        let snap = self.mods.clone();
         let caddr = vm::ContractAddress::from_addr(target)
             .map_err(|e| self.fault(&format!("test.update '{name}': {e}")))?;
-        let by = self
-            .mods
-            .by
-            .clone()
-            .unwrap_or_else(|| self.default_by.clone());
+        let by = snap.by.clone().unwrap_or_else(|| self.default_by.clone());
         let by_addr = match self.names.addr_of(&by) {
             Some(a) => a,
             None => return Err(self.fault(&format!("test.update: unknown account '{by}'"))),
         };
-        let old_sto = match self.chain.chain.contract_sto(&caddr) {
+        let old_sto = match self.chain.contract_sto(&caddr) {
             Ok(Some(sto)) => sto,
             Ok(None) => {
                 return Err(self.fault(&format!(
@@ -903,14 +829,14 @@ impl<'a> TestRtHost<'a> {
                 }
             }
         };
-        let protocol_cost = crate::plan::estimate_update_cost(&edit, target, &self.fee);
-        let t = self.timestamp;
-        self.timestamp += 1;
+        let fee = snap.fee.clone().unwrap_or_else(|| self.fee.clone());
+        let protocol_cost = crate::plan::estimate_update_cost(&edit, target, &fee);
+        let t = self.chain.alloc_timestamp();
         let tx = match txbuild::build_update_tx(
             self.names,
             &by,
-            self.mods.gas.unwrap_or(DEFAULT_GAS_MAX),
-            &self.fee,
+            snap.gas.unwrap_or(DEFAULT_GAS_MAX),
+            &fee,
             protocol_cost,
             target,
             edit,
@@ -1050,7 +976,7 @@ impl<'a> TestRtHost<'a> {
                         record_change_merged(change, entry, render_names);
                     }
                 }
-                self.env.block.height = self.chain.height();
+                // V1: height sync lives in Context::env().
                 Ok(())
             }
             Err(e) => Err(self.fault(&format!("{what}: {e}"))),
@@ -1072,6 +998,8 @@ pub struct TestRtOptions {
     pub state: Option<PathBuf>,
     pub bless: bool,
     pub locked: bool,
+    /// T15: skip header height in lock compare.
+    pub ignore_lock_height: bool,
     pub debug_mode: bool,
     pub guards: GuardConfig,
     /// WP3 F3.1: root selectors — `section::root` items and `[a::b, c::d]`
@@ -1156,6 +1084,9 @@ pub struct FileReport {
     /// Whole-file wall clock in milliseconds (plain `finished in` line,
     /// JUnit suite time).
     pub elapsed_ms: u128,
+    /// U6: contract name → readable address collected from this run's
+    /// deploys (for `--emit-addr` / `--write-addr`). Empty on prepare failure.
+    pub contract_addrs: std::collections::BTreeMap<String, String>,
 }
 
 impl FileReport {
@@ -1285,7 +1216,7 @@ thread_local! {
 
 /// Memoized `crate::compile_fitsh_tests_with_calcs`: the same (path, source,
 /// flags, overrides) compiles once per thread. The compile is pure
-/// (`emit_artifacts = false`, warnings ride the result, nothing is printed),
+/// (warnings ride the result, nothing is printed),
 /// so serving a cached result changes no output byte. Errors are not cached
 /// — a failing compile retries and reports identically.
 pub(crate) fn compile_fitsh_tests_cached(
@@ -1496,14 +1427,12 @@ fn run_sections(
         if opts.debug_mode {
             exec.set_debug_logs(true);
         }
-        let mut ts = run.prepared.base_timestamp;
         {
             if let Err(e) = testrt_front::execute_prelude(
                 &mut exec,
                 &sec.prelude_steps,
                 &sec.names,
                 &run.prepared.fee,
-                &mut ts,
                 false,
             ) {
                 return Err(format!("{}: {e}", run.file));
@@ -1537,37 +1466,24 @@ fn run_one_root(
     opts: &TestRtOptions,
 ) -> Result<(TestOutcome, u128), String> {
     let file = &run.file;
-    let fork = exec.fork();
-    // The lib table of this unit (plan §domain-table): slot 0 is the
-    // addrlist dummy; the injected `test` (254) / `main` (255)
-    // slots answer through the host redirect BEFORE any lib_table
-    // lookup, so they carry no entry here — the injected slots
-    // never enter an addr table (a call to any other slot is the
-    // VM's deterministic `CallLibIdxOverflow`, never an OOB read).
-    let lib_table = vec![Address::default(); 1];
-    debug_assert!(
-        root.libs.iter().all(|(name, slot)| matches!(
-            (name.as_str(), *slot),
-            ("__main__", 0) | ("test", TEST_LIB_SLOT) | ("main", MAIN_LIB_SLOT)
-        )),
-        "root lib projection carries only the dummy + the injected pair: {:?}",
-        root.libs
-    );
+    let mut fork = exec.fork();
+    // W1: each root's fork restarts the shared timestamp counter at the
+    // pinned base so root-visible stamps match the pre-unify sequence
+    // (prelude already consumed stamps on the parent).
+    fork.set_next_timestamp(DEFAULT_BASE_TIMESTAMP);
+    // V5: lib_table is projected inside TestRtHost::new (T3 expansion).
+    // BTP T3: every root seeds a fresh deploy-nonce stream from the
+    // post-prelude counters (fork isolation).
     let host = TestRtHost::new(
         fork,
         &sec.names,
         sec,
-        lib_table,
-        // BTP T3: every root seeds a fresh stream from the
-        // post-prelude counters (fork isolation — root addresses
-        // identical alone or in a full pass).
         sec.deploy_nonces.clone(),
         // REFACTOR-LIST §3.5: default `by` = the three-level fallback's
         // terminal value (first in-section key-carrying binding → world
         // layer's first passphrase entry → caller).
         sec.default_by.clone(),
         run.prepared.fee.clone(),
-        DEFAULT_BASE_TIMESTAMP,
         opts.guards.clone(),
         opts.debug_mode,
         opts.verbose,
@@ -1583,19 +1499,9 @@ fn run_one_root(
     host.set_json_out(opts.json);
     let codes = Arc::from(root.codes.clone());
     let root_start = std::time::Instant::now();
-    let outcome_res = run_root(&mut host, codes);
+    // V10: observation rides the return value (no post-return take protocol).
+    let (outcome_res, root_exit_obs) = run_root(&mut host, codes);
     let root_ms = root_start.elapsed().as_millis();
-    // O3 (B6/§2.4): the consuming read of the root VM's observation,
-    // right after the root entry returned and before the host is
-    // dismantled (§4.6: once; a successful root's read is skipped —
-    // its stale record dies with the VM). O3 proves the path; O4
-    // renders the failure report's call path from it. The lock text
-    // below stays the raw error (plan §8).
-    let root_exit_obs = if outcome_res.is_err() {
-        host.take_root_exit_obs()
-    } else {
-        None
-    };
     // FnTrace-fs: build the sourcemap + code_id two-tier index once only when the root fails,
     // reused by the root-failure report, related failed-receipt call chains, and the buffered `[testrt] reverted:` hint;
     // passing roots pay zero extra cost.
@@ -1621,7 +1527,7 @@ fn run_one_root(
             build_fn_name_index(sec, &root.file, &host.runtime_sources, &obs_refs, &|addr| {
                 vm::ContractAddress::from_addr(*addr)
                     .ok()
-                    .and_then(|c| host.chain.chain.contract_sto(&c).ok().flatten())
+                    .and_then(|c| host.chain.contract_sto(&c).ok().flatten())
             })
         };
         (index, reverted_notes)
@@ -1735,6 +1641,7 @@ fn compare_or_bless_lock(
 ) -> Result<(Vec<String>, bool), String> {
     let mut problems = Vec::new();
     let mut lock_written = false;
+    let read_lock_text = || std::fs::read_to_string(lock_path);
     let lock_outcome = if opts.bless {
         // WP3 F3.3 (generalized by T7): the merged bless — unselected old
         // entries survive byte for byte, a failed root never blesses (its
@@ -1742,7 +1649,7 @@ fn compare_or_bless_lock(
         // and passed comes from this run. No selection = the full run
         // sweeps the old bases the run re-ran (the whole-write law, now
         // minus the failed bases).
-        let text = match std::fs::read_to_string(lock_path) {
+        let text = match read_lock_text() {
             Ok(old_text) => match LockFile::parse(&old_text) {
                 Ok(old) => Ok(crate::lockfile::merge_selected(
                     current,
@@ -1779,7 +1686,7 @@ fn compare_or_bless_lock(
             Err(e) => Err(e),
         }
     } else {
-        match std::fs::read_to_string(lock_path) {
+        match read_lock_text() {
             Ok(text) => match LockFile::parse(&text) {
                 Ok(mut locked) => {
                     // WP3 F3.1: a selection compares only the selected entries —
@@ -1791,7 +1698,12 @@ fn compare_or_bless_lock(
                             .entries
                             .retain(|e| bases.contains(entry_base_id(&e.id)));
                     }
-                    problems = crate::lockfile::compare(current, &locked, opts.locked);
+                    problems = crate::lockfile::compare_ex(
+                        current,
+                        &locked,
+                        opts.locked,
+                        opts.ignore_lock_height,
+                    );
                     Ok(())
                 }
                 Err(e) => Err(format!("{}: {e}", lock_path.display())),
@@ -1819,6 +1731,8 @@ pub fn run_test_file(entry: &Path, opts: TestRtOptions) -> FileReport {
     let run_start = std::time::Instant::now();
     // The flavor-scoped lock path is known before any run work, so early
     // failures still report where the lock would live.
+    // Flavor-scoped lock: `<file>.lock` (debug, default) or
+    // `<file>.release.lock` (`fitshc test --release`).
     let lock_path = {
         let mut name = entry.file_name().unwrap_or_default().to_os_string();
         if opts.debug_mode {
@@ -1841,6 +1755,7 @@ pub fn run_test_file(entry: &Path, opts: TestRtOptions) -> FileReport {
         lock_written: false,
         not_blessed: 0,
         elapsed_ms: run_start.elapsed().as_millis(),
+        contract_addrs: Default::default(),
     };
     let run = match prepare_run(entry, &opts) {
         Ok(r) => r,
@@ -1873,9 +1788,7 @@ pub fn run_test_file(entry: &Path, opts: TestRtOptions) -> FileReport {
         .map(|r| r.lock_line())
         .collect();
 
-    // Lock file is flavor-scoped: `<file>.lock` (debug, default) or
-    // `<file>.release.lock` (`fitshc test --release`) — the path was computed
-    // before the run so early failures could report it.
+    // Lock path was computed before the run so early failures could report it.
     let mut current = LockFile::new(LockHeader {
         fitshc_version: env!("CARGO_PKG_VERSION").to_string(),
         params_hash: crate::params_digest(),
@@ -1928,6 +1841,13 @@ pub fn run_test_file(entry: &Path, opts: TestRtOptions) -> FileReport {
         Err(e) => return failed(e),
     };
 
+    let mut contract_addrs = std::collections::BTreeMap::new();
+    for sec in &run.prepared.sections {
+        for (name, addr) in &sec.names.contracts {
+            contract_addrs.insert(name.clone(), addr.to_readable());
+        }
+    }
+
     FileReport {
         file: run.file,
         roots: all_outcomes
@@ -1948,20 +1868,32 @@ pub fn run_test_file(entry: &Path, opts: TestRtOptions) -> FileReport {
         lock_written,
         not_blessed,
         elapsed_ms: run_start.elapsed().as_millis(),
+        contract_addrs,
     }
 }
 
-pub(super) fn run_root(host: &mut TestRtHost<'_>, codes: Arc<[u8]>) -> Result<(), String> {
+/// V10: run the orchestration root and return the exit observation with the
+/// result (no "read exactly once after return" protocol).
+pub(super) fn run_root(
+    host: &mut TestRtHost<'_>,
+    codes: Arc<[u8]>,
+) -> (Result<(), String>, Option<vm::diag::ExitObservation>) {
     // Block-end forced modifier clear (§3.4.5): the host is per-test so the
     // drop covers it; the explicit clear keeps the intent visible.
     let res = vm::main_call(host, vm::CodeType::Bytecode, codes);
     host.clear_modifiers();
-    res.map(|_| ()).map_err(|e| {
+    let mapped = res.map(|_| ()).map_err(|e| {
         // The VM entry wraps ItrErr as `Code(N): message`; the runner-facing
         // text keeps the bare receipt form (`require failed: ..`) — the same
         // carrier strip the SimExec adapter applies.
         crate::simexec::normalize_error_text(&e.to_string())
-    })
+    });
+    let obs = if mapped.is_err() {
+        host.take_root_exit_obs()
+    } else {
+        None
+    };
+    (mapped, obs)
 }
 
 // ---------------------------------------------------------------------------

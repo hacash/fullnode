@@ -61,6 +61,7 @@ fn opts(state: Option<PathBuf>, bless: bool, locked: bool, debug: bool) -> TestR
         state,
         bless,
         locked,
+        ignore_lock_height: false,
         debug_mode: debug,
         guards: GuardConfig::default(),
         selectors: Vec::new(),

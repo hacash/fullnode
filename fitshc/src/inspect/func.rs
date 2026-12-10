@@ -313,6 +313,10 @@ pub fn cmd_fn(args: &[String]) -> Result<(), String> {
                     .ok_or("--body expects name=path (e.g. --body foo=./foo.fi)")?;
                 body_overrides.insert(name.trim().to_string(), PathBuf::from(path.trim()));
             }
+            // `--help` used to self-reference; generic message prefix pinned.
+            "--help" | "-h" => {
+                return Err("no per-command help for `fn`; see `fitshc --help`".into());
+            }
             other if other.starts_with("--") => {
                 return Err(format!("unknown flag '{other}' for `fn` (try --help)"));
             }

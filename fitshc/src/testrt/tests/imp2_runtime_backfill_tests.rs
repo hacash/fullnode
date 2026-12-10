@@ -62,6 +62,7 @@ fn opts_with_cli(state: Option<PathBuf>, cli: crate::testrt_front::RunOverrides)
         state,
         bless: false,
         locked: false,
+        ignore_lock_height: false,
         debug_mode: false,
         guards: GuardConfig::default(),
         selectors: Vec::new(),

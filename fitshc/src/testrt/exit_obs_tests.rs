@@ -142,16 +142,15 @@ fn prepare_in(dir_name: &str) -> (PathBuf, testrt_front::PreparedFile, SimExec, 
     let prepared = testrt_front::prepare_file(&entry, STATE).expect("prepare_file");
     let sec = &prepared.sections[0];
     let mut exec = test_base_exec(prepared.state.height, sec, STATE);
-    let mut ts = prepared.base_timestamp;
     testrt_front::execute_prelude(
         &mut exec,
         &sec.prelude_steps,
         &sec.names,
         &prepared.fee,
-        &mut ts,
         false,
     )
     .expect("prelude steps");
+    let ts = exec.chain.next_timestamp();
     (entry, prepared, exec, ts)
 }
 
@@ -440,15 +439,14 @@ fn root_failure_yields_the_orchestration_vm_observation() {
         .iter()
         .find(|r| r.name == "root_fail_require")
         .expect("root");
-    let err = run_root(&mut host, Arc::from(root_p.codes.clone())).expect_err("root must fail");
+    let (err_res, err_obs) = run_root(&mut host, Arc::from(root_p.codes.clone()));
+    let err = err_res.expect_err("root must fail");
     assert_eq!(
         err, "require failed: 777u16",
         "the root TEXT face is frozen"
     );
 
-    let obs = host
-        .take_root_exit_obs()
-        .expect("B1: the orchestration VM runs at Full, the failed root records");
+    let obs = err_obs.expect("B1: the orchestration VM runs at Full, the failed root records");
     assert_eq!(obs.kind, ExitKind::Fault);
     assert_eq!(obs.code, 150);
     let trap = obs.trap.as_ref().expect("the root require is a trap");

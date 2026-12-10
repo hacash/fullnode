@@ -1,21 +1,23 @@
 //! Kernel build engine: generated wrapper crate → cargo/rustc → ELF →
 //! packed, verified container.
 //!
-//! Every build runs in a private temp directory keyed by a hash over every
-//! build input, and the directory is deleted before returning. There is no
-//! shared cache — the previous `<cache_root>/k-<key>/` publish/reuse code
-//! is retained but not wired (`cache_root` / `no_cache` request fields are
-//! accepted and ignored).
+//! Shared-cache path (default): validate `<cache_root>/k-<key>/` via
+//! `cache.key` + `deps.json` + `verify_container_with_cap`; on miss, build
+//! in a private wrapper dir and publish atomically into that entry.
+//! `CARGO_TARGET_DIR` for shared builds is `<cache_root>/target/<recipe_id>/`
+//! so build-std `core` increments across runs. `--no-cache` / a truthy
+//! `FITSHC_NO_CACHE` (`1`/`true`/`TRUE`/`yes`/`YES`) keep a private
+//! throwaway tree (no read/write of the shared root).
 //!
-//! Layout of a build directory (private, throwaway):
+//! Layout of a private wrapper directory:
 //!
 //! ```text
-//! <tmp>/fitshc-build-k-<key>-<pid>-<nanos>/
+//! <tmp>/fitshc-build-k-<key>-<pid>-<nanos>/   (or retained cache entry)
 //!   Cargo.toml            wrapper crate manifest (fixed template)
 //!   src/main.rs           generated wrapper (`#[path]` → user's file)
 //!   container.ld          fixed linker script
 //!   <target>.json         custom target spec (build-std recipes)
-//!   target/               cargo target dir
+//!   target/               cargo target dir (private / --no-cache only)
 //!   out/kernel.elf        linked ELF
 //!   out/kernel.hcf1       packed container
 //!   out/cache.key         the key this build ran under
@@ -26,17 +28,10 @@
 //! The *key* covers the primary source, metadata, recipes, wrapper
 //! template, flags, toolchain versions and the packing `SpaceCap` snapshot.
 //! Transitive dependencies (`mod helpers;`, `include!`, …) cannot feed the
-//! key without building first; every build still records `out/deps.json`
-//! (parsed from rustc's dep-info) as a diagnostic. Known limitation (audit
-//! A1 IA-BUILD-15): the dep-info — and hence the dependency record — dies
-//! with the private directory, and `<unit>.build.json`'s `sources` only
-//! carries what the textual scan (`repro::scan_rust_deps`) finds, so a
-//! dependency assembled by a macro (e.g. `include!(concat!("a", ".rs"))`)
-//! is not listed anywhere that outlives the build. Accepted as-is: there is
-//! no cache reuse today, so the key gap has no effect, and the CLI's
-//! build.json completeness is bounded by the scanner. The freshly packed
-//! container is verified via `verify_container_with_cap` before it is
-//! injected, so a bad build fails loudly instead of injecting garbage.
+//! key without building first; every build records `out/deps.json` (parsed
+//! from rustc's dep-info) and the shared-cache hit path re-validates those
+//! hashes. The freshly packed container is verified via
+//! `verify_container_with_cap` before it is injected.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -79,6 +74,9 @@ pub struct KernelBuildRequest<'a> {
     /// probed rustc (`FITSHC_RUSTC` still selects the binary) must report
     /// exactly that version.
     pub rustc_pin: Option<String>,
+    /// Pre-probed `(rustc --version, cargo --version)` for this command
+    /// (B10). When `Some`, `build_at` skips `probe_versions`.
+    pub versions: Option<(String, String)>,
 }
 
 /// Result of a kernel build.
@@ -94,20 +92,69 @@ pub struct KernelBuildResult {
     /// ran under (identical for cache hits — the key covers them), for the
     /// `<unit>.build.json` kernels list.
     pub versions: (String, String),
-    /// Location of the build record. Always removed before returning in the
-    /// current no-shared-cache wiring (`build_dir_retained` is false), once
-    /// the in-memory bytes have been produced.
+    /// Location of the build record (shared cache entry when retained).
     pub build_dir: PathBuf,
-    /// False today: every build's private temp dir is removed before
-    /// returning (nothing outlives the call). True only on the retained
-    /// shared-cache path, which is currently not wired up.
+    /// True when `build_dir` is a shared-cache entry that outlives the call.
     pub build_dir_retained: bool,
+    /// Transitive source deps recorded from rustc dep-info (path + sha256).
+    pub deps: Vec<(PathBuf, String)>,
 }
 
-/// Default cache root: `$FITSHC_CACHE`, else `$XDG_CACHE_HOME|~/.cache` +
-/// `fitshc`, else the system temp dir. The unwired shared-cache path this
-/// belonged to (and the function itself) are gone — the current build engine
-/// always uses a private temp dir (see the module docs).
+/// Default cache root: `$FITSHC_CACHE`, else `$XDG_CACHE_HOME/fitshc`, else
+/// `~/.cache/fitshc`, else the system temp dir + `fitshc`.
+pub fn default_cache_root() -> PathBuf {
+    if let Ok(v) = std::env::var("FITSHC_CACHE") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t);
+        }
+    }
+    if let Ok(v) = std::env::var("XDG_CACHE_HOME") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t).join("fitshc");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".cache").join("fitshc");
+    }
+    std::env::temp_dir().join("fitshc")
+}
+
+/// The `FITSHC_NO_CACHE` gate (B1): a truthy value — exactly `1`, `true`,
+/// `TRUE`, `yes` or `YES` (compared after trimming) — takes the same
+/// private-tree branch as the `--no-cache` flag; every other value (or the
+/// variable
+/// unset) keeps the shared cache on. Sole env reader: `build_at`'s
+/// `effective_no_cache`.
+fn env_forces_no_cache() -> bool {
+    matches!(
+        std::env::var("FITSHC_NO_CACHE")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
+    )
+}
+
+/// Probe ambient (or pinned) rustc/cargo `--version` lines once for a command.
+pub fn probe_toolchain_versions(rustc_pin: Option<&str>) -> Result<(String, String), String> {
+    let rustc_prog = rustc_tool()?;
+    match rustc_pin {
+        Some(pin) => {
+            let rv = version_of(std::slice::from_ref(&rustc_prog), "rustc", Some(pin))
+                .map_err(|e| format!("{e}; run `rustup toolchain install {pin}` first"))?;
+            check_rustc_pin(pin, &rv)?;
+            let cv = tool_version("FITSHC_CARGO", "cargo", Some(pin))
+                .map_err(|e| format!("{e}; run `rustup toolchain install {pin}` first"))?;
+            Ok((rv, cv))
+        }
+        None => Ok((
+            version_of(std::slice::from_ref(&rustc_prog), "rustc", None)?,
+            cargo_version()?,
+        )),
+    }
+}
 
 /// Tool binary with env override; the value may carry arguments, e.g.
 /// `FITSHC_CARGO='cargo +nightly'`. This splitting is only sound for
@@ -401,6 +448,19 @@ fn write_deps_json(path: &Path, deps: &[(PathBuf, String)]) -> Result<(), String
 }
 
 /// True when every recorded dependency still hashes to its recorded value.
+fn read_deps_json(path: &Path) -> Option<Vec<(PathBuf, String)>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let arr = v.as_array()?;
+    let mut out = Vec::new();
+    for item in arr {
+        let path = PathBuf::from(item.get("path")?.as_str()?);
+        let sha = item.get("sha256")?.as_str()?.to_string();
+        out.push((path, sha));
+    }
+    Some(out)
+}
+
 fn deps_unchanged(path: &Path) -> bool {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
@@ -538,6 +598,7 @@ impl KernelBuildRequest<'_> {
         }
         let elf = std::fs::read(out_dir.join("kernel.elf")).unwrap_or_default();
         let mem_kib = c.mem_kib;
+        let deps = read_deps_json(&out_dir.join("deps.json")).unwrap_or_default();
         Some(KernelBuildResult {
             elf_sha256: hex::encode(sha256_bytes(&elf)),
             container_bytes: bytes,
@@ -549,6 +610,7 @@ impl KernelBuildRequest<'_> {
             versions: versions.clone(),
             build_dir: entry.to_path_buf(),
             build_dir_retained: true,
+            deps,
         })
     }
 
@@ -626,6 +688,7 @@ impl KernelBuildRequest<'_> {
     fn run_cargo(
         &self,
         build_dir: &Path,
+        cargo_target_dir: &Path,
         source_path: &Path,
         recipe: &Recipe,
         rustc_prog: &str,
@@ -652,7 +715,7 @@ impl KernelBuildRequest<'_> {
             .env_remove("RUSTC_WRAPPER")
             .env_remove("RUSTC_WORKSPACE_WRAPPER")
             .env("CARGO_ENCODED_RUSTFLAGS", rustflags)
-            .env("CARGO_TARGET_DIR", build_dir.join("target"))
+            .env("CARGO_TARGET_DIR", cargo_target_dir)
             .current_dir(build_dir);
         // [toolchain] rustc pin: make cargo resolve rustc through the pinned
         // toolchain. FITSHC_RUSTC (validated as one program path above)
@@ -728,7 +791,7 @@ impl KernelBuildRequest<'_> {
         key: &str,
         versions: &(String, String),
         recipe: &Recipe,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<(PathBuf, String)>, String> {
         let out_dir = build_dir.join("out");
         std::fs::create_dir_all(&out_dir)
             .map_err(|e| format!("create {}: {e}", out_dir.display()))?;
@@ -764,7 +827,7 @@ impl KernelBuildRequest<'_> {
             &out_dir.join("manifest.json"),
             serde_json::to_string_pretty(&manifest).unwrap_or_default(),
         )?;
-        Ok(())
+        Ok(deps)
     }
 
     /// [`Self::build`] with an already-canonical source path.
@@ -777,7 +840,10 @@ impl KernelBuildRequest<'_> {
         // FITSHC_RUSTC validation happens before anything else so a
         // value cargo could never run fails with the explicit error.
         let rustc_prog = rustc_tool()?;
-        let versions = self.probe_versions(&rustc_prog)?;
+        let versions = match &self.versions {
+            Some(v) => v.clone(),
+            None => self.probe_versions(&rustc_prog)?,
+        };
 
         // Flags are passed to cargo through CARGO_ENCODED_RUSTFLAGS (\x1f
         // separated) so paths with spaces survive and ambient RUSTFLAGS
@@ -790,10 +856,26 @@ impl KernelBuildRequest<'_> {
         let flags = flags.join("\x1f");
         let key = self.cache_key(&recipe, &flags, &versions);
 
-        // Every kernel build uses a private temp directory and deletes it before
-        // returning. There is no shared cache.
-        let _ = self.no_cache;
-        let _ = self.cache_root;
+        let effective_no_cache = self.no_cache || env_forces_no_cache();
+        let cache_root = if effective_no_cache {
+            None
+        } else {
+            let root = self.cache_root.clone().unwrap_or_else(default_cache_root);
+            let root = root.canonicalize().unwrap_or(root);
+            std::fs::create_dir_all(&root)
+                .map_err(|e| format!("create cache root {}: {e}", root.display()))?;
+            Some(root)
+        };
+        let publish_to = cache_root
+            .as_ref()
+            .map(|root| root.join(format!("k-{key}")));
+
+        if let Some(entry) = &publish_to {
+            if let Some(hit) = self.try_cache_hit(entry, &key, &versions) {
+                return Ok(hit);
+            }
+        }
+
         let build_dir =
             std::env::temp_dir().join(format!("fitshc-build-k-{key}-{}", unique_suffix()));
         // Every failure path below (materialize, cargo, ELF read, pack,
@@ -801,11 +883,21 @@ impl KernelBuildRequest<'_> {
         // paths disarm the guard and hand ownership to the explicit
         // cleanup/publish logic.
         let mut guard = BuildDirGuard(build_dir.clone());
-        let publish_to: Option<PathBuf> = None;
+        // Shared-cache builds put cargo's target dir under
+        // `<cache_root>/target/<recipe_id>/` so build-std increments reuse
+        // across wrapper dirs; --no-cache keeps target inside the private tree.
+        let cargo_target_dir = match &cache_root {
+            Some(root) => {
+                let td = root.join("target").join(recipe.id);
+                std::fs::create_dir_all(&td)
+                    .map_err(|e| format!("create cargo target dir {}: {e}", td.display()))?;
+                td
+            }
+            None => build_dir.join("target"),
+        };
         // The `-T` script path must be absolute for the child cargo run; it
         // never reaches the image bytes (kept out of the key on purpose —
-        // moving the cache root only relocates entries). `temp_dir()` is
-        // already absolute; `cache_root` was canonicalized above.
+        // moving the cache root only relocates entries).
         let ld_path = build_dir.join("container.ld");
         let rustflags = flags.replace(
             "-Clink-arg=-Tcontainer.ld",
@@ -815,6 +907,7 @@ impl KernelBuildRequest<'_> {
         let target_arg = self.materialize_wrapper(&build_dir, source_path, &recipe, &ld_path)?;
         self.run_cargo(
             &build_dir,
+            &cargo_target_dir,
             source_path,
             &recipe,
             &rustc_prog,
@@ -824,7 +917,7 @@ impl KernelBuildRequest<'_> {
 
         // cargo names the output dir after the target triple / JSON stem.
         let triple_dir = target_stem(&target_arg, &recipe.target);
-        let release_dir = build_dir.join("target").join(&triple_dir).join("release");
+        let release_dir = cargo_target_dir.join(&triple_dir).join("release");
         // The target is always a bare-metal RISC-V triple/spec (empty exe
         // suffix), so cargo emits `calc_kernel` even on a Windows host.
         let elf_path = release_dir.join("calc_kernel");
@@ -838,7 +931,7 @@ impl KernelBuildRequest<'_> {
         let (container, container_bytes) = self.pack_and_verify(&elf)?;
         let container_mem = container.mem_kib;
 
-        self.write_out_entry(
+        let deps = self.write_out_entry(
             &build_dir,
             &release_dir,
             source_path,
@@ -856,6 +949,10 @@ impl KernelBuildRequest<'_> {
         // the build result is already complete there.
         let mut final_dir = build_dir.clone();
         if let Some(entry) = &publish_to {
+            // Ensure parent exists; entry itself must not exist for rename.
+            if let Some(parent) = entry.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             match std::fs::rename(&build_dir, entry) {
                 Ok(()) => final_dir = entry.clone(),
                 Err(_) => {
@@ -887,10 +984,9 @@ impl KernelBuildRequest<'_> {
             versions,
             build_dir: final_dir.clone(),
             build_dir_retained: retained,
+            deps,
         };
         if !retained {
-            // Every build today is throwaway (no shared cache): the ELF and
-            // container are in memory by now, so do not leak the temp tree.
             let _ = std::fs::remove_dir_all(&final_dir);
         }
         guard.disarm();
@@ -1016,6 +1112,7 @@ mod build_tests {
             cache_root: None,
             no_cache: false,
             rustc_pin: None,
+            versions: None,
         };
         let recipe = meta.profile.recipe(strict);
         let mut flags = base_rustflags(Path::new("container.ld"), &src);
@@ -1276,5 +1373,166 @@ mod build_tests {
         assert!(names.contains(&"hash.rs".to_string()));
         assert!(names.contains(&"helpers.rs".to_string()));
         assert!(!names.iter().any(|n| n == "x.rs" || n == "y.rs"));
+    }
+
+    // ---- B1 cache gate: the FITSHC_NO_CACHE value set, the shared-entry
+    // hit path and the private rebuild faces. ONE test: it is this
+    // process's sole FITSHC_NO_CACHE mutator and the only test that runs
+    // builds (which read the variable), so the ambient-env race the SAFETY
+    // comments below name is closed by construction.
+
+    /// A plain-Rust kernel with only lexer-friendly tokens (no `#`, no
+    /// `..` — the file is scanned for its `// fitshc:` header) on the
+    /// builtin-target profile (`rv64imc`, non-strict — no build-std), so
+    /// the probe build compiles just the wrapper crate.
+    const CACHE_PROBE_KERNEL: &str = "\
+// fitshc: profile = rv64imc
+pub fn kernel(input: &[u8], out: &mut [u8]) -> usize {
+    let n = if input.len() < out.len() { input.len() } else { out.len() };
+    let mut i = 0;
+    while i < n {
+        out[i] = input[i];
+        i += 1;
+    }
+    n
+}
+";
+
+    /// The build cap the real kernel path uses (`format_space_cap`):
+    /// engine-max memory, u16 IO ceilings.
+    fn probe_cap() -> SpaceCap {
+        let mut cap = SpaceCap::new(0);
+        cap.calc_mem_kib_max = vm::calc::container::CALC_MEM_KIB_ENGINE_MAX;
+        cap.calc_image_max = u16::MAX as usize;
+        cap.call_data_size = u16::MAX as usize;
+        cap.value_size = u16::MAX as usize;
+        cap
+    }
+
+    fn probe_request<'a>(
+        src: &'a Path,
+        cap: &'a SpaceCap,
+        meta: &'a KernelMeta,
+        cache_root: Option<PathBuf>,
+        no_cache: bool,
+    ) -> KernelBuildRequest<'a> {
+        KernelBuildRequest {
+            name: "kernel",
+            source_path: src,
+            meta,
+            has_input: true,
+            cap,
+            strict: false,
+            cache_root,
+            no_cache,
+            rustc_pin: None,
+            versions: None,
+        }
+    }
+
+    #[test]
+    fn cache_gate_env_values_second_build_hits_and_flag_rebuilds_privately() {
+        // The env value set (the `--no-cache` twin): exactly the truthy
+        // spellings gate, everything else (incl. `0`/`false`/empty) does
+        // not — and an unset variable leaves the shared cache on.
+        let meta = KernelMeta {
+            profile: ProfileName::Rv64imc,
+            ..KernelMeta::default()
+        };
+        // SAFETY: this test is the process's only FITSHC_NO_CACHE mutator;
+        // each value is restored before the build faces below run.
+        unsafe {
+            std::env::remove_var("FITSHC_NO_CACHE");
+        }
+        assert!(!env_forces_no_cache(), "unset must keep the cache on");
+        for v in ["1", "true", "TRUE", "yes", "YES", " true "] {
+            // SAFETY: sole mutator (see above).
+            unsafe {
+                std::env::set_var("FITSHC_NO_CACHE", v);
+            }
+            assert!(
+                env_forces_no_cache(),
+                "truthy {v:?} must gate (value is trimmed)"
+            );
+        }
+        for v in ["0", "false", "", "True", "Yes", "on", "  "] {
+            // SAFETY: sole mutator (see above).
+            unsafe {
+                std::env::set_var("FITSHC_NO_CACHE", v);
+            }
+            assert!(!env_forces_no_cache(), "non-truthy {v:?} must not gate");
+        }
+        // SAFETY: sole mutator (see above) — cleared for the build faces.
+        unsafe {
+            std::env::remove_var("FITSHC_NO_CACHE");
+        }
+
+        // One real build trio over one cache root: cold miss publishes the
+        // entry, the second build hits it byte-identically, and the
+        // `--no-cache` flag rebuilds in a private throwaway tree (no hit,
+        // nothing published — the env gate rides the same branch).
+        let root = std::env::temp_dir().join(format!("fitshc-b1-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let src_dir = std::env::temp_dir().join(format!("fitshc-b1-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&src_dir);
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src = src_dir.join("kernel.rs");
+        std::fs::write(&src, CACHE_PROBE_KERNEL).unwrap();
+        let cap = probe_cap();
+
+        let first = probe_request(&src, &cap, &meta, Some(root.clone()), false)
+            .build()
+            .expect("cold kernel build runs");
+        assert!(!first.cache_hit, "cold build must miss");
+        assert!(first.build_dir_retained, "the entry is published");
+        let entry = root.join(format!("k-{}", first.cache_key));
+        assert!(entry.join("out").join("cache.key").is_file());
+        assert!(entry.join("out").join("deps.json").is_file());
+        assert!(entry.join("out").join("kernel.hcf1").is_file());
+        assert!(
+            root.join("target").is_dir(),
+            "shared target dir lives in the cache root"
+        );
+
+        let second = probe_request(&src, &cap, &meta, Some(root.clone()), false)
+            .build()
+            .expect("warm kernel build runs");
+        assert!(
+            second.cache_hit,
+            "the second build must hit the shared entry"
+        );
+        assert_eq!(
+            second.elf_sha256, first.elf_sha256,
+            "hit returns the stored image"
+        );
+        assert_eq!(second.cache_key, first.cache_key);
+        assert_eq!(
+            second.build_dir, entry,
+            "the hit resolves to the shared entry"
+        );
+
+        let flagged = probe_request(&src, &cap, &meta, Some(root.clone()), true)
+            .build()
+            .expect("no-cache build runs");
+        assert!(
+            !flagged.cache_hit,
+            "--no-cache must not read the shared entry"
+        );
+        assert!(
+            !flagged.build_dir_retained,
+            "--no-cache keeps a private throwaway tree"
+        );
+        assert_ne!(
+            flagged.build_dir, entry,
+            "the private build never resolves to the shared entry"
+        );
+        assert!(
+            flagged.build_dir.starts_with(std::env::temp_dir()),
+            "the throwaway tree lives under the system temp dir"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&src_dir);
     }
 }

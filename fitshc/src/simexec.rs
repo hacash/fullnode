@@ -60,10 +60,13 @@ impl SimExec {
             }
             _ => SimChain::new().map_err(|e| format!("sim chain: {e}"))?,
         };
-        Ok(SimExec {
+        let mut exec = SimExec {
             chain,
             debug_logs: false,
-        })
+        };
+        exec.chain
+            .set_next_timestamp(crate::plan::DEFAULT_BASE_TIMESTAMP);
+        Ok(exec)
     }
 
     /// PLAN T2 (BUILD-TEST-PLAN §10.4): like [`Self::from_state_json`], but
@@ -86,10 +89,74 @@ impl SimExec {
             }
             _ => SimChain::new().map_err(|e| format!("sim chain: {e}"))?,
         };
-        Ok(SimExec {
+        let mut exec = SimExec {
             chain,
             debug_logs: false,
-        })
+        };
+        // W1: fitshc test/call stamp from DEFAULT_BASE_TIMESTAMP, not the
+        // simcore origin — one counter for prelude + root after seeding.
+        exec.chain
+            .set_next_timestamp(crate::plan::DEFAULT_BASE_TIMESTAMP);
+        Ok(exec)
+    }
+}
+
+impl SimExec {
+    /// V9: services handle without reaching through `.chain`.
+    pub fn services(&self) -> std::sync::Arc<dyn base::ExecutionServices> {
+        self.chain.services()
+    }
+
+    /// V7/V9: assign a harness VM with an explicit diag level.
+    pub fn assign_vm(&self, height: u64, diag: base::VmDiagLevel) -> Option<Box<dyn base::Vm>> {
+        self.chain.assign_vm_with_diag(height, diag)
+    }
+
+    /// V9: frozen read view over settled disk.
+    pub fn read_view(&self) -> base::StateChunkRef {
+        self.chain.read_view()
+    }
+
+    /// V9: contract storage object lookup.
+    pub fn contract_sto(
+        &self,
+        address: &vm::ContractAddress,
+    ) -> sys::Ret<Option<vm::contract::ContractSto>> {
+        self.chain.contract_sto(address)
+    }
+
+    /// V9 / W1: next transaction timestamp (allocating).
+    pub fn alloc_timestamp(&mut self) -> u64 {
+        self.chain.alloc_timestamp()
+    }
+
+    /// W1: seed the shared timestamp counter.
+    pub fn set_next_timestamp(&mut self, ts: u64) {
+        self.chain.set_next_timestamp(ts);
+    }
+
+    /// V9: current height (also on [`crate::runner::ExecChain`]).
+    pub fn height(&self) -> u64 {
+        self.chain.height()
+    }
+
+    /// V9: account balance read.
+    pub fn balance(&self, addr: &Address) -> sys::Ret<Option<field::Balance>> {
+        self.chain.balance(addr)
+    }
+
+    /// V9: contract KV read (active / absent / recoverable).
+    pub fn get_contract_kv(
+        &self,
+        contract: &Address,
+        key: &Value,
+    ) -> sys::Ret<simcore::sim::simchain::ContractKvRead> {
+        self.chain.get_contract_kv(contract, key)
+    }
+
+    /// V9: raw settled-disk get.
+    pub fn state_get(&self, key: &[u8]) -> sys::Ret<Option<Vec<u8>>> {
+        self.chain.state_get(key)
     }
 }
 
@@ -138,8 +205,28 @@ pub fn normalize_error_text(text: &str) -> String {
 }
 
 fn convert_receipt(r: &SimReceipt, changes: Vec<ChangeRecord>, debug_logs: bool) -> Receipt {
+    // W2: classify revert from ExitObservation when present. Match the
+    // historic string law: outermost require/throw/abort/assert (and
+    // ExitKind::Revert) count; nested carriers (Fault without those
+    // prefixes after normalize) do not. Fall back to normalized text when
+    // obs is absent (precheck / Off).
     let error = r.error.as_deref().map(normalize_error_text);
-    let reverted = error.as_deref().map(is_exec_revert).unwrap_or(false);
+    let reverted = if let Some(obs) = r.exit_obs.as_ref() {
+        match obs.kind {
+            vm::diag::ExitKind::Revert => true,
+            vm::diag::ExitKind::Abort => false,
+            vm::diag::ExitKind::Fault => {
+                // Outermost trap that would normalize to require/throw text.
+                // Nested ActCallError(95) carriers keep Fault + trap but the
+                // displayed error still carries the ActCallError prefix —
+                // keep those non-revert to preserve lock lines.
+                let text = error.as_deref().unwrap_or("");
+                is_exec_revert(text)
+            }
+        }
+    } else {
+        error.as_deref().map(is_exec_revert).unwrap_or(false)
+    };
     Receipt {
         tx_hash: r.tx_hash,
         ok: r.success,
@@ -521,6 +608,10 @@ impl ExecChain for SimExec {
         self.chain.height()
     }
 
+    fn alloc_timestamp(&mut self) -> u64 {
+        self.chain.alloc_timestamp()
+    }
+
     fn execute_tx(&mut self, tx: protocol::tx_std::StdTransaction) -> Receipt {
         // BUILD-TEST-PLAN T7 (§10.9): the ChangeRecords come from the
         // receipt's write set (each write carrying its `before` value) —
@@ -612,6 +703,27 @@ mod simexec_tests {
         // A contract `throw` is an execution revert (ThrowAbort carrier is
         // stripped by normalize_error_text first).
         assert!(is_exec_revert("VM return failed: 42u64"));
+    }
+
+    /// W1 probe: prelude k stamps + root-first after fork reset align to
+    /// `DEFAULT_BASE_TIMESTAMP` absolute sequence.
+    #[test]
+    fn w1_timestamp_sequence_prelude_then_root_fork_reset() {
+        use crate::plan::DEFAULT_BASE_TIMESTAMP;
+        let mut exec = SimExec::from_state_json(None, &Default::default()).unwrap();
+        // from_state_json seeds DEFAULT_BASE_TIMESTAMP.
+        assert_eq!(exec.chain.next_timestamp(), DEFAULT_BASE_TIMESTAMP);
+        let t0 = exec.alloc_timestamp();
+        let t1 = exec.alloc_timestamp();
+        assert_eq!(
+            [t0, t1],
+            [DEFAULT_BASE_TIMESTAMP, DEFAULT_BASE_TIMESTAMP + 1]
+        );
+        // Root fork resets to the pinned base (same absolute start as today).
+        let mut fork = exec.fork();
+        fork.set_next_timestamp(DEFAULT_BASE_TIMESTAMP);
+        let root_first = fork.alloc_timestamp();
+        assert_eq!(root_first, DEFAULT_BASE_TIMESTAMP);
     }
 
     #[test]
@@ -1299,5 +1411,42 @@ contract SimStore {
             changes_from_writes(&del_writes).as_slice(),
             [ChangeRecord::Storage { .. }]
         ));
+    }
+}
+
+#[cfg(test)]
+mod w1_sequence_tests {
+    use super::*;
+
+    /// W1 sibling of the probe in `simexec_tests`: within ONE root fork the
+    /// counter keeps climbing (prelude stamps flow into the root's txs with
+    /// no repeat), and every fresh fork resets to the pinned base (roots
+    /// stay independent of the prelude's stamp count).
+    #[test]
+    fn w1_sequence_continues_within_a_fork_and_resets_per_fork() {
+        use crate::plan::DEFAULT_BASE_TIMESTAMP;
+        let mut exec = SimExec::from_state_json(None, &Default::default()).unwrap();
+        let mut fork = exec.fork();
+        fork.set_next_timestamp(DEFAULT_BASE_TIMESTAMP);
+        let stamps: Vec<u64> = (0..4).map(|_| fork.alloc_timestamp()).collect();
+        assert_eq!(
+            stamps,
+            vec![
+                DEFAULT_BASE_TIMESTAMP,
+                DEFAULT_BASE_TIMESTAMP + 1,
+                DEFAULT_BASE_TIMESTAMP + 2,
+                DEFAULT_BASE_TIMESTAMP + 3,
+            ],
+            "allocs within one fork climb with no repeat"
+        );
+        // A fresh fork (the next root) re-anchors at the base regardless of
+        // how many stamps the previous root consumed.
+        let mut fork2 = exec.fork();
+        fork2.set_next_timestamp(DEFAULT_BASE_TIMESTAMP);
+        assert_eq!(
+            fork2.alloc_timestamp(),
+            DEFAULT_BASE_TIMESTAMP,
+            "each root fork restarts the sequence at the pinned base"
+        );
     }
 }

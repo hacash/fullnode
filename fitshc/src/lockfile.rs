@@ -38,6 +38,13 @@
 //! - non-transaction steps (advance / balance / storage) carry no `gas`
 //!   and no `log` lines
 
+/// Lock parse mode (T16): Strict = test compare; Tolerant = gas_report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Strict,
+    Tolerant,
+}
+
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
@@ -205,24 +212,63 @@ impl LockFile {
     }
 
     pub fn parse(text: &str) -> Result<LockFile, String> {
+        Self::parse_with(text, Mode::Strict)
+    }
+
+    /// T16: one parser, two modes. Strict = test compare (v1/v2 magic, full
+    /// header required, unknown header chunks error). Tolerant = gas_report
+    /// (any `vN` magic, unknown header chunks skipped, headerless ok).
+    pub fn parse_with(text: &str, mode: Mode) -> Result<LockFile, String> {
         let all: Vec<&str> = text.lines().collect();
         let mut idx = 0usize;
         let first = all.get(idx).copied().unwrap_or("");
         idx += 1;
-        // FIX WP4: v1 stays readable (read-only compatibility), v2 is the
-        // written format; anything else (v0/v3/garbage) is rejected loudly.
         let magic = first.trim_end();
-        if magic != MAGIC && magic != MAGIC_V1 {
-            return Err(format!(
-                "lock file: first line must be '{MAGIC}' (read-only v1 accepted as '{MAGIC_V1}'), got '{first}'"
-            ));
+        match mode {
+            Mode::Strict => {
+                // FIX WP4: v1 stays readable (read-only compatibility), v2 is
+                // the written format; anything else is rejected loudly.
+                if magic != MAGIC && magic != MAGIC_V1 {
+                    return Err(format!(
+                        "lock file: first line must be '{MAGIC}' (read-only v1 accepted as '{MAGIC_V1}'), got '{first}'"
+                    ));
+                }
+            }
+            Mode::Tolerant => {
+                let ver = magic
+                    .strip_prefix("# fitshc test lock v")
+                    .ok_or_else(|| format!("not a fitshc lock file: first line is '{magic}'"))?;
+                if ver.is_empty() || !ver.chars().all(|c| c.is_ascii_digit()) {
+                    return Err(format!(
+                        "not a fitshc lock file: unrecognized magic version '{magic}'"
+                    ));
+                }
+            }
         }
-        let header_line = all.get(idx).copied().unwrap_or("");
-        idx += 1;
-        let mut header = parse_header(header_line)?;
+        let mut header = match mode {
+            Mode::Strict => {
+                let header_line = all.get(idx).copied().unwrap_or("");
+                idx += 1;
+                parse_header(header_line)?
+            }
+            Mode::Tolerant => {
+                // Header is optional; a bare `# fitshc …` line is parsed
+                // tolerantly (unknown chunks skipped). Anything else before
+                // the first `[entry]` is ignored except orphan `gas` lines.
+                if let Some(line) = all.get(idx).copied() {
+                    if line.starts_with("# fitshc ") {
+                        idx += 1;
+                        parse_header_tolerant(line)
+                    } else {
+                        default_tolerant_header()
+                    }
+                } else {
+                    default_tolerant_header()
+                }
+            }
+        };
         // C9 wire-B (plan task 10): `# burn ...` lines ride under the header
-        // (provenance only). Older locks have none; any other content before
-        // the first entry keeps the directed error below.
+        // (provenance only). Older locks have none.
         while let Some(line) = all.get(idx) {
             if line.starts_with("# burn ") {
                 header.burn.push((*line).to_string());
@@ -241,15 +287,30 @@ impl LockFile {
                 if let Some(entry) = current.take() {
                     entries.push(entry);
                 }
-                if entries.iter().any(|e| e.id == id) || id.is_empty() {
+                if id.is_empty() {
+                    return Err(format!("lock file: duplicate or empty entry id '{id}'"));
+                }
+                if mode == Mode::Strict && entries.iter().any(|e| e.id == id) {
                     return Err(format!("lock file: duplicate or empty entry id '{id}'"));
                 }
                 current = Some(LockEntry::new(id.to_string()));
-            } else {
-                let entry = current
-                    .as_mut()
-                    .ok_or_else(|| format!("lock file: content before first [entry]: '{line}'"))?;
-                entry.lines.push(line.to_string());
+            } else if current.is_none() {
+                match mode {
+                    Mode::Strict => {
+                        return Err(format!("lock file: content before first [entry]: '{line}'"));
+                    }
+                    Mode::Tolerant => {
+                        // gas_report: orphan gas before an entry is an error;
+                        // every other preamble line (comments, junk) is skipped.
+                        if line.starts_with("gas ") {
+                            return Err(format!(
+                                "lock file: gas line before first [entry]: '{line}'"
+                            ));
+                        }
+                    }
+                }
+            } else if let Some(entry) = current.as_mut() {
+                entry.lines.push((*line).to_string());
             }
         }
         if let Some(entry) = current.take() {
@@ -260,6 +321,25 @@ impl LockFile {
 }
 
 fn parse_header(line: &str) -> Result<LockHeader, String> {
+    parse_header_ex(line, Mode::Strict)
+}
+
+fn default_tolerant_header() -> LockHeader {
+    LockHeader {
+        fitshc_version: String::new(),
+        params_hash: String::new(),
+        height: 0,
+        kernels: Vec::new(),
+        guard_level: vm::lang::syntax::GuardLevel::L2,
+        burn: Vec::new(),
+    }
+}
+
+fn parse_header_tolerant(line: &str) -> LockHeader {
+    parse_header_ex(line, Mode::Tolerant).unwrap_or_else(|_| default_tolerant_header())
+}
+
+fn parse_header_ex(line: &str, mode: Mode) -> Result<LockHeader, String> {
     let rest = line
         .strip_prefix("# fitshc ")
         .ok_or_else(|| format!("lock file: header must start with '# fitshc ', got '{line}'"))?;
@@ -279,11 +359,13 @@ fn parse_header(line: &str) -> Result<LockHeader, String> {
         if let Some(v) = chunk.strip_prefix("params mainnet ") {
             params_hash = v.trim().to_string();
         } else if let Some(v) = chunk.strip_prefix("height ") {
-            height = Some(
-                v.trim()
-                    .parse::<u64>()
-                    .map_err(|_| format!("lock file: header height '{v}' is not an integer"))?,
-            );
+            match v.trim().parse::<u64>() {
+                Ok(n) => height = Some(n),
+                Err(_) if mode == Mode::Tolerant => {}
+                Err(_) => {
+                    return Err(format!("lock file: header height '{v}' is not an integer"));
+                }
+            }
         } else if let Some(v) = chunk
             .strip_prefix("kernels ")
             .or_else(|| (chunk == "kernels").then_some(""))
@@ -294,32 +376,51 @@ fn parse_header(line: &str) -> Result<LockHeader, String> {
                 .filter(|s| !s.is_empty())
                 .collect();
         } else if let Some(v) = chunk.strip_prefix("guard ") {
-            guard_level = vm::lang::syntax::GuardLevel::parse(v)
-                .ok_or_else(|| format!("lock file: header guard level '{v}' is not 0-3/L0-L3"))?;
+            match vm::lang::syntax::GuardLevel::parse(v) {
+                Some(l) => guard_level = l,
+                None if mode == Mode::Tolerant => {}
+                None => {
+                    return Err(format!(
+                        "lock file: header guard level '{v}' is not 0-3/L0-L3"
+                    ));
+                }
+            }
         } else if height.is_none() && params_hash.is_empty() && fitshc_version.is_empty() {
             // The version is the first bare chunk.
             fitshc_version = chunk.to_string();
         } else if fitshc_version.is_empty() {
             fitshc_version = chunk.to_string();
-        } else {
+        } else if mode == Mode::Strict {
             return Err(format!("lock file: unknown header chunk '{chunk}'"));
         }
+        // Tolerant: unknown chunks are skipped (gas_report law).
     }
-    if fitshc_version.is_empty() {
-        return Err("lock file: header missing the fitshc version".to_string());
+    if mode == Mode::Strict {
+        if fitshc_version.is_empty() {
+            return Err("lock file: header missing the fitshc version".to_string());
+        }
+        if params_hash.is_empty() {
+            return Err("lock file: header missing 'params mainnet <hash>'".to_string());
+        }
+        let height = height.ok_or_else(|| "lock file: header missing 'height <N>'".to_string())?;
+        Ok(LockHeader {
+            fitshc_version,
+            params_hash,
+            height,
+            kernels,
+            guard_level,
+            burn: Vec::new(),
+        })
+    } else {
+        Ok(LockHeader {
+            fitshc_version,
+            params_hash,
+            height: height.unwrap_or(0),
+            kernels,
+            guard_level,
+            burn: Vec::new(),
+        })
     }
-    if params_hash.is_empty() {
-        return Err("lock file: header missing 'params mainnet <hash>'".to_string());
-    }
-    let height = height.ok_or_else(|| "lock file: header missing 'height <N>'".to_string())?;
-    Ok(LockHeader {
-        fitshc_version,
-        params_hash,
-        height,
-        kernels,
-        guard_level,
-        burn: Vec::new(),
-    })
 }
 
 /// Split `<section>::<test>` / `<section>::<test>#3` into base and step index.
@@ -342,12 +443,39 @@ fn split_id(id: &str) -> (String, Option<u32>) {
 /// shows the version like before) — a fitshc upgrade alone must not stale
 /// every lock. `params_hash`, `height` and `kernels` still compare.
 pub fn compare(current: &LockFile, locked: &LockFile, reject_new: bool) -> Vec<String> {
+    compare_ex(current, locked, reject_new, false)
+}
+
+/// Like [`compare`], with optional height skip (T15 `--ignore-lock-height`).
+pub fn compare_ex(
+    current: &LockFile,
+    locked: &LockFile,
+    reject_new: bool,
+    ignore_height: bool,
+) -> Vec<String> {
     let mut problems = Vec::new();
     // (C9 wire-B: `header.burn` deliberately does not compare — the burn
     // records are provenance; the entries pin the behavior.)
+    let height_same = ignore_height || current.header.height == locked.header.height;
     let header_same = current.header.params_hash == locked.header.params_hash
-        && current.header.height == locked.header.height
+        && height_same
         && current.header.kernels == locked.header.kernels;
+    if ignore_height && current.header.height != locked.header.height {
+        problems.push(format!(
+            "note: lock header height differs (was {}, now {}) — ignored by --ignore-lock-height",
+            locked.header.height, current.header.height
+        ));
+        // notes are not failures — strip later? Plan: surface them in the
+        // report. Keep as
+        // non-failing by using a prefix that callers filter, OR push to a
+        // separate channel. Simpler: print note via eprintln and don't
+        // push to problems.
+        problems.pop();
+        eprintln!(
+            "note: lock header height differs (was {}, now {}) — ignored by --ignore-lock-height",
+            locked.header.height, current.header.height
+        );
+    }
     if !header_same {
         problems.push(format!(
             "lock header changed:\n  was: {}\n  now: {}",

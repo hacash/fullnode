@@ -73,12 +73,58 @@ pub fn prepare_call(
     blobs: &[Vec<u8>],
     cli: &testrt_front::RunOverrides,
 ) -> Result<CallRun, String> {
+    prepare_call_ex(
+        entry,
+        state_text,
+        func,
+        args,
+        extra_deploys,
+        gas_max,
+        unbounded,
+        messages,
+        blobs,
+        cli,
+        None,
+        false,
+        None,
+        testrt_front::CallRunPolicy::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_call_ex(
+    entry: &Path,
+    state_text: &str,
+    func: &str,
+    args: &str,
+    extra_deploys: &[(String, PathBuf)],
+    gas_max: Option<u8>,
+    unbounded: bool,
+    messages: &[Vec<u8>],
+    blobs: &[Vec<u8>],
+    cli: &testrt_front::RunOverrides,
+    entry_code: Option<PathBuf>,
+    verbose: bool,
+    by_override: Option<String>,
+    policy: testrt_front::CallRunPolicy,
+) -> Result<CallRun, String> {
     let file = entry.display().to_string();
 
     // BTP T6: the shared frontend plans the whole prelude (one parser, one
     // planner, one executor — release artifacts, Release overlay, no assert
     // lines).
-    let prelude = testrt_front::prepare_call_prelude(entry, state_text, extra_deploys, cli)?;
+    let mut prelude = testrt_front::prepare_call_prelude_ex(
+        entry,
+        state_text,
+        extra_deploys,
+        cli,
+        entry_code,
+        verbose,
+        policy,
+    )?;
+    if let Some(by) = by_override {
+        prelude.by = by;
+    }
 
     // Driver target: the entry file's own contract when one of the deploys
     // carries its name (the classic `fitshc call c.fitsh func` shape), else
@@ -276,13 +322,11 @@ mod imp2_call_override_tests {
         let mut exec =
             crate::simexec::SimExec::from_state_json(Some(state_text), &prepared.state_names)
                 .expect("simexec");
-        let mut ts = crate::plan::DEFAULT_BASE_TIMESTAMP;
         testrt_front::execute_prelude(
             &mut exec,
             &prepared.steps,
             &prepared.names,
             &prepared.fee,
-            &mut ts,
             false,
         )
         .expect("execute_prelude");
@@ -299,7 +343,7 @@ mod imp2_call_override_tests {
             &[],
             prepared.codes.clone(),
             prepared.addrlist.clone(),
-            crate::plan::DEFAULT_BASE_TIMESTAMP + 100,
+            exec.alloc_timestamp(),
         )
         .expect("build_call_tx");
         let receipt = crate::runner::ExecChain::execute_tx(&mut exec, tx);

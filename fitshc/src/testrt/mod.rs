@@ -96,6 +96,7 @@
 //! disk through a frozen read root plus a write overlay (BUILD-TEST-PLAN
 //! T7: no full-disk copy, no disk write) — no transaction, no segment.
 
+mod argv_abi;
 mod backend;
 #[cfg(test)]
 mod characterization_exit_receipts;
@@ -132,13 +133,14 @@ use crate::txbuild::{self, Names};
 
 // Public surface — the paths the pre-split file exposed stay identical
 // (`bin/fitshc.rs`, `testrt_front.rs` and the docs link through here).
+pub use argv_abi::unpack_argv;
 pub(crate) use backend::compile_fitsh_tests_cached;
 pub use backend::{
     FileReport, RootReport, TestRtOptions, name_or_addr_merged, render_receipt_call_path,
     run_test_file,
 };
-pub use dispatch::{receipt_value, unpack_argv};
-pub use fault::{FaultLayer, GuardConfig, StubTx, ViewLayer};
+pub use dispatch::receipt_value;
+pub use fault::{FaultLayer, GuardConfig, SandboxTx, ViewLayer};
 pub(crate) use hooks::HOOK_NAMES;
 
 // Module glue: the struct's field types from the submodules (the `tests`
@@ -219,17 +221,18 @@ pub struct TestRtHost<'a> {
     services: Arc<dyn ExecutionServices>,
     vm: Option<Box<dyn Vm>>,
     env: Env,
-    tx_stub: StubTx,
+    tx_stub: SandboxTx,
     exec_from: ExecFrom,
     layer: FaultLayer,
     tex: TexLedger,
     names: &'a Names,
     section: &'a PreparedSection,
-    /// The deploy-nonce counter stream (BTP T3, the one address law):
-    /// seeded from the prepared section's post-prelude state for EVERY root
-    /// (fork isolation), consumed in execution order — a root's
-    /// `test.deploy` addresses are identical whether the root runs alone or
-    /// in a full pass.
+    /// V11: **sole** deploy-address seed (BTP T3 / the one address law).
+    /// Seeded from the prepared section's post-prelude counters for EVERY
+    /// root (fork isolation); chain-side account nonces only sequence
+    /// transactions — they never mint deploy addresses. Consumed in
+    /// execution order so a root's `test.deploy` addresses are identical
+    /// alone or in a full pass.
     deploy_nonces: DeployCounters,
     /// Contracts deployed at runtime earlier in this root (successful
     /// `test.deploy` or `.code` loads), name → address. Participates at rung 1
@@ -248,7 +251,6 @@ pub struct TestRtHost<'a> {
     mods: Modifiers,
     default_by: String,
     fee: Amount,
-    timestamp: u64,
     guards: GuardConfig,
     dispatch_count: u64,
     gas_left: i64,

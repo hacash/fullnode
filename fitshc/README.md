@@ -7,9 +7,16 @@ them into the contract. The compiler applies no chain capacity checks —
 whether the bytes fit a given chain is that chain's own deploy-time
 validation.
 
+New to fitshc? Start with the step-by-step beginner guide in
+[`TUTORIAL.md`](TUTORIAL.md) (this README is the flag/edge-case reference).
+
 ```bash
 cargo build --release -p fitshc        # binary: target/release/fitshc
 ```
+
+The binary is `target/release/fitshc` — run it by that path, or put it on
+PATH once (`cargo install --path fitshc`, or a shell alias); every snippet
+below uses the bare `fitshc`.
 
 Toolchain prerequisites (one time):
 
@@ -21,6 +28,29 @@ rustup component add rust-src                    # rv64im / rv64imb (+ --strict)
 The `rv64im`/`rv64imb` recipes rebuild `core`/`compiler_builtins`
 (`-Zbuild-std`), which needs `RUSTC_BOOTSTRAP=1`; the CLI sets it for the
 cargo invocation, so plain **stable** works (a nightly toolchain also works).
+
+## Developer loop
+
+Product boundary: fitshc stops at **unsigned** transaction packages and local
+simulation. Signing and broadcast are external.
+
+```bash
+fitshc init demo                   # scaffold (or --kind lockscript)
+cd demo
+fitshc build                       # → target/release/<unit>.*
+fitshc call --code target/release/App.code ping   # local call on the artifact
+fitshc test                        # default debug; use --release before deploy
+fitshc test --release              # lock: <.release.lock>; same flavor as build/deploy
+# optional: fitshc burn App.fitsh --unit App@prod
+fitshc check --unit App            # capacity / fee notes
+fitshc deploy --unit App --by <addr>   # writes .tx (UNSIGNED)
+# fitshc update --unit App --old <old.code> --by <addr> --to <contract>
+# fitshc unlock --unit Mini --leaf accept --by <account> [--simulate]
+```
+
+Amounts in CLI / `fitsh.toml` accept both `1hac` / `1h248` and legacy `1:248`.
+`gas` prints buckets for one call; `gas-report` aggregates lock files; `--gas-max`
+sets the call/test budget.
 
 ## One-line contract kernels
 
@@ -57,7 +87,7 @@ fitshc build contract.fitsh
 
 Artifacts land under `<target>/<flavor>/<unit>.*` (default target root:
 `<fitsh.toml dir>/target`; flavor: `release` for `build`/`verify`,
-`debug` for `test`): `<unit>.code`, `<unit>.contractmap.json` (function →
+`debug` for `test` (use `--release` to match deploy bytes)): `<unit>.code`, `<unit>.contractmap.json` (function →
 source map, a debugging aid), `<unit>.build.json` (source manifest with
 SHA-256s, toolchain and flag record), and for lockscript units
 `<unit>.lockscript` + `<unit>.lockscript.json` + `<address>.lockscript.json`.
@@ -169,11 +199,13 @@ sources win over prebuilt artifacts:
 5. `<name>.hcf1` — pre-packed container (decoded + format-verified)
 6. `<name>.elf` — pre-compiled ELF (packed with `--in/--out/--profile/--mem`)
 
-With `--use-cache` (`build`/`verify`) the prebuilt artifacts come first —
+With `--prefer-artifacts` (`build`/`verify`; alias `--use-cache`) the prebuilt artifacts come first —
 `--calc` → `<name>.hcf1` → `<name>.elf` → fitsh body → `<name>.rs` →
 `calc/<name>.rs` — for CI / rustc-less environments where the containers
 are the deliverable (a unit with only sources still compiles them). When
 nothing matches, the error lists every candidate path searched, in order.
+
+Rust kernel builds reuse a shared cache under `$FITSHC_CACHE` (else `$XDG_CACHE_HOME/fitshc` or `~/.cache/fitshc`). Identical inputs skip cargo; `--no-cache` / `FITSHC_NO_CACHE=1` force a private throwaway build. `--prefer-artifacts` only changes resolution priority of existing `.hcf1`/`.elf` files — it is not the build cache.
 
 ## Function bodies in `.fi` files (multi-file contracts)
 
@@ -275,7 +307,7 @@ the name. `[const]` overlays source consts (address or integer).
 Overlay scalars and map entries replace the base; list values (`entries`,
 `[test] files`) append unique items. CLI flags still win over both files.
 
-## Amount literals (`Nhac` / `h<N>`)
+## Amount literals (`Nhac` / `h<N>`) — three domains
 
 An amount literal is a decimal mantissa carrying a lowercase unit suffix
 or an exponent face. Unit spellings: `hac`/`mei` = exponent 248 (whole
@@ -288,6 +320,14 @@ allowed between digits, leading zeros fine), and nothing identifier-
 shaped may follow the unit or the exponent — `100HAC`, `1hacu8`,
 `1hac_x`, `1h240u8` are not amount literals (they answer the historical
 plain-number scan error).
+
+**Three read domains** (T9 — read wide / write narrow on locks):
+
+| Domain | Accepts | Writes / compiles |
+|--------|---------|-------------------|
+| FitSH source | `100hac` / `100h248` / `1zhu` (and mei/shuo/ai/miao); **not** `100:248` | Amount bytes (`field::Amount` encoding) |
+| `state.json` balances / assets | both `100hac` and legacy `100:248` (plus mei decimals / plain integers) via `parse_amount_lit` | stored as the authored string; chain load parses either form |
+| Lock setting / change lines | both forms accepted when parsing amount text | bless / runtime **always** emit fin `N:U` (`to_fin_string`) — no lock drift |
 
 The literal IS a bytes literal: it compiles to the canonical
 `field::Amount` encoding — the same shape `unit_to_hac(unit, value)`
@@ -302,9 +342,10 @@ integer conversion. Directed compile errors:
 - a mantissa beyond Amount's representable range (a >127-byte mantissa) —
   directed error.
 
-The tight `value:unit` spelling (`100:248`) is retired: decimal digits
-followed by a hugging colon and more digits answer a directed compile
-error that names the new spellings (`100hac`, `100h248`).
+The tight `value:unit` spelling (`100:248`) is **retired in source only**:
+decimal digits followed by a hugging colon and more digits answer a
+directed compile error that names the new spellings (`100hac`,
+`100h248`). `state.json` and lock-side amount text still accept it.
 
 In the test runtime the amount slots (`test.set_hac` / `test.set_asset` /
 `test.fee` / `test.attach_transfer*`) take the literal's Amount bytes
@@ -342,7 +383,7 @@ fitshc build --all
 fitshc deploy --unit App --by 1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9
 fitshc unlock --unit MultiAddrCtrl --leaf single_a --by 1MzNY1oA3kfgYi75zquj3SRUPYztzXHzK9
 #   ... [--address addr] [--sign addr] [--witness <fitsh values>]
-#   ... [--hac to=addr,amount=1:248] [--sat to=addr,amount=N]
+#   ... [--hac to=addr,amount=1hac] [--sat to=addr,amount=N]
 #   ... [--asset to=addr,serial=N,amount=N] [--diamond to=addr,names=AAAAAA+BBBBBB]
 # lockscript files emit <unit>.lockscript.json (last principal / --unit)
 
@@ -355,9 +396,16 @@ fitshc call contract.fitsh transfer --args 'bob, 100hac'
 fitshc gas contract.fitsh transfer --args 'bob, 100hac'
 #   ... [--state s.json] [--deploy Name=path] [--gas-max 0..=99] [--unbounded]
 #   ... [--message 0x..] [--blob 0x..]
+#   ... [--code <unit>.code] [--prefer-artifact]
 
 # read-only gas-bucket aggregation over test lock files (never runs a test)
 fitshc gas-report locks/ --segments
+
+# preflight size / fee / nonce notes for a built .code (never queries chain
+#   accounts); advisory only — it always exits 0, so a line like
+#   "protocol cost source: missing" still means `deploy` would fail at the
+#   fee quote until [deploy] protocol_cost (or [node] api) is configured
+fitshc check --unit App
 
 # pack an already-linked ELF into a verified container
 fitshc pack kernel.elf --profile rv64im --in 1024 --out 1024 --mem auto -o kernel.hcf1
@@ -435,7 +483,10 @@ Flags:
 | `--calc name=path` | explicit kernel override (repeatable; `build`/`verify`) |
 | `--body name=path` | explicit function-body file override (repeatable; `build`/`verify`) |
 | `--header-check` | enable the whole header/call-check feature (`build`/`verify`, default off): the cross-contract header checks and the own-function / parent / library name & shape checks; a wrong-name call otherwise fails at runtime with `CallNotExternal` |
-| `--use-cache` | prefer prebuilt `.hcf1`/`.elf` over the sources and the fitsh body (`build`/`verify`) |
+| `--ignore-lock-height` | (`test`) skip lock header height when comparing |
+| `--prefer-artifacts` | prefer prebuilt `.hcf1`/`.elf` over the sources and the fitsh body (`build`/`verify`); alias `--use-cache` |
+| `--prefer-artifact` | (singular; `call`/`gas` only) if `target/release/<unit>.code` is newer than the source, run that artifact without recompiling — a different mechanism from `--prefer-artifacts`, which reorders kernel resolution for `build`/`verify` |
+| `--no-cache` | disable the shared kernel build cache (`build`/`image`/`run`/`burn`); also `FITSHC_NO_CACHE=1` |
 | `--strict` | rebuild core/compiler_builtins (drops the prebuilt `+A` caveat) |
 | `--in N` / `--out N` | IO sizes for bare `.elf` packing (default 1024/1024) |
 | `--profile P` | `rv64im` (default), `rv64imb`, `rv64imc`, or `rv64imcb` |
@@ -443,7 +494,7 @@ Flags:
 | `--hash` | rejected outright — hash ecalls are not admitted in v1 |
 | `--assert-as-require-line` / `--no-assert-as-require-line` | rewrite failing `assert` expressions into failing `require` lines (receipt carries the source line); implied by `--debug` unless overridden |
 | `--require-as-assert` / `--no-require-as-assert` | the inverse rewrite; mutually exclusive with `--assert-as-require-line` |
-| cache | kernel builds use a private temp directory and delete it; there is no shared cache |
+| cache | kernel builds reuse a shared cache, default on, rooted at `$FITSHC_CACHE` (else `$XDG_CACHE_HOME/fitshc` or `~/.cache/fitshc`); identical inputs skip cargo; `--no-cache` / `FITSHC_NO_CACHE=1` force a private throwaway build; `verify`/`burn` always bypass the cache |
 | `--target <dir>` | artifact root for `build`/`deploy`/`unlock`/`verify`/`image`/`pack`. Default `<fitsh.toml dir>/target` (or `[build] target`); artifacts at `<target>/<flavor>/<unit>.*` |
 | `--no-input` | `image` / `run`: the `.rs` kernel takes only `out` (zero-arg form; also auto-inferred from the signature) |
 | `--hex` | `image`: also print the container as `0x…` on stdout (the `= 0x` literal) |
@@ -505,39 +556,55 @@ never writes and exits 1 when the file needs formatting, 0 when clean.
 
 ## Caching & reproducibility
 
-There is no shared cache. Every kernel build runs in its own private temp
-directory — named after a key covering the kernel source, `// fitshc:`
-metadata, recipe, wrapper template, flags, rustc/cargo versions and the
-packing `SpaceCap` fields — and the directory is deleted before returning.
-Nothing is reused across builds and concurrent builds never share state.
-(The previous shared-cache machinery — a content-addressed cache root,
-atomic publish, hit validation — is retained in `rustbuild.rs` but is not
-wired up.) Transitive dependencies (`mod helpers;`, `include!`, …) cannot
-feed the key without building first; each build records them in
-`out/deps.json` (rustc dep-info: path + SHA-256 per file) as a diagnostic
-inside the private directory. The `sources` list of `<unit>.build.json`
-covers the entry, `.fi` bodies, includes, the `fitsh.toml`s and the kernel
-`.rs` files plus their textually scanned `mod` / `include!` / `#[path]`
-dependencies — a dependency assembled only by a macro (e.g.
-`include!(concat!("a", ".rs"))`) is invisible to that scan and is not
-listed; the dep-info in the private directory still sees it, but both the
-file and the diagnostic vanish with the build.
+Kernel builds reuse a shared cache, default on. The cache root is
+`$FITSHC_CACHE`, else `$XDG_CACHE_HOME/fitshc`, else `~/.cache/fitshc`;
+each entry `<root>/k-<key>/` is validated on reuse — key match, recorded
+transitive deps unchanged, container decodes and re-verifies under the
+live `SpaceCap` — so identical inputs skip cargo entirely. The key covers
+the kernel source, `// fitshc:` metadata, recipe, wrapper template, flags,
+rustc/cargo versions and the packing `SpaceCap` fields. On a miss the
+build runs in a private wrapper directory that is published atomically
+into the entry; shared builds keep their cargo `target/` under
+`<cache_root>/target/<recipe_id>/` so build-std `core` increments across
+runs. `--no-cache` / `FITSHC_NO_CACHE=1` keep a private throwaway tree
+instead (no read/write of the shared root); `verify` and `burn` always
+build that way — a verification never trusts a shared cache entry, and
+writing one would be equally wrong. Transitive dependencies (`mod
+helpers;`, `include!`, …) cannot feed the key without building first;
+every build records them in `out/deps.json` (rustc dep-info: path +
+SHA-256 per file) — retained with the cache entry on a shared build,
+deleted with the throwaway tree otherwise. The `sources` list of
+`<unit>.build.json` covers the entry, `.fi` bodies, includes, the
+`fitsh.toml`s and the kernel `.rs` files plus their textually scanned
+`mod` / `include!` / `#[path]` dependencies — a dependency assembled only
+by a macro (e.g. `include!(concat!("a", ".rs"))`) is invisible to that
+scan and is not listed; the dep-info behind `out/deps.json` still sees it.
 
 Builds are reproducible: output paths are remapped
 (`--remap-path-prefix …=/calc/src`), `debuginfo=0`, `opt-level=z`, `lto`,
 `codegen-units=1`, `panic=abort`; the same source, toolchain and flags
 yield identical container bytes and image IDs. Each build also writes
 `out/manifest.json` (toolchain versions, source/ELF hashes, effective
-`mem_kib`, region sizes, image ID) and `out/cache.key` inside its private
-directory; both vanish with it — the CLI writes nothing next to the
-contract beyond the `<unit>.*` artifacts listed above, so the build is
-fully described by `<unit>.build.json`.
+`mem_kib`, region sizes, image ID) and `out/cache.key` inside its build
+directory; on a shared-cache build both are retained with the cache entry,
+on a `--no-cache` build they vanish with the throwaway tree — the CLI
+writes nothing next to the contract beyond the `<unit>.*` artifacts listed
+above, so the build is fully described by `<unit>.build.json`.
 
 The generated linker script discards `.eh_frame`/`.eh_frame_hdr`: any
 panic or bounds-check path links `core::panicking`, and the *prebuilt*
 riscv64imac core (stable recipes) carries unwind tables that would
 otherwise land as an orphan section before `.text` and break the container
 layout.
+
+## Golden examples
+
+The [`fitshc-tests/tests/golden`
+pack](https://github.com/hacash/fullnodetest/tree/main/fitshc-tests/tests/golden)
+in the fullnodetest repo gathers real sources, `fitsh.toml` overlays,
+committed locks and CI entry points covering contracts, lockscripts and
+rv64 kernels. See [TUTORIAL.md §7](TUTORIAL.md#7-golden-examples-the-gold-standard)
+for a guided tour.
 
 ## Layering
 

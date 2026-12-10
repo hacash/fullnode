@@ -98,6 +98,10 @@ pub fn cmd_show(args: &[String]) -> Result<(), String> {
             "--tab" => indent_tab = true,
             "--indent" => {}
             "--map" => return Err("--map is a flag of `fitshc fn`; `show` uses `--as map`".into()),
+            // `--help` used to self-reference; generic message prefix pinned.
+            "--help" | "-h" => {
+                return Err("no per-command help for `show`; see `fitshc --help`".into());
+            }
             other if other.starts_with("--") => {
                 return Err(format!("unknown flag '{other}' for `show` (try --help)"));
             }

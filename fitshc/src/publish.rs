@@ -31,16 +31,11 @@
 //! directories behind; by design they are not cleaned up (the next commit
 //! uses a fresh pid+nanos name, so they never interfere).
 //!
-//! Cross-process concurrency (audit A1 IA-BUILD-13, status quo note, no locks
-//! introduced): when the same target dir is committed concurrently by two
-//! `fitshc build` runs from different sources there is no cross-process
-//! mutual exclusion — every file is last-writer-wins; under the extreme stack
-//! of four conditions (same dir + different sources + concurrent commit + one
-//! side failing back), A's journal rollback can push B's freshly published
-//! newer bytes back to the older bytes in A's backup. Concurrent runs with the
-//! same inputs have no such problem (identical bytes per file; verified with
-//! 6-way concurrency). Convention: never run builds from different sources
-//! against the same target dir concurrently.
+//! Cross-process concurrency (B8): `commit` takes a per-directory
+//! `.fitshc-lock` (create_new + pid). A live foreign pid fails with
+//! `target dir locked by another fitshc (pid=…)`; a dead pid is stolen with
+//! a warning. Same-input concurrent commits remain acceptable (identical
+//! bytes). No distributed lock.
 //!
 //! Why per-file backup + rename rollback (instead of swapping whole
 //! directories): `<target>/<flavor>/` is shared by all units under that root,
@@ -75,6 +70,55 @@ enum Op {
         name: String,
         backup: bool,
     },
+}
+
+struct TargetDirLock {
+    path: PathBuf,
+}
+
+impl TargetDirLock {
+    fn acquire(dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        let path = dir.join(".fitshc-lock");
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    write!(f, "{}", std::process::id())
+                        .map_err(|e| format!("write {}: {e}", path.display()))?;
+                    return Ok(Self { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let raw = fs::read_to_string(&path).unwrap_or_default();
+                    let pid: u32 = raw.trim().parse().unwrap_or(0);
+                    if pid != 0 && process_alive(pid) {
+                        return Err(format!("target dir locked by another fitshc (pid={pid})"));
+                    }
+                    eprintln!(
+                        "Warning: stealing stale .fitshc-lock in {} (pid={} not running)",
+                        dir.display(),
+                        pid
+                    );
+                    let _ = fs::remove_file(&path);
+                }
+                Err(e) => return Err(format!("create {}: {e}", path.display())),
+            }
+        }
+    }
+}
+
+impl Drop for TargetDirLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
 }
 
 /// A pending transaction of file writes across one or more target
@@ -170,6 +214,11 @@ impl Publish {
     }
 
     fn commit_inner(&mut self, txn_name: &str, ops: &mut Vec<Op>) -> Result<(), String> {
+        // B8: exclusive per target dir for the duration of commit.
+        let mut _locks = Vec::new();
+        for dir in &self.dirs {
+            _locks.push(TargetDirLock::acquire(dir)?);
+        }
         // Step 2: per target dir, create the txn dirs and write the new
         // files into `<txn>/new/`.
         for dir in &self.dirs {
@@ -419,5 +468,56 @@ mod tests {
             .expect("cleanup failure must not fail the commit");
         assert_eq!(d.read("a.txt").unwrap(), b"A");
         assert!(d.has_txn_dir());
+    }
+
+    /// B8: the commit-phase `.fitshc-lock` gate. A held lock (live pid)
+    /// blocks the second acquirer with a directed error naming the pid; a
+    /// stale lock (dead pid / unparsable content) is stolen with a warning;
+    /// dropping the guard removes the lock file.
+    #[test]
+    fn target_dir_lock_blocks_live_pid_and_steals_stale() {
+        let d = TempDir::new("lock-b8");
+        let lock_path = d.path().join(".fitshc-lock");
+
+        // Fresh acquire: the lock file is created carrying our pid.
+        let guard = match TargetDirLock::acquire(d.path()) {
+            Ok(g) => g,
+            Err(e) => panic!("fresh acquire must succeed: {e}"),
+        };
+        assert!(lock_path.is_file());
+        assert_eq!(
+            fs::read_to_string(&lock_path).unwrap(),
+            std::process::id().to_string(),
+            "the lock file records the holding pid"
+        );
+        // A second acquire in this process (our pid is alive) is refused.
+        let err = match TargetDirLock::acquire(d.path()) {
+            Err(e) => e,
+            Ok(_) => panic!("a held lock must refuse the second acquirer"),
+        };
+        assert!(
+            err.contains("locked by another fitshc")
+                && err.contains(&std::process::id().to_string()),
+            "{err}"
+        );
+        // Release: the lock file is gone, the next acquire succeeds.
+        drop(guard);
+        assert!(!lock_path.exists(), "drop removes the lock file");
+        let re = match TargetDirLock::acquire(d.path()) {
+            Ok(g) => g,
+            Err(e) => panic!("re-acquire after release must succeed: {e}"),
+        };
+        drop(re);
+
+        // Stale faces: a dead pid (u32 max — no such process) and an
+        // unparsable/empty file both steal with the warning, not refuse.
+        for stale in ["4294967295", "not-a-pid", ""] {
+            fs::write(&lock_path, stale).unwrap();
+            let stolen = match TargetDirLock::acquire(d.path()) {
+                Ok(g) => g,
+                Err(e) => panic!("a stale lock ({stale:?}) is stolen, not refused: {e}"),
+            };
+            drop(stolen);
+        }
     }
 }

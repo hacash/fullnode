@@ -41,8 +41,11 @@ pub(crate) struct CommonArgs {
     /// wrong-visibility call fails at runtime with the deterministic
     /// call-dispatch error instead).
     pub(crate) header_check: bool,
-    /// `--use-cache`: prebuilt `.hcf1`/`.elf` artifacts win over the sources.
-    pub(crate) use_cache: bool,
+    /// `--prefer-artifacts` (alias `--use-cache`): prebuilt `.hcf1`/`.elf`
+    /// artifacts win over the sources.
+    pub(crate) prefer_artifacts: bool,
+    /// `--no-cache` / `FITSHC_NO_CACHE=1`: skip the shared kernel build cache.
+    pub(crate) no_cache: bool,
     pub(crate) strict: bool,
     pub(crate) elf_defaults: ElfDefaults,
     pub(crate) target_dir: Option<PathBuf>,
@@ -86,6 +89,11 @@ pub(crate) struct CommonArgs {
     /// unmatched bindings; `build` keeps zero-hit legal (an `--all` pack
     /// shares one chain across units).
     pub(crate) require_burn: bool,
+    /// `-h` / `--help` seen on a subcommand with a dedicated help page
+    /// (`build` / `verify`): the caller prints its usage and exits 0.
+    /// Other subcommands answer the directed no-per-command-help error
+    /// right here at parse time.
+    pub(crate) help: bool,
 }
 
 impl CommonArgs {
@@ -95,7 +103,8 @@ impl CommonArgs {
             overrides: BTreeMap::new(),
             body_overrides: BTreeMap::new(),
             header_check: false,
-            use_cache: false,
+            prefer_artifacts: false,
+            no_cache: false,
             strict: false,
             elf_defaults: ElfDefaults::default(),
             target_dir: None,
@@ -113,6 +122,7 @@ impl CommonArgs {
             addrs: BTreeMap::new(),
             consts: BTreeMap::new(),
             header_paths: Vec::new(),
+            help: false,
             state: None,
             require_burn: false,
         };
@@ -182,9 +192,15 @@ impl CommonArgs {
                             format!("--guard-level expects 0-3 or L0-L3, got '{v}'")
                         })?);
                 }
-                // Golden T7 C11: the retired `--no-build` (renamed to
-                // `--use-cache`) carries no rename hint anymore — it falls
-                // through to the generic unknown-flag error below.
+                "--prefer-artifacts" => {
+                    if sub != "build" && sub != "verify" {
+                        return Err(format!(
+                            "--prefer-artifacts is not valid for `{sub}` (it prefers the prebuilt \
+                             artifacts of a .fitsh build)"
+                        ));
+                    }
+                    me.prefer_artifacts = true;
+                }
                 "--use-cache" => {
                     if sub != "build" && sub != "verify" {
                         return Err(format!(
@@ -192,7 +208,20 @@ impl CommonArgs {
                              artifacts of a .fitsh build)"
                         ));
                     }
-                    me.use_cache = true;
+                    eprintln!(
+                        "note: `--use-cache` is deprecated; use `--prefer-artifacts` \
+                         (artifact preference, not the shared kernel build cache)"
+                    );
+                    me.prefer_artifacts = true;
+                }
+                "--no-cache" => {
+                    if sub != "build" && sub != "image" && sub != "run" && sub != "burn" {
+                        return Err(format!(
+                            "--no-cache is not valid for `{sub}` (it disables the shared \
+                             kernel build cache)"
+                        ));
+                    }
+                    me.no_cache = true;
                 }
                 "--strict" => me.strict = true,
                 "--in" => {
@@ -228,7 +257,7 @@ impl CommonArgs {
                     }
                     let v = val!("--profile");
                     me.elf_defaults.profile = ProfileName::parse(&v).ok_or_else(|| {
-                        format!("unknown profile '{v}' (expected rv64im or rv64imc)")
+                        format!("unknown profile '{v}' (expected rv64im|rv64imb|rv64imc|rv64imcb)")
                     })?;
                     // rv64im / rv64imb / rv64imc / rv64imcb are all admitted
                     // by the chain; hash stays rejected (see --hash).
@@ -368,6 +397,20 @@ impl CommonArgs {
                         ));
                     }
                     me.require_burn = true;
+                }
+                // F8.1 precedent (test): `--help` is a flag of its own even
+                // where no per-command help page exists — the generic
+                // unknown-flag answer used to self-reference ("try --help"
+                // after refusing '--help'). The generic message below stays
+                // verbatim (pinned by fitshc-tests e2e_build).
+                "--help" | "-h" => {
+                    if sub == "build" || sub == "verify" {
+                        me.help = true; // caller prints its usage page, exits 0
+                    } else {
+                        return Err(format!(
+                            "no per-command help for `{sub}`; see `fitshc --help`"
+                        ));
+                    }
                 }
                 other if other.starts_with("--") => {
                     return Err(format!("unknown flag '{other}' (try --help)"));
@@ -824,4 +867,195 @@ pub(crate) fn record_bindings_from_json(
         }
     }
     Ok((consts, addrs))
+}
+
+/// T7: shared overlay / guard / rewrite resolution for `test` / `call` / `gas`.
+#[derive(Debug, Clone)]
+pub(crate) struct RunPolicy {
+    pub overlay_debug: bool,
+    pub guard_level: vm::lang::syntax::GuardLevel,
+    pub assert_lines: bool,
+    pub require_as_assert: bool,
+}
+
+/// Resolve the run policy. `default_debug_overlay` is true for `test`
+/// (IA-TESTRT-01: toml always Debug; `--release` only flips artifact/lock
+/// name + assert-line default) and false for `call`/`gas` (Release toml +
+/// Release artifact default).
+pub(crate) fn resolve_run_policy(
+    entry: &Path,
+    flavor_debug: Option<bool>,
+    default_debug_overlay: bool,
+    guard_cli: Option<vm::lang::syntax::GuardLevel>,
+    assert_as_require_line: Option<bool>,
+    require_as_assert: Option<bool>,
+) -> Result<RunPolicy, String> {
+    let overlay_debug = flavor_debug.unwrap_or(default_debug_overlay);
+    // IA-TESTRT-01: the test track anchors EVERY fitsh.toml read to Debug.
+    // call/gas follow the selected overlay for toml.
+    let toml_flavor = if default_debug_overlay {
+        fitshcfg::TomlFlavor::Debug
+    } else if overlay_debug {
+        fitshcfg::TomlFlavor::Debug
+    } else {
+        fitshcfg::TomlFlavor::Release
+    };
+    let fcfg = fitshcfg::load_for_entry_flavor(entry, toml_flavor).unwrap_or_default();
+    let guard_level = guard_cli
+        .or(fcfg.test_guard_level)
+        .unwrap_or(vm::lang::syntax::GuardLevel::L2);
+    let (assert_lines, require_as_assert) = resolve_rewrites(
+        overlay_debug,
+        assert_as_require_line,
+        require_as_assert,
+        fcfg.build_require_as_assert,
+        fcfg.build_assert_as_require_line,
+    )?;
+    Ok(RunPolicy {
+        overlay_debug,
+        guard_level,
+        assert_lines,
+        require_as_assert,
+    })
+}
+
+#[cfg(test)]
+mod run_policy_tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("fitshc-run-policy-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// T7 matrix: test defaults Debug overlay + L2; call/gas default
+    /// Release/L2/no assert-lines; `--guard-level L1` agrees across commands.
+    #[test]
+    fn resolve_run_policy_matrix_test_vs_call_defaults_and_guard() {
+        let dir = scratch("matrix");
+        let entry = dir.join("x.test.fitsh");
+        fs::write(&entry, "pragma fitsh 1.0.0\n").unwrap();
+        fs::write(dir.join("fitsh.toml"), "[test]\nguard_level = \"L3\"\n").unwrap();
+        fs::write(
+            dir.join("fitsh.release.toml"),
+            "[test]\nguard_level = \"L0\"\n",
+        )
+        .unwrap();
+
+        // test, no flags: Debug toml → L3; overlay_debug true → assert_lines
+        let t = resolve_run_policy(&entry, None, true, None, None, None).unwrap();
+        assert!(t.overlay_debug);
+        assert_eq!(t.guard_level, vm::lang::syntax::GuardLevel::L3);
+        assert!(t.assert_lines);
+        assert!(!t.require_as_assert);
+
+        // test --release: still Debug toml (IA-TESTRT-01) → L3; assert off
+        let t_rel = resolve_run_policy(&entry, Some(false), true, None, None, None).unwrap();
+        assert!(!t_rel.overlay_debug);
+        assert_eq!(t_rel.guard_level, vm::lang::syntax::GuardLevel::L3);
+        assert!(!t_rel.assert_lines);
+
+        // call/gas, no flags: Release toml → L0; Release overlay; no assert
+        let c = resolve_run_policy(&entry, None, false, None, None, None).unwrap();
+        assert!(!c.overlay_debug);
+        assert_eq!(c.guard_level, vm::lang::syntax::GuardLevel::L0);
+        assert!(!c.assert_lines);
+
+        // call --guard-level L1 == test --guard-level L1 (CLI wins)
+        let g = vm::lang::syntax::GuardLevel::L1;
+        let t_g = resolve_run_policy(&entry, None, true, Some(g), None, None).unwrap();
+        let c_g = resolve_run_policy(&entry, None, false, Some(g), None, None).unwrap();
+        assert_eq!(t_g.guard_level, g);
+        assert_eq!(c_g.guard_level, g);
+    }
+}
+
+#[cfg(test)]
+mod common_args_flag_tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Parse helpers: `CommonArgs` carries no `Debug`, so the faces go
+    /// through matches instead of `unwrap`/`unwrap_err`.
+    fn ok(list: &[&str], sub: &str) -> CommonArgs {
+        match CommonArgs::parse(&args(list), sub) {
+            Ok(c) => c,
+            Err(e) => panic!("parse {sub} {list:?} must succeed: {e}"),
+        }
+    }
+
+    fn err_of(list: &[&str], sub: &str) -> String {
+        match CommonArgs::parse(&args(list), sub) {
+            Ok(_) => panic!("parse {sub} {list:?} must fail"),
+            Err(e) => e,
+        }
+    }
+
+    /// B2 flag surface: `--prefer-artifacts` (build/verify) and its
+    /// deprecated `--use-cache` alias map to the same flag; every other
+    /// CommonArgs channel rejects both spellings with the directed
+    /// not-valid error.
+    #[test]
+    fn prefer_artifacts_channel_is_build_verify_and_use_cache_alias_maps() {
+        for sub in ["build", "verify"] {
+            assert!(ok(&["--prefer-artifacts"], sub).prefer_artifacts);
+            assert!(
+                ok(&["--use-cache"], sub).prefer_artifacts,
+                "{sub}: the deprecated alias must set the same flag"
+            );
+            assert!(!ok(&[], sub).prefer_artifacts, "{sub}: default stays off");
+        }
+        for sub in ["burn", "image", "run"] {
+            for spelling in ["--prefer-artifacts", "--use-cache"] {
+                let err = err_of(&[spelling], sub);
+                let want = format!("not valid for `{sub}`");
+                assert!(err.contains(&want), "{sub} {spelling}: {err}");
+            }
+        }
+    }
+
+    /// B1 flag surface: `--no-cache` is the build/image/run/burn channel
+    /// only — verify rejects it (a verification hard-codes no_cache).
+    #[test]
+    fn no_cache_channel_is_build_image_run_burn() {
+        for sub in ["build", "image", "run", "burn"] {
+            assert!(
+                ok(&["--no-cache"], sub).no_cache,
+                "{sub}: flag sets no_cache"
+            );
+            assert!(!ok(&[], sub).no_cache, "{sub}: default stays off");
+        }
+        for sub in ["verify", "test", "call"] {
+            let err = err_of(&["--no-cache"], sub);
+            let want = format!("not valid for `{sub}`");
+            assert!(err.contains(&want), "{sub}: {err}");
+        }
+    }
+
+    /// build/deploy default-release (A2 matrix cell 3): the parse surface
+    /// carries no flavor flag unless spelled — `flavor_debug` stays `None`
+    /// (build.rs's `unwrap_or(false)` then means release), and the two
+    /// spellings are mutually exclusive.
+    #[test]
+    fn flavor_flags_default_to_none_and_debug_release_exclude() {
+        assert_eq!(
+            ok(&[], "build").flavor_debug,
+            None,
+            "no flag = subcommand default"
+        );
+        assert_eq!(ok(&["--release"], "build").flavor_debug, Some(false));
+        assert_eq!(ok(&["--debug"], "build").flavor_debug, Some(true));
+        for order in [vec!["--release", "--debug"], vec!["--debug", "--release"]] {
+            let err = err_of(&order, "build");
+            assert!(err.contains("mutually exclusive"), "{order:?}: {err}");
+        }
+    }
 }

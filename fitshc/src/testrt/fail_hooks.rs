@@ -13,15 +13,12 @@ use std::sync::Arc;
 
 use vm::{Value, calc_func_sign};
 
-use crate::plan::DEFAULT_BASE_TIMESTAMP;
 use crate::runner::ExecChain;
 use crate::simexec::SimExec;
 use crate::testrt_front;
 
 use super::backend::run_root;
-use super::dispatch::pack_tuple;
 use super::fault::GuardConfig;
-use super::testharness::host_lib_table;
 
 use super::*;
 
@@ -109,14 +106,13 @@ debug hooks {
         assert test.fail_value(r) == 404
     }
 
-    // The status-values-expanded shape rides the same lookup law (the map's
-    // six values in RECEIPT_KEYS order — a leading Bool is unambiguous).
+    // T10: expanded six-value form is retired — map form is the only receipt shape.
     function hooks_expanded_shape() {
         test.by(alice); test.gas(99)
         var r = main.direct_require(0)
         assert r["ok"] == false
-        assert test.fail_kind(r["ok"], r["error"], r["code"], r["gas_compute"], r["gas_resource"], r["gas_storage"]) == "require"
-        assert test.fail_value(r["ok"], r["error"], r["code"], r["gas_compute"], r["gas_resource"], r["gas_storage"]) == 404
+        assert test.fail_kind(r) == "require"
+        assert test.fail_value(r) == 404
     }
 
     // Nested require (transfer-hook Abst entry): the hooks PENETRATE —
@@ -175,6 +171,7 @@ debug hooks {
         test.by(alice); test.gas(99)
         var r = main.cross_ok(0)
         assert r["ok"]
+        // T10: six-value expansion is retired (directed error).
         var forged = test.fail_kind(r["ok"], r["error"], r["code"], 123456789, r["gas_resource"], r["gas_storage"])
         assert forged is nil
     }
@@ -223,13 +220,11 @@ fn prepare_in(dir_name: &str) -> (PathBuf, testrt_front::PreparedFile, SimExec) 
         prepared.state.height.saturating_sub(k + 1),
     )
     .expect("base chain");
-    let mut ts = prepared.base_timestamp;
     testrt_front::execute_prelude(
         &mut exec,
         &sec.prelude_steps,
         &sec.names,
         &prepared.fee,
-        &mut ts,
         false,
     )
     .expect("prelude steps");
@@ -245,16 +240,13 @@ fn run_one(
 ) -> Result<(), String> {
     let sec = &prepared.sections[0];
     let entry = dir.join("hooks.test.fitsh");
-    let lib_table = host_lib_table(sec, root);
     let mut host = TestRtHost::new(
         exec.fork(),
         &sec.names,
         sec,
-        lib_table,
         sec.deploy_nonces.clone(),
         sec.default_by.clone(),
         prepared.fee.clone(),
-        DEFAULT_BASE_TIMESTAMP,
         GuardConfig::default(),
         false,
         false,
@@ -267,7 +259,7 @@ fn run_one(
         .iter()
         .find(|r| r.name == root)
         .unwrap_or_else(|| panic!("root '{root}' not found"));
-    run_root(&mut host, Arc::from(root_p.codes.clone()))
+    run_root(&mut host, Arc::from(root_p.codes.clone())).0
 }
 
 // ---------------------------------------------------------------------------
@@ -322,8 +314,9 @@ fn unknown_receipt_is_a_directed_hook_error() {
         "the directed error names the hook: {err}"
     );
     assert!(
-        err.contains("never submitted in this root"),
-        "the expect_log lookup law's message: {err}"
+        err.contains("receipt must be the map form")
+            || err.contains("never submitted in this root"),
+        "directed receipt-shape or unknown-receipt error: {err}"
     );
 }
 
@@ -345,11 +338,9 @@ fn nonzero_return_projects_kind_return_and_the_value() {
         exec.fork(),
         &sec.names,
         sec,
-        host_lib_table(sec, "hooks_top_require"),
         sec.deploy_nonces.clone(),
         sec.default_by.clone(),
         prepared.fee.clone(),
-        DEFAULT_BASE_TIMESTAMP,
         GuardConfig::default(),
         false,
         false,
@@ -385,7 +376,7 @@ fn nonzero_return_projects_kind_return_and_the_value() {
         obs: receipt.exit_obs.clone(),
     });
 
-    let param = pack_tuple(super::dispatch::receipt_items(&receipt));
+    let param = super::dispatch::receipt_value(&receipt);
     let kind = host
         .dispatch(&calc_func_sign("fail_kind"), param.clone())
         .expect("fail_kind dispatches");
@@ -424,11 +415,9 @@ fn root_failure_report_appends_the_call_path() {
         exec.fork(),
         &sec.names,
         sec,
-        host_lib_table(sec, "root_assert_fail"),
         sec.deploy_nonces.clone(),
         sec.default_by.clone(),
         prepared.fee.clone(),
-        DEFAULT_BASE_TIMESTAMP,
         GuardConfig::default(),
         false,
         false,
@@ -436,12 +425,10 @@ fn root_failure_report_appends_the_call_path() {
         entry.display().to_string(),
     )
     .expect("host");
-    let raw = run_root(&mut host, Arc::from(root_p.codes.clone())).expect_err("root must fail");
-    // The structured read right after the failed root (B6/O4) — consume
-    // ONCE, then render the report exactly like run_test_file's Err arm.
-    let obs = host
-        .take_root_exit_obs()
-        .expect("the failed root records an observation");
+    let (raw_res, raw_obs) = run_root(&mut host, Arc::from(root_p.codes.clone()));
+    let raw = raw_res.expect_err("root must fail");
+    // V10: observation rides the run_root return value.
+    let obs = raw_obs.expect("the failed root records an observation");
     let report = crate::runner::render_receipt_error_obs(
         &raw,
         &root_p.assert_lines,

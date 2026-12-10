@@ -124,7 +124,8 @@ mod tests;
 // (`callplan.rs`, `txbuild.rs`, `testrt/*` and `bin/fitshc.rs` link through
 // here; the impls live in the stage submodules).
 pub use compose::{
-    CallPrelude, execute_prelude, prepare_call_prelude, prepare_file, prepare_file_in_flavor,
+    CallPrelude, CallRunPolicy, execute_prelude, prepare_call_prelude, prepare_call_prelude_ex,
+    prepare_file, prepare_file_in_flavor,
 };
 pub use resolve::with_prefix;
 pub(crate) use resolve::{
@@ -189,7 +190,6 @@ fn test_cfg(
     const_overrides: Vec<(String, vm::fitshc::ConstOverride)>,
 ) -> Result<crate::BuildConfig, String> {
     Ok(crate::BuildConfig {
-        emit_artifacts: false,
         assert_lines,
         require_as_assert,
         guard_level,
@@ -360,8 +360,8 @@ struct DeployRt {
 /// compile unit PROJECTS the table, never at declaration time. The reserved
 /// pair is validated at parse: `main` must declare 255, `test` must declare
 /// 254, no other name may take 254/255. Other names (user slots 0..=199 or
-/// injected 200..=253) are legal table rows that nothing projects — they
-/// reserve the NAME in the segment's one namespace and nothing else.
+/// injected 200..=253) are legal table rows that project into the root lib
+/// table (T3); unresolved addresses still enter and fault at call time.
 #[derive(Debug, Clone)]
 struct SectionLibSlot {
     name: String,

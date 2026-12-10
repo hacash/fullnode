@@ -24,9 +24,14 @@ struct TestArgs {
     /// deployed contract compiles at (and the lock header pins). `None` =
     /// fitsh.toml `[test] guard_level`, else the compiler default L2.
     guard_level: Option<vm::lang::syntax::GuardLevel>,
+    ignore_lock_height: bool,
     /// PLAN §value level 4: `--addr Name=address` (CONTRACT addresses only) and
     /// `--const NAME=VAL` (parsed through the ONE literal grammar).
     cli: fitshc::testrt_front::RunOverrides,
+    /// U6: print `[addr]` toml fragment after a green run.
+    emit_addr: bool,
+    /// U6: merge contract addresses into the nearest fitsh.toml `[addr]`.
+    write_addr: bool,
 }
 
 fn parse_test_args(args: &[String]) -> Result<TestArgs, String> {
@@ -35,7 +40,9 @@ fn parse_test_args(args: &[String]) -> Result<TestArgs, String> {
         state: None,
         bless: false,
         locked: false,
+        ignore_lock_height: false,
         json: false,
+        // Default debug (assert-line receipts); pass `--release` to match deploy bytes.
         debug_mode: true,
         junit: None,
         help: false,
@@ -47,6 +54,8 @@ fn parse_test_args(args: &[String]) -> Result<TestArgs, String> {
         verbose: false,
         guard_level: None,
         cli: fitshc::testrt_front::RunOverrides::default(),
+        emit_addr: false,
+        write_addr: false,
     };
     let mut i = 0;
     let mut saw_debug = false;
@@ -75,9 +84,12 @@ fn parse_test_args(args: &[String]) -> Result<TestArgs, String> {
                 let v = args.get(i).cloned().ok_or("missing value for --const")?;
                 me.cli.parse_const_arg(&v)?;
             }
+            "--ignore-lock-height" => me.ignore_lock_height = true,
             "--bless" => me.bless = true,
             "--locked" => me.locked = true,
             "--json" => me.json = true,
+            "--emit-addr" => me.emit_addr = true,
+            "--write-addr" => me.write_addr = true,
             "--debug" => {
                 saw_debug = true;
                 me.debug_mode = true;
@@ -202,8 +214,9 @@ fn test_usage() {
          \x20     advance / advance_to (GP-B1 T2 retired the declaration-area\n\
          \x20     balance / storage / advance lines)\n\
          \x20   Hooks: test.view(target, \"fn name\", ...) resolves the fn ALWAYS as a\n\
-         \x20     UTF-8 name; test.view_raw(target, 0x1234abcd, ...) takes the raw\n\
-         \x20     4-byte selector; test.expect_log([receipt,] sender?, topic?, contains?)\n\
+         \x20     UTF-8 name; a 4-byte selector arg takes the raw-selector path\n\
+         \x20     (test.view_raw is retired); test.expect_log([receipt,] sender?,\n\
+         \x20     topic?, contains?)\n\
          \x20     scopes the match to that receipt's logs when a receipt tuple leads;\n\
          \x20     test.fee(<Amount>) (amount literal Nhac/h<N> — a bare integer\n\
          \x20     counts zhu — or zhu_to_hac / unit_to_hac bytes; the text\n\
@@ -218,6 +231,7 @@ fn test_usage() {
          \x20                        above state.json addr / fitsh.toml [addr])\n\
          \x20   --const NAME=VAL     const override: true|false, decimal integer, readable\n\
          \x20                        address, or 0x-hex bytes (repeatable; above [const])\n\
+         \x20   --ignore-lock-height  skip lock header height when comparing
          \x20   --bless              write the lock file (selector-scoped = merge); a\n\
          \x20                        failed root keeps its old entry and is counted as\n\
          \x20                        `, N not blessed` (exit stays nonzero)\n\
@@ -227,8 +241,8 @@ fn test_usage() {
          \x20                        lock is an error (CI guard)\n\
          \x20   --json               stdout carries one JSON document only (logs, lint\n\
          \x20                        and file headers go to stderr)\n\
-         \x20   --debug              debug flavor (default)\n\
-         \x20   --release            release flavor (deploys the release artifact;\n\
+         \x20   --debug              debug flavor (default; assert-line receipts; <.lock>)\n\
+         \x20   --release            release flavor (same as build/deploy; <.release.lock>;\n\
          \x20                        the fitsh.toml reads stay debug-overlay anchored)\n\
          \x20   --verbose            print log()/reverted receipts live\n\
          \x20   --junit <path>       one JUnit XML for the whole run (one <testsuite>\n\
@@ -255,27 +269,21 @@ fn test_usage() {
          \x20   fitshc gas-report <lock|dir>...   aggregate the locked gas buckets\n\
          \n\
          EXIT: 0 when every root passes, the lock matches and no file failed; 1 otherwise.\n\
-         \x20   Default flavor is debug (`<file>.lock`). `--release` uses `<file>.release.lock`."
+         \x20   Default flavor is debug (`<file>.lock`).\n\
+         \x20   `--release` uses `<file>.release.lock` (align with build/deploy bytes).\n\
+         \x20   --emit-addr           print [addr] toml fragment of deployed contracts\n\
+         \x20   --write-addr          merge those into the nearest fitsh.toml [addr]"
     );
-}
-
-/// CLI `--require-as-assert` > fitsh.toml `[build] require_as_assert` > false.
-fn resolve_require_as_assert(
-    entry: &Path,
-    cli: Option<bool>,
-    flavor: fitshcfg::TomlFlavor,
-) -> Result<Option<bool>, String> {
-    if cli.is_some() {
-        return Ok(cli);
-    }
-    let fcfg = fitshcfg::load_for_entry_flavor(entry, flavor)?;
-    Ok(fcfg.build_require_as_assert)
 }
 
 /// CHANGES C4 / C7: the run's guard level — CLI `--guard-level` >
 /// fitsh.toml `[test] guard_level` > the compiler default L2 (the same
 /// priority shape as `require_as_assert`). The level applies to EVERY
 /// compile the run does and the lock header pins it.
+///
+/// Resolution itself now lives in the shared `resolve_run_policy` (T7);
+/// this local face survives only for the unit tests below.
+#[cfg(test)]
 fn resolve_guard_level(
     entry: &Path,
     cli: Option<vm::lang::syntax::GuardLevel>,
@@ -324,26 +332,21 @@ pub(super) fn cmd_test(args: &[String]) -> Result<(), String> {
                 println!("{header}");
             }
         }
-        // IA-TESTFR-01: the test track anchors EVERY fitsh.toml read to the
-        // DEBUG overlay — `[test] state` and the `[build]` rewrite switches
-        // below come from the same overlay as the compile-side
-        // `[src]`/`[addr]`/`[const]` (testrt_front's `debug_toml`), so a
-        // `fitsh.release.toml` difference key can never split state from
-        // compile. `--release` decides ONLY which of the dbg/rel artifacts
-        // deploys and executes (plus the `<file>.release.lock` name); the
-        // Release overlay stays `build`/`verify`'s face (README).
+        // IA-TESTRT-01 / T7: shared `resolve_run_policy` — toml stays Debug-
+        // anchored; `--debug`/`--release` only flip artifact/lock + assert
+        // default. State path still uses the Debug overlay.
         let flavor = fitshcfg::TomlFlavor::Debug;
         let state_path = resolve_state_arg(entry, &targs.state, flavor)?;
-        let toml_require = resolve_require_as_assert(entry, targs.require_as_assert, flavor)?;
-        let toml_assert =
-            fitshcfg::load_for_entry_flavor(entry, flavor)?.build_assert_as_require_line;
-        let guard_level = resolve_guard_level(entry, targs.guard_level, flavor)?;
-        let (assert_lines, require_as_assert) = resolve_rewrites(
-            targs.debug_mode,
+        // `--release` → Some(false); default/`--debug` → None (shared
+        // default_debug_overlay=true yields overlay_debug=true).
+        let flavor_debug = (!targs.debug_mode).then_some(false);
+        let policy = resolve_run_policy(
+            entry,
+            flavor_debug,
+            true, // test default Debug overlay (IA-TESTRT-01)
+            targs.guard_level,
             targs.assert_as_require_line,
-            toml_require,
-            None,
-            toml_assert,
+            targs.require_as_assert,
         )?;
         let report = fitshc::testrt::run_test_file(
             entry,
@@ -351,17 +354,18 @@ pub(super) fn cmd_test(args: &[String]) -> Result<(), String> {
                 state: state_path.map(PathBuf::from),
                 bless: targs.bless,
                 locked: targs.locked,
+                ignore_lock_height: targs.ignore_lock_height,
                 debug_mode: targs.debug_mode,
                 guards: targs.guards.clone(),
                 selectors: targs.selectors.clone(),
                 json: targs.json,
                 prune: targs.prune,
-                assert_lines,
-                require_as_assert,
+                assert_lines: policy.assert_lines,
+                require_as_assert: policy.require_as_assert,
                 // CHANGES C4 / C7: the run's guard level (CLI >
                 // `[test] guard_level` > L2) — the deployed contracts
                 // compile at it and the lock header pins it.
-                guard_level,
+                guard_level: policy.guard_level,
                 verbose: targs.verbose,
                 cli: targs.cli.clone(),
             },
@@ -457,16 +461,77 @@ pub(super) fn cmd_test(args: &[String]) -> Result<(), String> {
         .filter(|r| !r.ok())
         .map(|r| r.file.as_str())
         .collect();
-    if bad.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
+    if !bad.is_empty() {
+        // U6: a failed run never writes fitsh.toml.
+        return Err(format!(
             "{} of {} test file(s) failed: {}",
             bad.len(),
             targets.len(),
             bad.join(", ")
-        ))
+        ));
     }
+    if targs.emit_addr || targs.write_addr {
+        let mut merged = std::collections::BTreeMap::<String, String>::new();
+        for r in &reports {
+            for (n, a) in &r.contract_addrs {
+                merged.insert(n.clone(), a.clone());
+            }
+        }
+        if merged.is_empty() {
+            eprintln!("fitshc: --emit-addr/--write-addr: no contract addresses in this run");
+        } else {
+            let fragment = render_addr_toml(&merged);
+            if targs.emit_addr {
+                println!("{fragment}");
+            }
+            if targs.write_addr {
+                write_addr_into_toml(&merged)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn render_addr_toml(addrs: &std::collections::BTreeMap<String, String>) -> String {
+    let mut out = String::from("[addr]\n");
+    for (n, a) in addrs {
+        out.push_str(&format!("{n} = \"{a}\"\n"));
+    }
+    out
+}
+
+fn write_addr_into_toml(addrs: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    let cwd = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
+    let fcfg = fitshcfg::load(&cwd)?;
+    let path = fcfg
+        .path
+        .clone()
+        .ok_or("--write-addr needs a fitsh.toml above the cwd (none found)")?;
+    let text = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut doc: toml::Value = text
+        .parse()
+        .map_err(|e| format!("parse {}: {e}", path.display()))?;
+    let table = doc
+        .as_table_mut()
+        .ok_or("fitsh.toml root must be a table")?;
+    let addr_tbl = table
+        .entry("addr".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    let addr_map = addr_tbl.as_table_mut().ok_or("[addr] must be a table")?;
+    for (n, a) in addrs {
+        if let Some(old) = addr_map.get(n).and_then(|v| v.as_str()) {
+            if old != a {
+                println!("[addr] {n}: \"{old}\" → \"{a}\"");
+            }
+        } else {
+            println!("[addr] {n}: (new) \"{a}\"");
+        }
+        addr_map.insert(n.clone(), toml::Value::String(a.clone()));
+    }
+    let out = toml::to_string_pretty(&doc).map_err(|e| format!("serialize fitsh.toml: {e}"))?;
+    fs::write(&path, out).map_err(|e| format!("write {}: {e}", path.display()))?;
+    println!("Updated {}", path.display());
+    Ok(())
 }
 
 /// Plain-text rendering of one file's report (BUILD-TEST-PLAN T1: the exact

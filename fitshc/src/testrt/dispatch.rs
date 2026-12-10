@@ -20,19 +20,12 @@ use crate::runner::{ExecChain, LogRecord, Receipt};
 use crate::txbuild;
 use simcore::sim::simchain::ContractKvRead;
 
-use super::backend::{codegen_nodes, name_or_addr_merged, value_ir_nodes};
-use super::fault::{StubTx, ViewCtx, ViewLayer};
+use super::argv_abi::{codegen_nodes, unpack_argv, value_ir_nodes};
+use super::backend::name_or_addr_merged;
+use super::fault::{SandboxTx, ViewCtx, ViewLayer};
 use super::{Modifiers, TestRtHost, UpdatePayload};
 
-/// Injected lib slot of the `test` hook binding (mirrors
-/// `testrt_front::TEST_LIB_SLOT` — plan §domain-table: injected slots count down from
-/// 255; the redirect answers these BEFORE any lib_table lookup, so the
-/// host's addr table stays slot-0-only and may be shorter than the slot).
-const TEST_LIB_SLOT: u8 = 254;
-
-/// Injected lib slot of the `main` submit binding (mirrors
-/// `testrt_front::MAIN_LIB_SLOT`).
-const MAIN_LIB_SLOT: u8 = 255;
+use vm::fitshc::{MAIN_LIB_SLOT, TEST_LIB_SLOT};
 
 /// The `test.view` payload's CALLEXTVIEW immediate: lib slot 1 = the view
 /// target's addrlist position in the view VM (`run_view` builds
@@ -95,13 +88,10 @@ impl<'a> TestRtHost<'a> {
     /// code / gas_compute / gas_resource / gas_storage; deploys add
     /// `address`), so `test.expect_log(r, emitter, …)` carries the whole
     /// map as ONE argv value. Two spellings reach this hook (both resolved
-    /// by [`Self::receipt_scope`]): (a) the map ALONE
-    /// (`test.expect_log(r, …)`); (b) the map's six status values EXPANDED
-    /// (`test.expect_log(r["ok"], r["error"], r["code"], r["gas_compute"],
-    /// r["gas_resource"], r["gas_storage"], emitter?, …)`), recognized by
-    /// the leading `Bool` that no ordinary pattern can start with. The
-    /// retired positional-tuple spellings (`r[0]`, …) answer the frontend's
-    /// directed subscript error before a run starts.
+    /// by [`Self::receipt_scope`]): the receipt map ALONE
+    /// (`test.expect_log(r, …)`). Expanded six-value leading forms are a
+    /// directed error. The retired positional-tuple spellings (`r[0]`, …)
+    /// answer the frontend's directed subscript error before a run starts.
     fn expect_log(&self, args: &[Value]) -> Result<Value, sys::Error> {
         if args.is_empty() {
             return Err(self
@@ -181,18 +171,17 @@ impl<'a> TestRtHost<'a> {
     /// the LAST equal receipt is the match source and the first `consumed`
     /// arguments were the receipt. Two shapes are recognized (see the
     /// `expect_log` VM-boundary note): a receipt MAP as the single argument
-    /// (carrying the six status keys — C7 shape), or the map's six status
-    /// values EXPANDED in leading position (a leading `Bool` — no ordinary
-    /// pattern can start with one). `Ok(None)` — no receipt shape present
-    /// (the no-receipt behavior is unchanged). `Err` — a receipt-shaped
-    /// call that was never submitted in this root.
+    /// (carrying the six status keys — C7 shape). `Ok(None)` — no receipt
+    /// shape present (the no-receipt behavior is unchanged). `Err` — a
+    /// receipt-shaped call that was never submitted in this root, or a
+    /// retired six-value expanded form.
     fn receipt_scope(
         &self,
         args: &[Value],
         surface: &str,
     ) -> Result<Option<(&super::ReceiptRecord, usize)>, sys::Error> {
-        // Shape (a): one receipt map as the whole argv (a single-argument
-        // call arrives unpacked by `unpack_argv`).
+        // Receipt map as one argv value (a single-argument call arrives
+        // unpacked by `unpack_argv`).
         if let Some(v) = args.first()
             && let Some(items) = receipt_map_items(v)
         {
@@ -200,13 +189,11 @@ impl<'a> TestRtHost<'a> {
                 .lookup_receipt(&items, surface)
                 .map(|opt| opt.map(|rec| (rec, 1)));
         }
-        // Shape (b): the receipt's map values expanded in leading position —
-        // ≥6 arguments, the first a `Bool` (`r["ok"]`). Ordinary patterns
-        // never start with a Bool, so this is unambiguous.
+        // Retired six-value expansion (T10 / W3): directed error.
         if matches!(args.first(), Some(Value::Bool(_))) && args.len() >= 6 {
-            return self
-                .lookup_receipt(&args[..6], surface)
-                .map(|opt| opt.map(|rec| (rec, 6)));
+            return Err(self.fault(&format!(
+                "{surface}: receipt must be the map form `r` (six-value expansion of r[\"ok\"], … is retired)"
+            )));
         }
         Ok(None)
     }
@@ -327,33 +314,21 @@ impl<'a> TestRtHost<'a> {
         fname: &[u8],
         args: &[Value],
     ) -> Result<Value, sys::Error> {
-        let name = String::from_utf8(fname.to_vec()).map_err(|_| {
-            self.fault(
-                "test.view fn must be a UTF-8 function name \
-                 (raw selectors go through test.view_raw)",
-            )
-        })?;
-        let selector = calc_func_sign(&name);
-        self.run_view(target, selector, args)
-    }
-
-    /// BTP T5 `test.view_raw(target, selector, args…)`: the raw-selector read.
-    /// The second argument must be EXACTLY 4 selector bytes — they are never
-    /// interpreted as a UTF-8 name.
-    fn submit_view_raw(
-        &mut self,
-        target: Address,
-        selector_bytes: &[u8],
-        args: &[Value],
-    ) -> Result<Value, sys::Error> {
-        if selector_bytes.len() != 4 {
-            return Err(self.fault(&format!(
-                "test.view_raw selector must be exactly 4 bytes, got {} \
-                 (function names go through test.view)",
-                selector_bytes.len()
-            )));
-        }
-        let selector: [u8; 4] = selector_bytes.try_into().expect("len checked");
+        // T6: printable-ASCII UTF-8 → function name; exactly 4 non-name
+        // bytes → raw selector (former view_raw). Keeps "quad"/"ping" on
+        // the name path while hex selectors stay raw.
+        let selector = if fname.iter().all(|&a| a == 10 || (32..=126).contains(&a)) {
+            let name = std::str::from_utf8(fname).map_err(|_| {
+                self.fault("test.view fn must be a UTF-8 function name or exactly 4 selector bytes")
+            })?;
+            calc_func_sign(name)
+        } else if fname.len() == 4 {
+            let s: [u8; 4] = fname.try_into().expect("len checked");
+            s
+        } else {
+            return Err(self
+                .fault("test.view fn must be a UTF-8 function name or exactly 4 selector bytes"));
+        };
         self.run_view(target, selector, args)
     }
 
@@ -395,19 +370,14 @@ impl<'a> TestRtHost<'a> {
         // disk through `read_view()` (a frozen root — no full-disk copy);
         // writes land in the layer's overlay and never touch the disk.
         let height = self.chain.height();
-        let layer = ViewLayer::new(self.chain.chain.read_view());
-        let mut vm = self
+        let layer = ViewLayer::new(self.chain.read_view());
+        // V7: diag level rides assign_vm — no post-create set_diag_level.
+        let vm = self
             .chain
-            .chain
-            .assign_vm(height)
+            .assign_vm(height, VmDiagLevel::Full)
             .ok_or_else(|| self.fault("assigning the view VM failed"))?;
-        // O3 (spec B2): `assign_vm` bypasses the metered assigner, so the
-        // view VM's diag level must be set here too (after creation, before
-        // the entry). A failed view's observation dies with the ViewCtx —
-        // the view surfaces its error text, no receipt is produced, so the
-        // read side has no consumer (the level is set for uniformity).
-        vm.set_diag_level(VmDiagLevel::Full);
         let mut env = Env::default();
+        // V12: SandboxTx Context — env.tx.ty holds the VM entry floor (3).
         env.tx.ty = 3;
         env.tx.main = Address::default();
         env.tx.addrs = vec![Address::default(), target];
@@ -416,7 +386,7 @@ impl<'a> TestRtHost<'a> {
             services: self.services.clone(),
             vm: Some(vm),
             layer,
-            tx_stub: StubTx(Address::default()),
+            tx_stub: SandboxTx(Address::default()),
             exec_from: ExecFrom::Top,
             tex: TexLedger::default(),
             env,
@@ -565,11 +535,9 @@ impl<'a> TestRtHost<'a> {
             }
             // BTP T5: the raw-selector sibling — arg 1 is the exact 4-byte
             // selector, taken verbatim (never a UTF-8 name).
-            "view_raw" => {
-                let target = Self::arg_addr(&args, "test.view_raw")?;
-                let selector = Self::arg_bytes(&args, 1, "test.view_raw")?;
-                self.submit_view_raw(target, &selector, &args[2..])
-            }
+            "view_raw" => Err(self.fault(
+                "test.view_raw is retired; use test.view(target, selector_or_name, args…) (exactly 4 bytes = raw selector)",
+            )),
             "height" => Ok(Value::U64(self.chain.height())),
             "log" => {
                 let parts: Vec<String> = args.iter().map(crate::simexec::value_text).collect();
@@ -908,15 +876,7 @@ impl<'a> TestRtHost<'a> {
                 let contract = Self::arg_addr(args, "test.set_storage")?;
                 let key = Self::arg_bytes(args, 1, "test.set_storage")?;
                 let value = Self::arg_bytes(args, 2, "test.set_storage")?;
-                let cadr = vm::ContractAddress::from_addr(contract)
-                    .map_err(|e| self.fault(&format!("test.set_storage: {e}")))?;
-                self.chain
-                    .chain
-                    .set_contract_kv(
-                        &cadr,
-                        Value::Bytes(key.clone()),
-                        Value::Bytes(value.clone()),
-                    )
+                crate::runner::ExecChain::set_storage(&mut self.chain, &contract, &key, &value)
                     .map_err(|e| self.fault(&format!("test.set_storage: {e}")))?;
                 self.push_setting_line(format!(
                     "storage {} {} = {}",
@@ -941,12 +901,13 @@ impl<'a> TestRtHost<'a> {
     fn hook_storage(&mut self, args: &[Value]) -> Result<Value, sys::Error> {
         let contract = Self::arg_addr(args, "test.storage")?;
         let key = Self::arg_bytes(args, 1, "test.storage")?;
-        let cadr = vm::ContractAddress::from_addr(contract)
+        // Contract-address check (same directed face as before V9): accounts
+        // are not storage targets.
+        let _cadr = vm::ContractAddress::from_addr(contract)
             .map_err(|e| self.fault(&format!("test.storage: {e}")))?;
         let read = self
             .chain
-            .chain
-            .get_contract_kv(&cadr, &Value::Bytes(key))
+            .get_contract_kv(&contract, &Value::Bytes(key))
             .map_err(|e| self.fault(&format!("test.storage: {e}")))?;
         Ok(match read {
             ContractKvRead::Active(v) => v,
@@ -969,7 +930,6 @@ impl<'a> TestRtHost<'a> {
                 let who = Self::arg_addr(args, "test.balance_hac")?;
                 let balance = self
                     .chain
-                    .chain
                     .balance(&who)
                     .map_err(|e| self.fault(&format!("test.balance_hac: {e}")))?;
                 let amt = balance.map(|b| b.hacash).unwrap_or_else(Amount::zero);
@@ -978,7 +938,6 @@ impl<'a> TestRtHost<'a> {
             "balance_sat" => {
                 let who = Self::arg_addr(args, "test.balance_sat")?;
                 let balance = self
-                    .chain
                     .chain
                     .balance(&who)
                     .map_err(|e| self.fault(&format!("test.balance_sat: {e}")))?;
@@ -989,7 +948,6 @@ impl<'a> TestRtHost<'a> {
                 let who = Self::arg_addr(args, "test.balance_fungible")?;
                 let serial = Self::arg_u64(args, 1, "test.balance_fungible")?;
                 let balance = self
-                    .chain
                     .chain
                     .balance(&who)
                     .map_err(|e| self.fault(&format!("test.balance_fungible: {e}")))?;
@@ -1022,7 +980,6 @@ impl<'a> TestRtHost<'a> {
                 let mut key = vec![0x10u8];
                 key.extend_from_slice(who.as_bytes());
                 let raw = self
-                    .chain
                     .chain
                     .state_get(&key)
                     .map_err(|e| self.fault(&format!("test.balance_diamonds: {e}")))?;
@@ -1112,120 +1069,165 @@ impl<'a> TestRtHost<'a> {
         Ok(Value::Nil)
     }
 
-    /// F8.10: `test.submit(mc, args, by?, gas?, signers?, message?, blob?)` — the
-    /// inline envelope primitive. Unspecified slots fall back to the envelope
-    /// DRAFT (the ambient default); given slots apply to this call only — the
-    /// draft is never mutated (the draft form and its reset law stay exactly
-    /// as they were). Zero-arg `test.submit()` submits the current envelope
-    /// without a user-written maincall.
+    /// T5: `test.submit()` submits the draft; `test.submit({…})` takes one
+    /// map with keys `call`, `args`, `by`, `gas`, `fee`, `signers`,
+    /// `message`, `blob`. The seven-positional form is retired.
     fn hook_submit(&mut self, args: &[Value]) -> Result<Value, sys::Error> {
-        // F8.10: `test.submit(mc, args, by?, gas?, signers?, message?,
-        // blob?)` — the inline envelope primitive. Unspecified slots
-        // fall back to the envelope DRAFT (the ambient default); given
-        // slots apply to this call only — the draft is never mutated
-        // (the draft form and its reset law stay exactly as they were).
-        // Zero-arg `test.submit()` submits the current envelope without
-        // a user-written maincall.
         if args.is_empty() {
             return self.submit_envelope_only();
         }
-        let name = match args.first() {
-            Some(Value::Bytes(b)) => String::from_utf8(b.clone())
-                .map_err(|_| self.fault("test.submit maincall name must be UTF-8"))?,
-            _ => {
-                return Err(self.fault(
-                    "test.submit takes the maincall name as its first argument \
-                 (a string literal), or no arguments for an envelope-only submit",
-                ));
-            }
-        };
-        if args.len() > 7 {
+        if args.len() != 1 {
             return Err(self.fault(
-                "test.submit takes at most 7 arguments \
-             (mc, args, by?, gas?, signers?, message?, blob?)",
+                "test.submit takes zero arguments (submit the current draft) or one map \
+                 with keys: call, args, by, gas, fee, signers, message, blob",
             ));
         }
-        let call_args: Vec<Value> = match args.get(1) {
-            None | Some(Value::Nil) => Vec::new(),
-            Some(Value::Compo(c)) if c.is_list() => c
-                .list_ref()
-                .map_err(|e| self.fault(&format!("test.submit: {e}")))?
-                .iter()
-                .cloned()
-                .collect(),
-            // A single non-list value = the one-argument shorthand (the
-            // callable params are scalar-typed; there is no list param).
-            Some(other) => vec![other.clone()],
+        self.hook_submit_map(&args[0])
+    }
+
+    fn hook_submit_map(&mut self, map_v: &Value) -> Result<Value, sys::Error> {
+        let Value::Compo(c) = map_v else {
+            return Err(self.fault(
+                "test.submit takes zero arguments or one map with keys: \
+                 call, args, by, gas, fee, signers, message, blob",
+            ));
         };
+        if !c.is_map() {
+            return Err(self.fault(
+                "test.submit takes zero arguments or one map with keys: \
+                 call, args, by, gas, fee, signers, message, blob",
+            ));
+        }
+        let map = c
+            .map_ref()
+            .map_err(|e| self.fault(&format!("test.submit: {e}")))?;
         let mut env = self.mods.clone();
-        match args.get(2) {
-            None | Some(Value::Nil) => {}
-            Some(Value::Address(a)) => {
-                let n = self.account_name_of_addr(a).map_err(|e| self.fault(&e))?;
-                env.by = Some(n);
-            }
-            Some(_) => {
-                return Err(self.fault("test.submit 'by' must be a declared account address"));
-            }
-        }
-        match args.get(3) {
-            None | Some(Value::Nil) => {}
-            Some(_) => {
-                let g = Self::arg_u64(args, 3, "test.submit")?;
-                if g > u8::MAX as u64 {
-                    return Err(self.fault("test.submit gas exceeds the u8 gas ceiling"));
-                }
-                env.gas = Some(g as u8);
-            }
-        }
-        match args.get(4) {
-            None | Some(Value::Nil) => {}
-            Some(Value::Compo(c)) if c.is_list() => {
-                let mut names = Vec::new();
-                let items = c
-                    .list_ref()
-                    .map_err(|e| self.fault(&format!("test.submit: {e}")))?;
-                for item in items.iter() {
-                    let Value::Address(a) = item else {
-                        return Err(self.fault("test.submit 'signers' takes a list of addresses"));
+        let mut call_name: Option<String> = None;
+        let mut call_args: Vec<Value> = Vec::new();
+        for (k, v) in map.iter() {
+            let key = String::from_utf8_lossy(k);
+            match key.as_ref() {
+                "call" => {
+                    let Value::Bytes(b) = v else {
+                        return Err(self.fault("test.submit map key 'call' must be a UTF-8 name"));
                     };
-                    let n = self.account_name_of_addr(a).map_err(|e| self.fault(&e))?;
-                    names.push(n);
+                    call_name = Some(String::from_utf8(b.clone()).map_err(|_| {
+                        self.fault("test.submit map key 'call' must be a UTF-8 name")
+                    })?);
                 }
-                env.signers = names;
-            }
-            Some(_) => {
-                return Err(self.fault("test.submit 'signers' takes a list of addresses"));
-            }
-        }
-        for (idx, cap, what, is_blob) in [
-            (
-                5usize,
-                self.guards.message_max,
-                "test.submit message",
-                false,
-            ),
-            (6usize, self.guards.blob_max, "test.submit blob", true),
-        ] {
-            match args.get(idx) {
-                None | Some(Value::Nil) => {}
-                Some(Value::Bytes(b)) => {
-                    if b.len() > cap {
-                        return Err(self.fault(&format!(
-                            "{what} size {} exceeds the cap {cap} (guard, not truncation)",
-                            b.len()
-                        )));
+                "args" => {
+                    call_args = match v {
+                        Value::Nil => Vec::new(),
+                        Value::Compo(c) if c.is_list() => c
+                            .list_ref()
+                            .map_err(|e| self.fault(&format!("test.submit: {e}")))?
+                            .iter()
+                            .cloned()
+                            .collect(),
+                        other => vec![other.clone()],
+                    };
+                }
+                "by" => match v {
+                    Value::Nil => {}
+                    Value::Address(a) => {
+                        let n = self.account_name_of_addr(a).map_err(|e| self.fault(&e))?;
+                        env.by = Some(n);
                     }
-                    if is_blob {
-                        env.blobs.push(b.clone());
-                    } else {
+                    _ => return Err(self.fault("test.submit map key 'by' must be an address")),
+                },
+                "gas" => match v {
+                    Value::Nil => {}
+                    Value::U8(n) => {
+                        env.gas = Some(*n);
+                    }
+                    Value::U16(n) if *n <= u8::MAX as u16 => env.gas = Some(*n as u8),
+                    Value::U32(n) if *n <= u8::MAX as u32 => env.gas = Some(*n as u8),
+                    Value::U64(n) if *n <= u8::MAX as u64 => env.gas = Some(*n as u8),
+                    Value::U128(n) if *n <= u8::MAX as u128 => env.gas = Some(*n as u8),
+                    _ => {
+                        return Err(self.fault(
+                            "test.submit map key 'gas' must be an integer within the u8 ceiling",
+                        ));
+                    }
+                },
+                "fee" => match v {
+                    Value::Nil => {}
+                    other => {
+                        let amt =
+                            Self::arg_amount(std::slice::from_ref(other), 0, "test.submit fee")?;
+                        env.fee = Some(amt);
+                    }
+                },
+                "signers" => match v {
+                    Value::Nil => {}
+                    Value::Compo(c) if c.is_list() => {
+                        let mut names = Vec::new();
+                        let items = c
+                            .list_ref()
+                            .map_err(|e| self.fault(&format!("test.submit: {e}")))?;
+                        for item in items.iter() {
+                            let Value::Address(a) = item else {
+                                return Err(self.fault(
+                                    "test.submit map key 'signers' takes a list of addresses",
+                                ));
+                            };
+                            let n = self.account_name_of_addr(a).map_err(|e| self.fault(&e))?;
+                            names.push(n);
+                        }
+                        env.signers = names;
+                    }
+                    _ => {
+                        return Err(
+                            self.fault("test.submit map key 'signers' takes a list of addresses")
+                        );
+                    }
+                },
+                "message" => match v {
+                    Value::Nil => {}
+                    Value::Bytes(b) => {
+                        if b.len() > self.guards.message_max {
+                            return Err(self.fault(&format!(
+                                "test.submit message size {} exceeds the cap {} (guard, not truncation)",
+                                b.len(),
+                                self.guards.message_max
+                            )));
+                        }
                         env.messages.push(b.clone());
                     }
+                    _ => return Err(self.fault("test.submit map key 'message' must be bytes")),
+                },
+                "blob" => match v {
+                    Value::Nil => {}
+                    Value::Bytes(b) => {
+                        if b.len() > self.guards.blob_max {
+                            return Err(self.fault(&format!(
+                                "test.submit blob size {} exceeds the cap {} (guard, not truncation)",
+                                b.len(),
+                                self.guards.blob_max
+                            )));
+                        }
+                        env.blobs.push(b.clone());
+                    }
+                    _ => return Err(self.fault("test.submit map key 'blob' must be bytes")),
+                },
+                other => {
+                    return Err(self.fault(&format!(
+                        "test.submit map: unknown key '{other}' (allowed: call, args, by, gas, fee, \
+                         signers, message, blob)"
+                    )));
                 }
-                Some(_) => return Err(self.fault(&format!("{what} must be bytes"))),
             }
         }
-        self.submit_run_with(&name, call_args, &env)
+        match call_name {
+            Some(name) => self.submit_run_with(&name, call_args, &env),
+            None => {
+                let snap = self.mods.clone();
+                self.mods = env;
+                let r = self.submit_envelope_only();
+                self.mods = snap;
+                r
+            }
+        }
     }
 }
 
@@ -1234,6 +1236,15 @@ impl Context for TestRtHost<'_> {
         self.services.clone()
     }
     fn env(&self) -> &Env {
+        // V1: height is always derived from the fork — no hand-written
+        // assignments at advance / external_call / construction.
+        let height = self.chain.height();
+        let env_ptr = &self.env as *const Env as *mut Env;
+        // SAFETY: TestRtHost uniquely owns `env`; Context::env is &self but
+        // the VM only reads the Env during this host's call stack.
+        unsafe {
+            (*env_ptr).block.height = height;
+        }
         &self.env
     }
     fn tx(&self) -> &dyn Transaction {
@@ -1373,8 +1384,7 @@ impl Context for TestRtHost<'_> {
         let param = *param
             .downcast::<Value>()
             .map_err(|_| sys::Error::fault("external param must be a vm Value"))?;
-        // Keep the env height in step with the fork (advance moves it).
-        self.env.block.height = self.chain.height();
+        // V1: height sync lives in Context::env() (derived from the fork).
         // --verbose live surface: the external call sequence (slot /
         // method+args / return), §3.4.7.
         let dbg_line = self.verbose.then(|| {
@@ -1411,15 +1421,6 @@ impl Context for TestRtHost<'_> {
 // ---------------------------------------------------------------------------
 // Value helpers
 // ---------------------------------------------------------------------------
-
-/// Unpack the argv container: Nil → [], Tuple → items, anything else → [v].
-pub fn unpack_argv(param: Value) -> Vec<Value> {
-    match param {
-        Value::Nil => Vec::new(),
-        Value::Tuple(t) => t.to_vec(),
-        other => vec![other],
-    }
-}
 
 /// F9.2 / BTP T5: one log list as a single diagnostic line — the root-wide
 /// `seen_logs` for the no-receipt miss, or the scoped receipt's logs for the

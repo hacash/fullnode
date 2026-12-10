@@ -51,6 +51,11 @@ pub fn cmd_fmt(args: &[String]) -> Result<(), String> {
             "--tab" => tab = true,
             "--indent" => {}
             "--json" => json = true,
+            // `--help` used to self-reference ("unknown flag '--help' … try
+            // --help"); the generic message below keeps its pinned prefix.
+            "--help" | "-h" => {
+                return Err("no per-command help for `fmt`; see `fitshc --help`".into());
+            }
             other if other.starts_with("--") => {
                 return Err(format!("unknown flag '{other}' for `fmt` (try --help)"));
             }

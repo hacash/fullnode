@@ -11,10 +11,8 @@
 
 use std::path::Path;
 
-use field::Address;
 use vm::Value;
 
-use crate::plan::DEFAULT_BASE_TIMESTAMP;
 use crate::runner::{ExecChain, Receipt};
 use crate::simexec::SimExec;
 use crate::testrt_front;
@@ -46,35 +44,6 @@ pub(super) fn test_base_exec(
     .expect("base chain")
 }
 
-/// The lib table of a prepared root (plan §domain-table): slot 0 is the
-/// addrlist dummy; the injected `test` (254) / `main` (255) slots answer
-/// through the host redirect BEFORE any lib_table lookup, so they carry no
-/// table entry (injected slots never enter an addr table; any other slot is
-/// the deterministic CallLibIdxOverflow, never an OOB read).
-pub(super) fn host_lib_table(sec: &testrt_front::PreparedSection, root: &str) -> Vec<Address> {
-    let root_p = sec
-        .roots
-        .iter()
-        .find(|r| r.name == root)
-        .unwrap_or_else(|| panic!("root '{root}' not found"));
-    debug_assert!(
-        root_p.libs.iter().all(|(n, sl)| matches!(
-            (n.as_str(), *sl),
-            ("__main__", 0)
-                | ("test", crate::testrt_front::TEST_LIB_SLOT)
-                | ("main", crate::testrt_front::MAIN_LIB_SLOT)
-        )),
-        "root lib projection carries only the dummy + the injected pair: {:?}",
-        root_p.libs
-    );
-    // plan §domain-table: slot 0 is the addrlist dummy; the injected `test` (254) /
-    // `main` (255) slots answer through the host redirect BEFORE any
-    // lib_table lookup, so they carry no table entry (injected slots never
-    // enter an addr table; any other slot is the deterministic
-    // CallLibIdxOverflow, never an OOB read).
-    vec![Address::default()]
-}
-
 /// The per-root [`TestRtHost`] on a fresh fork of `exec` — the standard
 /// driver-less construction used by the receipt/exit-observation/fn-trace
 /// suites (guards at defaults, plain mode, `sec::<root>` test id).
@@ -85,16 +54,13 @@ pub(super) fn new_host<'a>(
     root: &str,
 ) -> TestRtHost<'a> {
     let sec = &prepared.sections[0];
-    let lib_table = host_lib_table(sec, root);
     TestRtHost::new(
         exec.fork(),
         &sec.names,
         sec,
-        lib_table,
         sec.deploy_nonces.clone(),
         sec.default_by.clone(),
         prepared.fee.clone(),
-        DEFAULT_BASE_TIMESTAMP,
         GuardConfig::default(),
         false,
         false,

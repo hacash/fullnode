@@ -579,7 +579,8 @@ impl<'a> Lower<'a> {
         // keep their chain positions ({BYTE} → 71, {CUT} → 42), the checked
         // arithmetic runs at the field width, then the patch through
         // emit_bufset_patch and the PUT tail store at +n.
-        if let Some((value, receiver, ost, put_slot, aop)) = value_field_compound_stmt_parts(node) {
+        if let Some((value, receiver, ost, _put_slot, aop)) = value_field_compound_stmt_parts(node)
+        {
             if keep {
                 return errf!(
                     "rv64 lower: opcode BUFSET is outside the translatable kernel subset \
@@ -701,7 +702,7 @@ impl<'a> Lower<'a> {
         // The receiver GET is consumed statically at +1; ost (+2, a schema
         // constant literal) and src (+3) evaluate through emit_bufset at
         // the src's own web home; the PUT tail stores at +5.
-        if let Some((receiver, ost, src, put_slot)) = value_field_write_stmt_parts(node) {
+        if let Some((receiver, ost, src, _put_slot)) = value_field_write_stmt_parts(node) {
             if keep {
                 return errf!(
                     "rv64 lower: opcode BUFSET is outside the translatable kernel subset \

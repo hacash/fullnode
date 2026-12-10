@@ -40,13 +40,17 @@
 //!
 //! [node]
 //! api = "http://127.0.0.1:8081"     # fitshc deploy quote endpoint
+//! # [node.space_cap]               # optional ceilings for `fitshc check`
+//! # contract_size = 65535
+//! # function_size = 16383
+//! # calc_image_max = 16383
 //!
 //! [deploy]
-//! fee = "1:248"
+//! fee = "1hac"
 //! nonce = 1
 //! construct_argv = "0x"
 //! periods = 1000               # ask the node to price this tier
-//! protocol_cost = "1:244"      # exact action amount; ignores periods and the quote
+//! protocol_cost = "1h244"      # exact action amount; ignores periods and the quote
 //!
 //! [addr]
 //! LibMath = "d6x…"             # inherit/library names → CONTRACT address
@@ -122,6 +126,8 @@ pub struct FitshToml {
     pub header_paths: Vec<PathBuf>,
     /// `[node] api` — fullnode HTTP base for `fitshc deploy`.
     pub node_api: Option<String>,
+    /// `[node.space_cap]` — optional capacity ceilings for `fitshc check`.
+    pub node_space_cap: Option<NodeSpaceCap>,
     /// `[deploy]` fee text.
     pub deploy_fee: Option<String>,
     /// `[deploy]` nonce.
@@ -266,10 +272,26 @@ struct RawHeader {
     paths: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct NodeSpaceCap {
+    pub contract_size: Option<usize>,
+    pub function_size: Option<usize>,
+    pub calc_image_max: Option<usize>,
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawNode {
     api: Option<String>,
+    space_cap: Option<RawSpaceCap>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSpaceCap {
+    contract_size: Option<usize>,
+    function_size: Option<usize>,
+    calc_image_max: Option<usize>,
 }
 
 #[derive(serde::Deserialize)]
@@ -464,6 +486,9 @@ fn merge_toml(mut base: FitshToml, over: FitshToml) -> FitshToml {
     );
     append_unique(&mut base.header_paths, over.header_paths);
     override_if_some(&mut base.node_api, over.node_api);
+    if over.node_space_cap.is_some() {
+        base.node_space_cap = over.node_space_cap;
+    }
     override_if_some(&mut base.deploy_fee, over.deploy_fee);
     override_if_some(&mut base.deploy_nonce, over.deploy_nonce);
     override_if_some(&mut base.deploy_construct_argv, over.deploy_construct_argv);
@@ -581,7 +606,7 @@ fn parse(path: &Path) -> Result<FitshToml, String> {
 
     let target = parse_build_target(&cx, raw.build.as_ref())?;
     let header_paths = parse_header_paths(&cx, raw.header)?;
-    let node_api = parse_node_api(&cx, raw.node)?;
+    let (node_api, node_space_cap) = parse_node(&cx, raw.node)?;
     let deploy = parse_deploy(&cx, raw.deploy)?;
     let unlock = parse_unlock(&cx, raw.unlock)?;
 
@@ -602,6 +627,7 @@ fn parse(path: &Path) -> Result<FitshToml, String> {
         target,
         header_paths,
         node_api,
+        node_space_cap,
         deploy_fee: deploy.fee,
         deploy_nonce: deploy.nonce,
         deploy_construct_argv: deploy.construct_argv,
@@ -827,10 +853,16 @@ fn parse_header_paths(cx: &Ctx, header: Option<RawHeader>) -> Result<Vec<PathBuf
     Ok(out)
 }
 
-/// `[node] api` — the fullnode HTTP base for `fitshc deploy`.
-fn parse_node_api(cx: &Ctx, node: Option<RawNode>) -> Result<Option<String>, String> {
-    node.and_then(|n| n.api)
-        .map(|api| {
+/// `[node]` — api URL and optional space_cap ceilings for `fitshc check`.
+fn parse_node(
+    cx: &Ctx,
+    node: Option<RawNode>,
+) -> Result<(Option<String>, Option<NodeSpaceCap>), String> {
+    let Some(node) = node else {
+        return Ok((None, None));
+    };
+    let api = match node.api {
+        Some(api) => {
             // IA-DEPLOY-01: the deploy quote fetch (`deploy::http_get`) speaks
             // plain HTTP only, so an `https://` api would load here and then be
             // guaranteed to fail at run time. Reject the scheme at load with a
@@ -843,16 +875,23 @@ fn parse_node_api(cx: &Ctx, node: Option<RawNode>) -> Result<Option<String>, Str
                 ));
             }
             if api.starts_with("http://") {
-                Ok(api.trim_end_matches('/').to_string())
+                Some(api.trim_end_matches('/').to_string())
             } else {
-                Err(cx.err_at(
+                return Err(cx.err_at(
                     "node",
                     "api",
                     format!("api must be an http:// URL, got \"{api}\""),
-                ))
+                ));
             }
-        })
-        .transpose()
+        }
+        None => None,
+    };
+    let space_cap = node.space_cap.map(|c| NodeSpaceCap {
+        contract_size: c.contract_size,
+        function_size: c.function_size,
+        calc_image_max: c.calc_image_max,
+    });
+    Ok((api, space_cap))
 }
 
 /// The validated `[deploy]` section.
@@ -870,7 +909,7 @@ fn parse_deploy(cx: &Ctx, deploy: Option<RawDeploy>) -> Result<DeploySection, St
     let deploy = deploy.as_ref();
     let fee = deploy.and_then(|d| d.fee.clone());
     if let Some(fee) = &fee {
-        Amount::from(fee.as_str())
+        crate::amount_lit::parse_amount_lit(fee.as_str())
             .map_err(|e| cx.err_at("deploy", "fee", format!("invalid amount \"{fee}\": {e}")))?;
     }
     let nonce = deploy.and_then(|d| d.nonce);
@@ -901,7 +940,7 @@ fn parse_deploy(cx: &Ctx, deploy: Option<RawDeploy>) -> Result<DeploySection, St
     let protocol_cost = deploy
         .and_then(|d| d.protocol_cost.clone())
         .map(|v| {
-            Amount::from(v.as_str()).map_err(|e| {
+            crate::amount_lit::parse_amount_lit(v.as_str()).map_err(|e| {
                 cx.err_at(
                     "deploy",
                     "protocol_cost",
@@ -951,7 +990,7 @@ fn parse_unlock(cx: &Ctx, unlock: Option<RawUnlock>) -> Result<UnlockSection, St
     }
     let fee = unlock.and_then(|u| u.fee.clone());
     if let Some(fee) = &fee {
-        Amount::from(fee.as_str())
+        crate::amount_lit::parse_amount_lit(fee.as_str())
             .map_err(|e| cx.err_at("unlock", "fee", format!("invalid amount \"{fee}\": {e}")))?;
     }
     let gas_max = unlock.and_then(|u| u.gas_max);
@@ -1000,7 +1039,7 @@ fn parse_unlock(cx: &Ctx, unlock: Option<RawUnlock>) -> Result<UnlockSection, St
     for pay in unlock.and_then(|u| u.hac.clone()).unwrap_or_default() {
         pay_to("hac", &pay.to)?;
         let amount = amount_text(&pay.amount);
-        Amount::from(amount.as_str())
+        crate::amount_lit::parse_amount_lit(amount.as_str())
             .map_err(|e| cx.err_at("unlock", "hac", format!("invalid amount \"{amount}\": {e}")))?;
         hac.push(UnlockPay { to: pay.to, amount });
     }

@@ -691,8 +691,8 @@ pub(crate) fn hygienic_keep_positions(tokens: &[Token]) -> HashSet<usize> {
                     }
                 } else if decl_pending {
                     // The binding name itself renames; its colon (if any)
-                    // starts the annotation type.
-                    decl_pending = false;
+                    // starts the annotation type. (decl_pending is cleared
+                    // for every identifier by the arm-final store below.)
                     ann_colon = true;
                 } else if matches!(groups.last(), Some(Group::CtorBrace | Group::StructBrace))
                     && matches!(prev, Some(Partition('{') | Partition(',')))

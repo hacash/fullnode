@@ -132,13 +132,11 @@ fn prepare_in(dir_name: &str) -> (PathBuf, testrt_front::PreparedFile, SimExec) 
         prepared.state.height.saturating_sub(k + 1),
     )
     .expect("base chain");
-    let mut ts = prepared.base_timestamp;
     testrt_front::execute_prelude(
         &mut exec,
         &sec.prelude_steps,
         &sec.names,
         &prepared.fee,
-        &mut ts,
         false,
     )
     .expect("prelude steps");
@@ -315,16 +313,15 @@ fn render_call_path_pins_the_plan_form_with_real_names() {
             prepared.state.height.saturating_sub(k + 1),
         )
         .expect("base chain");
-        let mut ts = prepared.base_timestamp;
         testrt_front::execute_prelude(
             &mut exec,
             &sec.prelude_steps,
             &sec.names,
             &prepared.fee,
-            &mut ts,
             false,
         )
         .expect("prelude steps");
+        let ts = exec.chain.next_timestamp();
         (ep, prepared, exec, ts)
     };
     let _ = entry;
@@ -474,10 +471,9 @@ fn receipt_failure_report_appends_the_full_chain_with_real_names() {
         .iter()
         .find(|r| r.name == "root_receipt_chain")
         .expect("root");
-    let raw = run_root(&mut host, Arc::from(root_p.codes.clone())).expect_err("root must fail");
-    let root_obs = host
-        .take_root_exit_obs()
-        .expect("the failed root records an observation");
+    let (raw_res, root_obs) = run_root(&mut host, Arc::from(root_p.codes.clone()));
+    let raw = raw_res.expect_err("root must fail");
+    let root_obs = root_obs.expect("the failed root records an observation");
 
     // Same assembly as run_test_file's Err arm: real sourcemap + most recent failed receipt.
     let failed_receipt = host
@@ -494,7 +490,7 @@ fn receipt_failure_report_appends_the_full_chain_with_real_names() {
         &|addr| {
             vm::ContractAddress::from_addr(*addr)
                 .ok()
-                .and_then(|c| host.chain.chain.contract_sto(&c).ok().flatten())
+                .and_then(|c| host.chain.contract_sto(&c).ok().flatten())
         },
     );
     // Real-name pin precondition: Inner's function is registered under its selector.

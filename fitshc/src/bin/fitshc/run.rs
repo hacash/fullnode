@@ -92,8 +92,9 @@ pub(super) fn cmd_run(args: &[String]) -> Result<(), String> {
                 cap: &cap,
                 strict: common.strict,
                 cache_root: None,
-                no_cache: false,
+                no_cache: common.no_cache,
                 rustc_pin: None,
+                versions: None,
             }
             .build()?;
             println!(

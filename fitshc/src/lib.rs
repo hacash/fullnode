@@ -12,6 +12,7 @@
 //! kernel manifests are written next to the contract. Nodes and consensus
 //! never build kernels — only this CLI does.
 
+pub mod amount_lit;
 pub mod burn_gates;
 pub mod burn_wire;
 pub mod callplan;
@@ -69,29 +70,26 @@ pub struct BuildConfig {
     /// `--body name=path` overrides (T2: body files of bodyless
     /// `function`/`abstract` declarations; default: sibling `<name>.fi`).
     pub body_overrides: BTreeMap<String, PathBuf>,
-    /// `--use-cache`: prefer prebuilt `.hcf1`/`.elf` artifacts over the
-    /// sources (which stay the fallback when no artifact exists).
-    pub use_cache: bool,
+    /// `--prefer-artifacts`: prefer prebuilt `.hcf1`/`.elf` artifacts over
+    /// the sources (which stay the fallback when no artifact exists).
+    pub prefer_artifacts: bool,
     /// Rebuild core/compiler_builtins for the C profiles too.
     pub strict: bool,
     /// Packing defaults for bare `.elf` inputs (profile, IO sizes, mem).
     pub elf_defaults: ElfDefaults,
-    /// Cache root override for the shared kernel cache (`$FITSHC_CACHE` by
-    /// default on that path). Retained but currently not wired: the engine
-    /// ignores this field and every build uses a private temp directory.
+    /// Cache root override for the shared kernel cache (`$FITSHC_CACHE` /
+    /// `$XDG_CACHE_HOME/fitshc` / `~/.cache/fitshc` by default).
     pub cache_root: Option<PathBuf>,
-    /// Never read or write the shared cache (release pipelines). Retained
-    /// but currently not wired: there is no shared cache to bypass.
+    /// Never read or write the shared cache (release pipelines /
+    /// `FITSHC_NO_CACHE=1`).
     pub no_cache: bool,
-    /// Accepted and ignored (the compile itself writes no files): the CLI's
-    /// build command stages `<name>.hcf1` + the manifest itself through
-    /// `publish::Publish` after the compile returns, so the flag's on/off
-    /// state never changes what a compile produces. Every
-    /// [`KernelArtifact::hcf1_path`] stays `None`.
-    pub emit_artifacts: bool,
-    /// Accepted and ignored (see [`BuildConfig::emit_artifacts`]): the side
-    /// artifacts are staged by the caller, not by the compile.
-    pub artifact_dir: Option<PathBuf>,
+    /// Pre-probed toolchain versions for this command (B10). Propagated into
+    /// every rust kernel build so `rustc`/`cargo --version` run once.
+    pub toolchain_versions: Option<(String, String)>,
+    /// In-command rust-kernel reuse map (B3/B9). Keyed by identity
+    /// (canonical source + meta text + strict + recipe id).
+    pub kernel_reuse:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, KernelArtifact>>>,
     /// `[toolchain] rustc` from fitsh.toml: exact `major.minor.patch`. When
     /// set, kernel builds run under `RUSTUP_TOOLCHAIN=<version>` and the
     /// probed rustc must report exactly that version.
@@ -146,13 +144,15 @@ impl Default for BuildConfig {
         BuildConfig {
             overrides: BTreeMap::new(),
             body_overrides: BTreeMap::new(),
-            use_cache: false,
+            prefer_artifacts: false,
             strict: false,
             elf_defaults: ElfDefaults::default(),
             cache_root: None,
             no_cache: false,
-            emit_artifacts: true,
-            artifact_dir: None,
+            toolchain_versions: None,
+            kernel_reuse: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             rustc_pin: None,
             header_check: false,
             assert_lines: false,
@@ -195,13 +195,11 @@ pub struct KernelArtifact {
     pub recipe: Option<String>,
     /// Container bytes as injected into the contract.
     pub container_bytes: Vec<u8>,
-    /// Cache/build directory (rust-source kernels only).
+    /// Cache/build directory (rust-source kernels only; retained shared
+    /// cache entry when present).
     pub build_dir: Option<PathBuf>,
-    /// Where the packed `.hcf1` was written (when artifacts are emitted).
-    /// Always `None` today: the compile writes no artifacts (see
-    /// [`BuildConfig::emit_artifacts`]); the CLI build stages the `.hcf1`
-    /// itself and reads this field only to honor its never-overwrite law.
-    pub hcf1_path: Option<PathBuf>,
+    /// Transitive source deps from rustc dep-info (rust-source kernels).
+    pub deps: Vec<(PathBuf, String)>,
 }
 
 /// T2: resolve the contract's bodyless `function`/`abstract` declarations to
@@ -404,7 +402,7 @@ fn decoded_artifact(
         recipe: None,
         container_bytes,
         build_dir: None,
-        hcf1_path: None,
+        deps: Vec::new(),
     }
 }
 
@@ -519,6 +517,18 @@ pub fn compile_fitsh_tests_with_calcs(
 /// Build one rust-source kernel: the build-engine call plus its
 /// provenance-rich [`KernelArtifact`] face. Returns `(artifact, container
 /// bytes)`.
+fn kernel_reuse_key(path: &Path, meta: &crate::meta::KernelMeta, strict: bool) -> String {
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let recipe = meta.profile.recipe(strict);
+    format!(
+        "{}\0{}\0{}\0{}",
+        canon.display(),
+        meta.cache_key_text(),
+        strict,
+        recipe.id
+    )
+}
+
 fn build_rs_kernel(
     name: &str,
     origin: &'static str,
@@ -528,6 +538,16 @@ fn build_rs_kernel(
     cfg: &BuildConfig,
     cap: &SpaceCap,
 ) -> Result<(KernelArtifact, Vec<u8>), String> {
+    let identity = kernel_reuse_key(&path, meta, cfg.strict);
+    if let Ok(guard) = cfg.kernel_reuse.lock() {
+        if let Some(hit) = guard.get(&identity) {
+            let mut artifact = hit.clone();
+            artifact.name = name.to_string();
+            artifact.origin = origin;
+            let bytes = artifact.container_bytes.clone();
+            return Ok((artifact, bytes));
+        }
+    }
     let req = KernelBuildRequest {
         name,
         source_path: &path,
@@ -538,6 +558,7 @@ fn build_rs_kernel(
         cache_root: cfg.cache_root.clone(),
         no_cache: cfg.no_cache,
         rustc_pin: cfg.rustc_pin.clone(),
+        versions: cfg.toolchain_versions.clone(),
     };
     let built = req.build()?;
     let artifact = KernelArtifact {
@@ -558,11 +579,12 @@ fn build_rs_kernel(
         cargo_version: Some(built.versions.1.clone()),
         recipe: Some(meta.profile.as_str().to_string()),
         container_bytes: built.container_bytes.clone(),
-        // Private build dirs are deleted before returning; do
-        // not record a path that no longer exists.
         build_dir: built.build_dir_retained.then_some(built.build_dir),
-        hcf1_path: None,
+        deps: built.deps,
     };
+    if let Ok(mut guard) = cfg.kernel_reuse.lock() {
+        guard.entry(identity).or_insert_with(|| artifact.clone());
+    }
     Ok((artifact, built.container_bytes))
 }
 
@@ -689,11 +711,22 @@ pub(crate) fn compile_fitsh_calcs_inner(
     let requests: Vec<CalcRequest> =
         vm::fitshc::collect_calc_requests_tokens(&scan_tokens, &scan_spans)
             .map_err(|e| e.to_string())?;
-    let resolutions = resolve_requests(fitsh_path, &requests, &cfg.overrides, cfg.use_cache)?;
+    let resolutions =
+        resolve_requests(fitsh_path, &requests, &cfg.overrides, cfg.prefer_artifacts)?;
 
     let mut pairs: Vec<(String, Vec<u8>)> = Vec::new();
     let mut artifacts = Vec::new();
     let mut warnings = Vec::new();
+    // Non-rust resolutions stay sequential; rust sources fan out (B4).
+    let mut rust_jobs: Vec<(
+        usize,
+        String,
+        PathBuf,
+        crate::meta::KernelMeta,
+        bool,
+        &'static str,
+    )> = Vec::new();
+    let mut slots: Vec<Option<(KernelArtifact, Vec<u8>)>> = Vec::with_capacity(resolutions.len());
     for (name, res) in resolutions {
         let origin = res.origin();
         match res {
@@ -702,31 +735,26 @@ pub(crate) fn compile_fitsh_calcs_inner(
                 meta,
                 has_input,
             } => {
-                let (artifact, bytes) =
-                    build_rs_kernel(&name, origin, path, &meta, has_input, cfg, cap)?;
-                artifacts.push(artifact);
-                pairs.push((name, bytes));
+                let idx = slots.len();
+                slots.push(None);
+                rust_jobs.push((idx, name, path, meta, has_input, origin));
             }
             Resolution::Container(path) => {
                 let (c, bytes) = crate::resolve::load_container_file(&path, cap)?;
-                artifacts.push(decoded_artifact(&name, origin, path, &c, bytes.clone()));
-                pairs.push((name, bytes));
+                slots.push(Some((
+                    decoded_artifact(&name, origin, path, &c, bytes.clone()),
+                    bytes,
+                )));
             }
             Resolution::Elf(path) => {
                 let (c, bytes) = crate::resolve::pack_elf_file(&path, &cfg.elf_defaults, cap)?;
-                artifacts.push(decoded_artifact(&name, origin, path, &c, bytes.clone()));
-                pairs.push((name, bytes));
+                slots.push(Some((
+                    decoded_artifact(&name, origin, path, &c, bytes.clone()),
+                    bytes,
+                )));
             }
             Resolution::FitshBody { req } => {
-                // Native fitsh kernel body: lower with the fitsh→RV64IM
-                // backend. Metadata comes from the body's leading
-                // `// fitshc:` comment block (same schema as rust kernels);
-                // errors keep the function name for pointing at the source.
                 let meta = crate::meta::fitsh_body_meta(fitsh_path, source, &req.name)?;
-                // C3-R2: the kernel body's struct table, built from the same
-                // flavor-stripped stream the compiler sees, under the real
-                // D-S20 scope law (file table + the owning block's table).
-                // Mainline passed no struct table into the pre-lowering.
                 let kernel_structs = vm::fitshc::parse_top::kernel_struct_env_for_kernel(
                     &scan_tokens,
                     &req.name,
@@ -742,16 +770,58 @@ pub(crate) fn compile_fitsh_calcs_inner(
                     &kernel_structs,
                 )?;
                 let c = vm::fitshc::kernel::decode_container(&bytes).map_err(|e| e.to_string())?;
-                artifacts.push(decoded_artifact(
-                    &name,
-                    origin,
-                    fitsh_path.to_path_buf(),
-                    &c,
-                    bytes.clone(),
-                ));
-                pairs.push((name, bytes));
+                slots.push(Some((
+                    decoded_artifact(&name, origin, fitsh_path.to_path_buf(), &c, bytes.clone()),
+                    bytes,
+                )));
             }
         }
+    }
+    if rust_jobs.len() <= 1 {
+        for (idx, name, path, meta, has_input, origin) in rust_jobs {
+            let (artifact, bytes) =
+                build_rs_kernel(&name, origin, path, &meta, has_input, cfg, cap)?;
+            slots[idx] = Some((artifact, bytes));
+        }
+    } else {
+        use std::sync::Mutex;
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        let slot_results: Mutex<Vec<(usize, KernelArtifact, Vec<u8>)>> = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for (idx, name, path, meta, has_input, origin) in &rust_jobs {
+                scope.spawn(|| {
+                    if first_err.lock().ok().and_then(|g| g.clone()).is_some() {
+                        return;
+                    }
+                    match build_rs_kernel(name, *origin, path.clone(), meta, *has_input, cfg, cap) {
+                        Ok((artifact, bytes)) => {
+                            if let Ok(mut g) = slot_results.lock() {
+                                g.push((*idx, artifact, bytes));
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut g) = first_err.lock() {
+                                if g.is_none() {
+                                    *g = Some(e);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = first_err.into_inner().ok().and_then(|x| x) {
+            return Err(e);
+        }
+        for (idx, artifact, bytes) in slot_results.into_inner().unwrap_or_default() {
+            slots[idx] = Some((artifact, bytes));
+        }
+    }
+    for slot in slots {
+        let (artifact, bytes) = slot.expect("resolution slot filled");
+        let name = artifact.name.clone();
+        artifacts.push(artifact);
+        pairs.push((name, bytes));
     }
 
     let inject: Vec<(&str, Vec<u8>)> = pairs.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
@@ -817,7 +887,6 @@ pub(crate) fn compile_fitsh_calcs_inner(
     let func_sources =
         contractmap_sources(body_sources, &output, &fitsh_path.display().to_string());
 
-    let _ = cfg.emit_artifacts;
     Ok((output, flavor, artifacts, warnings, func_sources))
 }
 

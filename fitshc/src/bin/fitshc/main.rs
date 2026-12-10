@@ -32,13 +32,16 @@
 mod build;
 mod burn;
 mod call;
+mod check;
 mod cli_common;
 mod deploy;
 mod image;
+mod init;
 mod pack;
 mod run;
 mod test;
 mod unlock;
+mod update;
 mod verify;
 
 use std::collections::BTreeMap;
@@ -54,20 +57,26 @@ fn usage() {
     println!(
         "fitshc — FitSH compiler & rv64im calc kernel builder\n\
          \n\
+         Product boundary: fitshc builds unsigned transaction packages and\n\
+         locally reproducible runs; signing and broadcast are external.\n\
+         \n\
          USAGE:\n\
+         \x20   fitshc init [dir] [--kind contract|lockscript] [--force]  scaffold a minimal project\n\
          \x20   fitshc build [file.fitsh] [--unit Name] [flags]           compile one unit (default: last principal, release)\n\
          \x20   fitshc build --all                                        compile [project] entries of the pack\n\
          \x20   fitshc burn <file.fitsh> --unit Unit@instance [flags]     burn bindings into the template (writes <target>/<flavor>/<unit>@<instance>.code|.lockscript)\n\
-         \x20   fitshc deploy [--unit Name] [--by addr] [--debug]         unsigned contract deploy transaction\n\
-         \x20   fitshc unlock [--unit Name | --address addr] --leaf <name|index> [--by addr]\n\
-         \x20       [--sign addr] [--witness <fitsh values>] [--hac to=addr,amount=1:248]\n\
+         \x20   fitshc check [--unit Name] [--flavor release|debug]       preflight .code against [node] space_cap / fee notes\n\
+         \x20   fitshc deploy [--unit Name|Unit@i] [--by addr] [--check]  unsigned contract deploy transaction\n\
+         \x20   fitshc update --unit Name --old <old.code> --by addr [--to addr]  unsigned contract upgrade (diff edit)\n\
+         \x20   fitshc unlock [--unit Name|Unit@i | --address addr] --leaf <name|index> [--by addr]\n\
+         \x20       [--simulate] [--sign <account>] [--witness <fitsh values>] [--hac to=addr,amount=1hac]\n\
          \x20       [--sat to=addr,amount=N] [--asset to=addr,serial=N,amount=N]\n\
          \x20       [--diamond to=addr,names=AAAAAA+BBBBBB]\n\
          \x20   fitshc verify [<file.fitsh>] [--code <file>] [flags]     recompile & compare .code/.lockscript bytes\n\
-         \x20   fitshc test <file.test.fitsh|dir> [--state s.json] [flags]  run tests (a pack dir runs [test] files)\n\
+         \x20   fitshc test <file.test.fitsh|dir> [--state s.json] [flags]  run tests (default debug; --release for deploy bytes)\n\
          \x20   fitshc gas-report <lock|dir>... [--json] [--segments]    read-only gas buckets from lock files\n\
          \x20   fitshc call [file.fitsh] <func> [flags]                   call a function in local simulation\n\
-         \x20   fitshc gas [file.fitsh] <func> [flags]                    same, with gas buckets\n\
+         \x20   fitshc gas [file.fitsh] <func> [flags]                    same as call, always prints gas buckets\n\
          \x20   fitshc pack <kernel.elf> [flags]                          pack ELF → verified .hcf1\n\
          \x20   fitshc image <kernel.rs> [-o file] [--hex]                .rs → function rv64im container bytes\n\
          \x20   fitshc run <kernel.rs|kernel.hcf1|kernel.elf> [flags]     build + execute a kernel locally\n\
@@ -75,6 +84,12 @@ fn usage() {
          \x20   fitshc fn <file.fitsh> --all --json                       size table of every function\n\
          \x20   fitshc show [file] [name] --as <view> [flags]             view a file by type\n\
          \x20   fitshc fmt <file.fitsh|file.fi> [--check] [--tab]         format the source\n\
+         \n\
+         GAS TOOLING:\n\
+         \x20   call            one local call (optional gas via the same flags)\n\
+         \x20   gas             same as call, always prints gas buckets\n\
+         \x20   gas-report      aggregate buckets from lock files (never runs a test)\n\
+         \x20   --gas-max N     call/gas/test budget (0..=99); deploy/unlock also read [deploy]/[unlock] gas_max\n\
          \n\
          INSPECTION (fn/show/fmt):\n\
          \x20   fn compiles only the named function — errors elsewhere don't block it.\n\
@@ -86,7 +101,7 @@ fn usage() {
          \x20   2. a '{{ ... }}' fitsh kernel body (lowers natively)\n\
          \x20   3. <name>.rs / calc/<name>.rs    rust kernel, auto-compiled (metadata in '// fitshc:' header)\n\
          \x20   4. <name>.hcf1 / <name>.elf      prebuilt artifacts\n\
-         \x20   --use-cache (build/verify) moves the prebuilt artifacts to the front; the\n\
+         \x20   --prefer-artifacts (build/verify; alias --use-cache) moves the prebuilt artifacts to the front; the\n\
          \x20   fitsh body and the sources stay the fallback when no artifact exists\n\
          \n\
          BODY FILES (function/abstract <name> declared without '{{ ... }}'):\n\
@@ -112,10 +127,12 @@ fn usage() {
          \x20   --calc name=path   explicit kernel override (repeatable; build only)\n\
          \x20   --body name=path   explicit function body-file override (repeatable; build only)\n\
          \x20   --header-check      enable the cross-contract call checks (build/verify)\n\
-         \x20   --use-cache        prefer prebuilt .hcf1/.elf over the sources and the body (build/verify)\n\
+         \x20   --prefer-artifacts prefer prebuilt .hcf1/.elf over the sources and the body (build/verify)\n\
+         \x20   --use-cache        deprecated alias of --prefer-artifacts\n\
+         \x20   --no-cache         disable the shared kernel build cache (build/image/run/burn)\n\
          \x20   --strict           rebuild core/compiler_builtins (rv64imc/b: drops prebuilt +A caveat)\n\
          \x20   --in N --out N     IO sizes for bare .elf packing (default 1024/1024)\n\
-         \x20   --profile P        rv64im (v1 admits only this; default rv64im)\n\
+         \x20   --profile P        rv64im|rv64imb|rv64imc|rv64imcb (default rv64im; hash rejected)\n\
          \x20   --mem auto|N       memory window for .elf packing (default auto)\n\
          \x20   --no-input         image/run: the .rs kernel takes only `out` (zero-arg form)\n\
          \x20   --hex              image: also print the container as 0x… on stdout\n\
@@ -163,9 +180,12 @@ fn main() {
         return;
     }
     let result = match args[1].as_str() {
+        "init" => init::cmd_init(&args[2..]),
         // `build` may omit the file: fitsh.toml [project] main supplies it.
         "build" => build::cmd_build(&args[2..]),
+        "check" => check::cmd_check(&args[2..]),
         "deploy" => deploy::cmd_deploy(&args[2..]),
+        "update" => update::cmd_update(&args[2..]),
         "unlock" => unlock::cmd_unlock(&args[2..]),
         // PLAN T8: test / call / gas / fn / show resolve a missing file
         // argument the same way (the commands themselves own the fallback —

@@ -150,6 +150,7 @@ fn prepare_section(
     // ---- test-body units + main points (static checks) ----
     let prepared_roots = compile_test_roots(
         &rt,
+        &names,
         RootUnitInputs {
             consts: &consts,
             inline_unit: &inline_unit,
@@ -289,8 +290,10 @@ fn resolve_section_roles<'a>(
                 main_refs.push(name);
             }
         }
-        // F8.10: `test.submit("<name>", …)` also classifies the named
-        // function as a maincall (the inline envelope primitive).
+        // F8.10: the inline `test.submit` primitive (the T5 map form) also
+        // classifies the named function as a maincall; positional spellings
+        // are retired to a directed error and call-less maps ride the
+        // envelope-only track.
         for name in collect_submit_refs(&f.body_tokens, &f.body_spans, file)? {
             if !main_refs.contains(&name) {
                 main_refs.push(name);
@@ -467,6 +470,7 @@ struct RootUnitInputs<'a> {
 /// runtime burn at execution).
 fn compile_test_roots(
     rt: &SectionRt,
+    names: &Names,
     units: RootUnitInputs<'_>,
     maincalls: &BTreeMap<String, MaincallTemplate>,
     main_refs: &[String],
@@ -485,10 +489,9 @@ fn compile_test_roots(
         check_deploy_site_arity(&f.body_tokens, &f.body_spans)?;
         let mut unit = inline_unit.to_vec();
         unit.insert(0, f.to_splice_fn(file)?);
-        // plan §domain-table: the root unit projects ONLY the injected main/test
-        // slot bindings (declared by the segment's lib rows); link and
-        // account rows stay address values.
-        let libs = root_libs(rt);
+        // T3: root projects every lib row (+ __main__@0); main/test stay on
+        // the external seam, user slots carry resolved addresses when known.
+        let libs = root_libs(rt, names);
         // M2-core: the section's struct table rides this root's compile
         // state (schemas + this signature's L1 shapes).
         let structs = rt
@@ -960,7 +963,6 @@ pub fn execute_prelude(
     steps: &[PreparedStep],
     names: &Names,
     fee: &Amount,
-    timestamp: &mut u64,
     debug_mode: bool,
 ) -> Result<(), String> {
     for dep in steps {
@@ -978,8 +980,8 @@ pub fn execute_prelude(
             None => continue, // unreachable: no code bytes ⇒ contract payload
         };
         let protocol_cost = crate::plan::estimate_deploy_cost(&sto, fee, dep.nonce, &dep.construct);
-        let t = *timestamp;
-        *timestamp += 1;
+        // W1: one counter — chain.alloc_timestamp() (no host/prelude twin).
+        let t = chain.alloc_timestamp();
         let txobj = txbuild::build_deploy_tx(
             names,
             &dep.by,
@@ -1057,48 +1059,111 @@ pub struct CallPrelude {
 /// as `fitshc test` (BTP T6). `extras` is the `--deploy Name=path` list,
 /// appended after every section's steps. `cli` carries level-4 CLI overrides
 /// (`--addr` / `--const`) folded identically to `fitshc test`.
+/// T7: compile/overlay policy for call/gas. Defaults preserve today's
+/// Release overlay + L2 + no assert-lines behavior.
+#[derive(Debug, Clone)]
+pub struct CallRunPolicy {
+    pub debug_overlay: bool,
+    pub assert_lines: bool,
+    pub require_as_assert: bool,
+    pub guard_level: vm::lang::syntax::GuardLevel,
+}
+
+impl Default for CallRunPolicy {
+    fn default() -> Self {
+        Self {
+            debug_overlay: false,
+            assert_lines: false,
+            require_as_assert: false,
+            guard_level: vm::lang::syntax::GuardLevel::L2,
+        }
+    }
+}
+
 pub fn prepare_call_prelude(
     entry: &Path,
     state_text: &str,
     extras: &[(String, PathBuf)],
     cli: &RunOverrides,
 ) -> Result<CallPrelude, String> {
+    prepare_call_prelude_ex(
+        entry,
+        state_text,
+        extras,
+        cli,
+        None,
+        false,
+        CallRunPolicy::default(),
+    )
+}
+
+/// Like [`prepare_call_prelude`], with optional entry `.code` artifact and
+/// verbose source/artifact reporting (U2).
+pub fn prepare_call_prelude_ex(
+    entry: &Path,
+    state_text: &str,
+    extras: &[(String, PathBuf)],
+    cli: &RunOverrides,
+    entry_code: Option<PathBuf>,
+    verbose: bool,
+    policy: CallRunPolicy,
+) -> Result<CallPrelude, String> {
     let file = entry.display().to_string();
     let state = parse_state_json(state_text)?;
-    let source = std::fs::read_to_string(entry).map_err(|e| format!("reading {file}: {e}"))?;
-    // Release overlay: the call/gas preparation reads `fitsh.release.toml`
-    // (src maps, addr tables, const overrides).
-    let toml = release_toml(entry)?;
+    let toml = if policy.debug_overlay {
+        debug_toml(entry)?
+    } else {
+        release_toml(entry)?
+    };
     // PLAN §value: the same const chain as the test track (toml < state.json < CLI).
     let const_overrides = merge_const_overrides(&[
         fitshcfg::const_scalar_overrides(&toml)?,
         state_const_layer(&state),
         cli.consts.clone(),
     ]);
-    let cfg = test_cfg(
-        &toml,
-        false,
-        false,
-        false,
-        // CHANGES C4 / C7: call/gas carries no level flag — the compiler
-        // default L2 (the test track resolves its own at the CLI layer).
-        vm::lang::syntax::GuardLevel::L2,
-        const_overrides.clone(),
-    )?;
-    let tc = crate::testrt::compile_fitsh_tests_cached(&source, entry, &cfg, &[])
-        .map_err(|e| with_prefix(&file, e))?;
-    let tests = &tc.tests_release;
-    let entry_contracts: Vec<String> = tests.contracts.iter().map(|(n, _)| n.clone()).collect();
+    // U2: with an entry `.code` artifact, skip compiling the entry source —
+    // the unit name is the artifact stem (or the entry file stem).
+    let entry_contracts: Vec<String> = if let Some(code) = &entry_code {
+        let stem = code
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("--code {}: missing file stem", code.display()))?;
+        // Strip `Unit@instance` → keep full stem as the deploy name.
+        vec![stem.to_string()]
+    } else {
+        let source = std::fs::read_to_string(entry).map_err(|e| format!("reading {file}: {e}"))?;
+        let cfg = test_cfg(
+            &toml,
+            policy.debug_overlay,
+            policy.assert_lines,
+            policy.require_as_assert,
+            policy.guard_level,
+            const_overrides.clone(),
+        )?;
+        let tc = crate::testrt::compile_fitsh_tests_cached(&source, entry, &cfg, &[])
+            .map_err(|e| with_prefix(&file, e))?;
+        let tests = if policy.debug_overlay {
+            &tc.tests_debug
+        } else {
+            &tc.tests_release
+        };
+        tests.contracts.iter().map(|(n, _)| n.clone()).collect()
+    };
 
+    let overlay = if policy.debug_overlay {
+        Overlay::Debug
+    } else {
+        Overlay::Release
+    };
     let mut ctx = PreludeCtx::new(
         entry,
         &entry_contracts,
         &state.addr,
-        false, // release artifacts
-        false, // no assert-line receipts on call/gas
-        false,
-        vm::lang::syntax::GuardLevel::L2,
-        Overlay::Release,
+        policy.debug_overlay,
+        policy.assert_lines,
+        policy.require_as_assert,
+        policy.guard_level,
+        overlay,
         true, // cross-section duplicate deploys reuse the first plan
         cli.addrs.clone(),
         const_overrides.clone(),
@@ -1111,14 +1176,14 @@ pub fn prepare_call_prelude(
         entry,
         &mut seen_sections,
         &mut section_origins,
-        false,
-        false,
-        vm::lang::syntax::GuardLevel::L2,
+        policy.assert_lines,
+        policy.require_as_assert,
+        policy.guard_level,
         // IMP-3: a clone — the folded chain also threads into
         // `parse_section_body` for every section below (value-less segment
         // consts ride the same feed the test path uses).
         const_overrides.clone(),
-        Overlay::Release,
+        overlay,
     )?;
     // `--deploy Name=path` extras: planned FIRST (their addresses join the
     // name table so in-section compiles backfill against them) but their
@@ -1194,9 +1259,18 @@ pub fn prepare_call_prelude(
         let name = entry_contracts.first().cloned().ok_or_else(|| {
             format!("{file}: no contract and no debug sections; nothing to deploy")
         })?;
+        // U2: `--code` loads the artifact without compiling the entry unit.
+        let lib_path = entry_code.as_ref().map(|p| p.display().to_string());
+        if verbose {
+            if let Some(p) = &lib_path {
+                eprintln!("fitshc: call source=artifact {p}");
+            } else {
+                eprintln!("fitshc: call source=source {}", entry.display());
+            }
+        }
         let spec = DeployRt {
             name,
-            lib_path: None,
+            lib_path,
             by: None,
             gas: None,
             construct: None,
@@ -1210,6 +1284,12 @@ pub fn prepare_call_prelude(
         sink.splice(0..0, extra_steps.drain(..));
         ctx.steps.extend(sink);
     } else {
+        if verbose && entry_code.is_some() {
+            eprintln!(
+                "fitshc: warning: --code ignored when the entry has debug sections \
+                 (section deploys own the prelude)"
+            );
+        }
         ctx.steps.append(&mut extra_steps);
     }
 

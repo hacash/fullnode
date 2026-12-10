@@ -814,7 +814,7 @@ fn other_names_cannot_take_the_injected_slots() {
         };
         assert!(err.contains("reserved injected slot"), "{line}: {err}");
     }
-    // A user-band row is a legal table entry (nothing projects it).
+    // A user-band row is a legal table entry (T3: projects into root libs).
     let rt = parse("\n    lib foo = 7\n    lib bar = 199\n").unwrap_or_else(|e| panic!("{e}"));
     let slots: Vec<(String, u8)> = rt.libs.iter().map(|l| (l.name.clone(), l.slot)).collect();
     assert_eq!(slots, [("foo".to_string(), 7), ("bar".to_string(), 199)]);
@@ -1753,4 +1753,222 @@ fn g13_varlen_head_advisory_rides_the_section_warnings() {
         "a legal table must stay warning-free: {:?}",
         prepared.sections[0].warnings
     );
+}
+
+// ---------------------------------------------------------------------------
+// F8.10 × T5: the inline `test.submit` primitive's map form (the runtime
+// hook's one named spelling — `hook_submit_map`). The frontend statically
+// extracts the `"call"` key's string-literal value for the role
+// classification; every non-static shape is a directed compile error.
+// ---------------------------------------------------------------------------
+
+const SUBMIT_MAP_SECTION: &str = r#"pragma fitsh 1.0.0
+debug sec {
+    lib main = 255
+    lib test = 254
+
+    function {CALLED}() {
+        var v = 1
+    }
+    function root_submit() {
+        var r = test.submit(map { "call": "add_ok_tx" })
+        assert r["ok"]
+    }
+}
+"#;
+
+fn prepare_submit(dir: &Path, name: &str, src: &str) -> Result<usize, String> {
+    write_file(dir, name, src);
+    prepare_file_in_flavor(
+        &dir.join(name),
+        "{}",
+        false,
+        false,
+        false,
+        vm::lang::syntax::GuardLevel::L2,
+        &Default::default(),
+    )
+    .map(|p| p.sections.len())
+}
+
+/// The T5 map form (`test.submit(map { "call": "add_ok_tx" })`) compiles and
+/// classifies the named function as a maincall: with the function declared
+/// the prepare succeeds; with it missing, the classification's own directed
+/// error names `main.add_ok_tx` — proving the name was actually collected,
+/// not merely tolerated.
+#[test]
+fn submit_map_form_compiles_and_collects_the_maincall_name() {
+    // Positive face: the named maincall is declared — the section prepares.
+    let src = SUBMIT_MAP_SECTION.replace("{CALLED}", "add_ok_tx");
+    let dir = include_dir("submit-map-ok");
+    prepare_submit(&dir, "ok.test.fitsh", &src)
+        .unwrap_or_else(|e| panic!("map-form submit must compile: {e}"));
+
+    // Negative face: the same section without the declaration — the
+    // collected name surfaces as the missing-maincall directed error.
+    let missing = src.replace("    function add_ok_tx() {\n        var v = 1\n    }\n", "");
+    let dir = include_dir("submit-map-missing");
+    let err = match prepare_submit(&dir, "missing.test.fitsh", &missing) {
+        Err(e) => e,
+        Ok(_) => panic!("an undeclared submit map name must fail the classification"),
+    };
+    assert!(
+        err.contains("main.add_ok_tx references no declared function"),
+        "{err}"
+    );
+}
+
+/// A variable first argument (`test.submit(m)`) is a directed compile
+/// error — F8.10's classification is compile-time, so the name must come
+/// from an inline map literal, and the error says so.
+#[test]
+fn submit_variable_argument_is_directed_to_the_inline_map_form() {
+    let dir = include_dir("submit-map-var");
+    let src = r#"pragma fitsh 1.0.0
+debug sec {
+    lib main = 255
+    lib test = 254
+
+    function add_ok_tx() {
+        var v = 1
+    }
+    function root_submit() {
+        var m = map { "call": "add_ok_tx" }
+        var r = test.submit(m)
+        assert r["ok"]
+    }
+}
+"#;
+    let err = match prepare_submit(&dir, "var.test.fitsh", src) {
+        Err(e) => e,
+        Ok(_) => panic!("a variable submit argument must be a directed compile error"),
+    };
+    assert!(
+        err.contains("statically known") && err.contains("map literal"),
+        "{err}"
+    );
+}
+
+/// The map form only classifies a STATIC name: a computed `"call"` value
+/// (here a variable reference) is a directed compile error naming the
+/// string-literal requirement. A map WITHOUT `"call"` is the envelope-only
+/// track (pinned separately below), so this test covers the non-literal
+/// face only.
+#[test]
+fn submit_map_non_literal_call_value_is_directed() {
+    // `"call"` bound to a variable — not statically known.
+    let dir = include_dir("submit-map-nonlit");
+    let src = r#"pragma fitsh 1.0.0
+debug sec {
+    lib main = 255
+    lib test = 254
+
+    function add_ok_tx() {
+        var v = 1
+    }
+    function root_submit() {
+        var name = "add_ok_tx"
+        var r = test.submit(map { "call": name })
+        assert r["ok"]
+    }
+}
+"#;
+    let err = match prepare_submit(&dir, "nonlit.test.fitsh", src) {
+        Err(e) => e,
+        Ok(_) => panic!("a computed \"call\" value must be a directed compile error"),
+    };
+    assert!(
+        err.contains("plain string literal") && err.contains("statically known"),
+        "{err}"
+    );
+}
+
+/// Retirement ruling 5: every positional `test.submit` spelling (the bare
+/// string and the two-positional shape) is a directed compile error — the
+/// runtime hook only accepts zero args or one map, so these spellings used
+/// to compile green and fault at run time. The copy names the three legal
+/// shapes (draft maincall, map form, envelope-only).
+#[test]
+fn submit_positional_spellings_retire_to_directed_errors() {
+    let body = |arg: &str| {
+        format!(
+            r#"pragma fitsh 1.0.0
+debug sec {{
+    lib main = 255
+    lib test = 254
+
+    function add_ok_tx() {{
+        var v = 1
+    }}
+    function root_submit() {{
+        var r = test.submit({arg})
+        assert r["ok"]
+    }}
+}}
+"#
+        )
+    };
+    for (tag, arg) in [
+        ("bare-string", r#""add_ok_tx""#),
+        ("two-positional", r#""add_ok_tx", []"#),
+    ] {
+        let dir = include_dir(&format!("submit-positional-{tag}"));
+        let src = body(arg);
+        let err = match prepare_submit(&dir, "positional.test.fitsh", &src) {
+            Err(e) => e,
+            Ok(_) => panic!("positional {tag} must be a directed compile error"),
+        };
+        assert!(
+            err.contains("positional test.submit(\"<name>\", …) is retired"),
+            "{tag}: {err}"
+        );
+        assert!(
+            err.contains("main.<name>(..)")
+                && err.contains("\"call\"")
+                && err.contains("envelope-only"),
+            "{tag} copy must name the three legal shapes: {err}"
+        );
+    }
+}
+
+/// Retirement ruling 6: a map literal WITHOUT a `"call"` key is
+/// envelope-only-with-overrides at runtime — the classification passes it
+/// on the same track as bare `test.submit()` (no name collected): the
+/// section prepares even though the name a positional spelling would have
+/// carried is nowhere declared.
+#[test]
+fn submit_map_without_call_is_envelope_only_and_collects_no_name() {
+    let dir = include_dir("submit-map-nocall");
+    let src = r#"pragma fitsh 1.0.0
+debug sec {
+    lib main = 255
+    lib test = 254
+
+    function root_submit() {
+        var r = test.submit(map { "gas": 60 })
+        assert r["ok"]
+    }
+}
+"#;
+    prepare_submit(&dir, "nocall.test.fitsh", src)
+        .unwrap_or_else(|e| panic!("a call-less map must ride the envelope-only track: {e}"));
+}
+
+/// Envelope-only submit does not regress: `test.submit()` in a root with no
+/// user-written maincall prepares unchanged (the U1 scaffold's spelling).
+#[test]
+fn submit_envelope_only_still_prepares() {
+    let dir = include_dir("submit-map-envelope");
+    let src = r#"pragma fitsh 1.0.0
+debug sec {
+    lib main = 255
+    lib test = 254
+
+    function root_envelope() {
+        assert test.submit()["ok"]
+    }
+}
+"#;
+    prepare_submit(&dir, "envelope.test.fitsh", src)
+        .unwrap_or_else(|e| panic!("envelope-only submit must still compile: {e}"));
 }

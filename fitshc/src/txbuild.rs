@@ -613,6 +613,29 @@ pub fn build_update_tx(
     Ok(tx)
 }
 
+/// Assemble one ContractUpdate transaction and stop before the signature.
+/// `TOP_ONLY_CAN_WITH_GUARD`: no transfers may be attached.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_update_tx(
+    main: Address,
+    fee: &Amount,
+    gas_max: u8,
+    timestamp: u64,
+    protocol_cost: Amount,
+    address: Address,
+    edit: ContractEdit,
+) -> Result<StdTransaction, String> {
+    let mut tx = StdTransaction::new_by(TX_TYPE_3, main, fee.clone(), timestamp);
+    tx.addrlist = field::AddrOrList::from_addr(main);
+    tx.gas_max = field::Uint1::from(gas_max);
+    let mut action = ContractUpdate::new();
+    action.protocol_cost = protocol_cost;
+    action.address = address;
+    action.edit = edit;
+    tx.push_action_in(std::sync::Arc::new(action));
+    Ok(tx)
+}
+
 /// Assemble one ContractDeploy transaction and stop before the signature.
 // P1 exception (clippy::too_many_arguments): fitshc tx-construction / test-front parameter table (toolchain)
 #[allow(clippy::too_many_arguments)]

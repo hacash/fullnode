@@ -8,7 +8,7 @@
 //! pinned against the VARIANT-SOURCE compile (the binding value written as
 //! the source default), which is non-circular by construction.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use field::Encode;
 use vm::lang::syntax::GuardLevel;
@@ -489,6 +489,7 @@ debug sec {
         state: Some(dir.join("state.json")),
         bless,
         locked,
+        ignore_lock_height: false,
         debug_mode: false,
         guards: Default::default(),
         selectors: Vec::new(),
@@ -648,6 +649,7 @@ debug sec {
             state: Some(dir.join("state.json")),
             bless: true,
             locked: false,
+            ignore_lock_height: false,
             debug_mode: false,
             guards: Default::default(),
             selectors: Vec::new(),
@@ -667,6 +669,7 @@ debug sec {
             state: Some(dir.join("state.json")),
             bless: false,
             locked: false,
+            ignore_lock_height: false,
             debug_mode: false,
             guards: Default::default(),
             selectors: Vec::new(),

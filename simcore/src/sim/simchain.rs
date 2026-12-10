@@ -485,7 +485,25 @@ impl SimChain {
     /// budget), so its VM must not depend on the metered thread-local pair
     /// that block execution installs (`execute_tx` / `advance`).
     pub fn assign_vm(&self, height: u64) -> Option<Box<dyn base::Vm>> {
-        self.vm_source.assign_vm(height)
+        self.assign_vm_with_diag(height, self.diag_level)
+    }
+
+    /// V7: assign a harness VM with an explicit diagnostic level (no
+    /// post-create `set_diag_level` patch-up).
+    pub fn assign_vm_with_diag(&self, height: u64, diag: VmDiagLevel) -> Option<Box<dyn base::Vm>> {
+        let mut vm = self.vm_source.assign_vm(height)?;
+        vm.set_diag_level(diag);
+        Some(vm)
+    }
+
+    /// Allocate the next transaction timestamp (strictly increasing).
+    pub fn alloc_timestamp(&mut self) -> u64 {
+        self.take_timestamp()
+    }
+
+    /// Seed the next timestamp (W1 / fitshc test track).
+    pub fn set_next_timestamp(&mut self, ts: u64) {
+        self.timestamp = ts;
     }
     fn reset_meter(&self) {
         *self.meter.lock().unwrap_or_else(|e| e.into_inner()) = VmGasUsage::default();

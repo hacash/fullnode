@@ -109,6 +109,8 @@ pub struct Receipt {
 pub trait ExecChain {
     /// Current block height.
     fn height(&self) -> u64;
+    /// W1: allocate the next transaction timestamp from the chain counter.
+    fn alloc_timestamp(&mut self) -> u64;
     /// Execute one signed transaction in a fresh block (height +1 per tx);
     /// on failure the block's writes are discarded and the receipt carries
     /// the error text.

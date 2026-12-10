@@ -200,9 +200,11 @@ const HOOK_THROW_TEXT: &str = "ActCallError(95): ThrowAbort(151): VM return fail
 const DEFERRED_FAIL_TEXT: &str = "VM return failed: nil";
 
 // ---------------------------------------------------------------------------
-// Harness. The shared fixtures (test_base_exec / host_lib_table /
-// new_host / direct_receipt) live in `super::testharness`; this file keeps
-// only its own scratch_dir / prepare_in / dispatch_maincall / segments_lines.
+// Harness. The shared fixtures (test_base_exec / new_host / direct_receipt)
+// live in `super::testharness`; this file keeps only its own scratch_dir /
+// prepare_in / dispatch_maincall / segments_lines. (The old shared
+// `host_lib_table` fixture retired with V5 — the host lib projection lives
+// on `backend::project_host_lib_table` now.)
 // ---------------------------------------------------------------------------
 
 fn scratch_dir(name: &str) -> PathBuf {
@@ -229,16 +231,15 @@ fn prepare_in(dir_name: &str) -> (PathBuf, testrt_front::PreparedFile, SimExec, 
     let prepared = testrt_front::prepare_file(&entry, STATE).expect("prepare_file");
     let sec = &prepared.sections[0];
     let mut exec = test_base_exec(prepared.state.height, sec, STATE);
-    let mut ts = prepared.base_timestamp;
     testrt_front::execute_prelude(
         &mut exec,
         &sec.prelude_steps,
         &sec.names,
         &prepared.fee,
-        &mut ts,
         false,
     )
     .expect("prelude steps");
+    let ts = exec.chain.next_timestamp();
     (entry, prepared, exec, ts)
 }
 
@@ -496,7 +497,8 @@ fn test_root_failure_text_is_the_normalized_raw_carrier() {
         .iter()
         .find(|r| r.name == "root_fail_require")
         .expect("root");
-    let err = run_root(&mut host, Arc::from(root_p.codes.clone())).expect_err("root must fail");
+    let (err_res, _) = run_root(&mut host, Arc::from(root_p.codes.clone()));
+    let err = err_res.expect_err("root must fail");
     assert_eq!(
         err, "require failed: 777u16",
         "the root-facing text strips the UserAbort carrier"

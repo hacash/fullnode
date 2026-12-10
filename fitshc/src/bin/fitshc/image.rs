@@ -59,8 +59,9 @@ pub(super) fn cmd_image(args: &[String]) -> Result<(), String> {
         cap: &cap,
         strict: common.strict,
         cache_root: None,
-        no_cache: false,
+        no_cache: common.no_cache,
         rustc_pin: None,
+        versions: None,
     }
     .build()?;
     // Same gate as a FitSH `= 0x` body. Fail before any output file exists.

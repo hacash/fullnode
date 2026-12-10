@@ -15,8 +15,53 @@ use std::fs;
 /// library / function by signature). Exit 0 on identity, 1 otherwise.
 /// All compared faces live under `<target>/<flavor>/` where `build` wrote
 /// them (`--code` names an arbitrary file instead).
+/// `-h` / `--help` page (C2): mirrors what `CommonArgs::parse` admits for
+/// `verify` (note: no `--no-cache` — verify never trusts nor writes the
+/// shared cache; no `-o` — use `--code`) and the main `fitshc --help`
+/// wording; keep them in sync.
+fn print_verify_usage() {
+    println!(
+        "fitshc verify — recompile and byte-compare against the built artifact\n\
+         (exit 0 on identity, 1 on any differing section)\n\
+         \n\
+         USAGE:\n\
+         \x20   fitshc verify <file.fitsh> [flags]\n\
+         \n\
+         FLAGS:\n\
+         \x20   --code <file>          bytes to compare (default <target>/<flavor>/<unit>.code,\n\
+         \x20                          `.lockscript` for lockscript units; explicit --code wins)\n\
+         \x20   --unit Name            select the unit when a file has several (default: last principal)\n\
+         \x20   --release / --debug    flavor override (verify default release; mutually exclusive)\n\
+         \x20   --addr Name=addr       inherit/library CONTRACT address (repeatable; else [addr])\n\
+         \x20   --const NAME=VAL       const override (repeatable; must match the artifact)\n\
+         \x20   --header-path <dir>    extra header search dir (repeatable; after [header] paths)\n\
+         \x20   --header-check         enable the cross-contract call checks (default off)\n\
+         \x20   --calc name=path       explicit kernel override (repeatable)\n\
+         \x20   --body name=path       explicit function body-file override (repeatable)\n\
+         \x20   --prefer-artifacts     prefer prebuilt .hcf1/.elf over sources and body (alias\n\
+         \x20                          --use-cache; resolution priority, not the build cache)\n\
+         \x20   --strict               rebuild core/compiler_builtins (rv64imc/b: drops prebuilt +A caveat)\n\
+         \x20   --profile P            rv64im|rv64imb|rv64imc|rv64imcb (default rv64im; hash rejected)\n\
+         \x20   --in N --out N         kernel IO byte sizes for bare .elf packing (default 1024/1024)\n\
+         \x20   --mem auto|N           memory window for bare .elf packing (default auto)\n\
+         \x20   --target <dir>         artifact root (default <fitsh.toml dir>/target, or [build] target)\n\
+         \x20   --state <file>         chain state JSON feeding the binding chain\n\
+         \x20   --guard-level L        runtime guard level 0-3 / L0-L3 (must match the artifact)\n\
+         \x20   --assert-as-require-line / --no-assert-as-require-line\n\
+         \x20                          assert/require rewrite overrides (must match the artifact)\n\
+         \x20   --require-as-assert / --no-require-as-assert\n\
+         \x20                          the inverse rewrite; mutually exclusive with the above\n\
+         \x20   --verbose              print resolved kernel details\n\
+         \x20   -h, --help             show this help message"
+    );
+}
+
 pub(super) fn cmd_verify(args: &[String]) -> Result<(), String> {
     let common = CommonArgs::parse(args, "verify")?;
+    if common.help {
+        print_verify_usage();
+        return Ok(());
+    }
     let debug_flavor = common.flavor_debug.unwrap_or(false);
     let flavor = flavor_of(debug_flavor);
     let (file_path, fcfg) = resolve_entry_file(common.rest.first(), flavor)?;
@@ -89,7 +134,7 @@ pub(super) fn cmd_verify(args: &[String]) -> Result<(), String> {
         sim_addrlist: false,
         overrides: common.overrides.clone(),
         body_overrides: fitshcfg::merge_bodies(common.body_overrides.clone(), &fcfg.body),
-        use_cache: common.use_cache,
+        prefer_artifacts: common.prefer_artifacts,
         strict,
         header_check: common.header_check,
         elf_defaults: common.elf_defaults.clone(),
@@ -97,10 +142,10 @@ pub(super) fn cmd_verify(args: &[String]) -> Result<(), String> {
         // --no-cache semantics: a verification never trusts a shared cache
         // entry, and writing one would be equally wrong.
         no_cache: true,
+        toolchain_versions: None,
+        kernel_reuse: Default::default(),
         // verify writes no artifacts — the .code under test must not be
         // silently refreshed by the very command checking it.
-        emit_artifacts: false,
-        artifact_dir: None,
         rustc_pin: fcfg.rustc.clone(),
         assert_lines,
         guard_level: common

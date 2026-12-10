@@ -92,7 +92,7 @@ pub fn resolve_requests(
     fitsh_path: &Path,
     requests: &[CalcRequest],
     overrides: &BTreeMap<String, PathBuf>,
-    use_cache: bool,
+    prefer_artifacts: bool,
 ) -> Result<Vec<(String, Resolution)>, String> {
     let dir = fitsh_path.parent().unwrap_or(Path::new("."));
     let mut out = Vec::new();
@@ -101,7 +101,7 @@ pub fn resolve_requests(
         if !seen.insert(req.name.clone()) {
             continue;
         }
-        let res = resolve_one(dir, req, overrides, use_cache)?;
+        let res = resolve_one(dir, req, overrides, prefer_artifacts)?;
         out.push((req.name.clone(), res));
     }
     Ok(out)
@@ -111,7 +111,7 @@ fn resolve_one(
     dir: &Path,
     req: &CalcRequest,
     overrides: &BTreeMap<String, PathBuf>,
-    use_cache: bool,
+    prefer_artifacts: bool,
 ) -> Result<Resolution, String> {
     let name = &req.name;
     let mut searched: Vec<String> = Vec::new();
@@ -124,13 +124,13 @@ fn resolve_one(
     // 2. native fitsh kernel body (no file needed). Default order: first
     //    source form; under `--use-cache` the prebuilt artifacts jump ahead
     //    of every source form.
-    if req.body.is_some() && !use_cache {
+    if req.body.is_some() && !prefer_artifacts {
         return Ok(Resolution::FitshBody { req: req.clone() });
     }
 
     // 3. `--use-cache`: pre-packed container and pre-compiled ELF before any
     //    source (the explicit "the build outputs are the deliverable" choice).
-    if use_cache {
+    if prefer_artifacts {
         let hcf1 = dir.join(format!("{name}.hcf1"));
         searched.push(hcf1.display().to_string());
         if hcf1.is_file() {
@@ -166,7 +166,7 @@ fn resolve_one(
     }
 
     // 6./7. prebuilt artifacts (default order: after the sources).
-    if !use_cache {
+    if !prefer_artifacts {
         let hcf1 = dir.join(format!("{name}.hcf1"));
         searched.push(hcf1.display().to_string());
         if hcf1.is_file() {
@@ -373,7 +373,7 @@ mod resolve_tests {
     }
 
     #[test]
-    fn use_cache_prefers_artifacts_and_falls_through_to_sources() {
+    fn prefer_artifacts_prefers_artifacts_and_falls_through_to_sources() {
         let d = tmpdir("usecache-elf");
         fs::write(
             d.join("hash.rs"),
@@ -408,7 +408,7 @@ mod resolve_tests {
     }
 
     #[test]
-    fn use_cache_without_artifacts_still_compiles_the_rs_source() {
+    fn prefer_artifacts_without_artifacts_still_compiles_the_rs_source() {
         let d = tmpdir("usecache-rs-only");
         fs::write(
             d.join("hash.rs"),

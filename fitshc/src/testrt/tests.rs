@@ -13,7 +13,6 @@ use base::{StateLayer, StateRead};
 use field::{Address, Amount};
 use vm::{Value, calc_func_sign};
 
-use crate::plan::DEFAULT_BASE_TIMESTAMP;
 use crate::runner::ExecChain;
 use crate::simexec::SimExec;
 use crate::testrt_front;

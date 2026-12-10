@@ -89,19 +89,22 @@ impl StateLayer for ViewLayer {
     }
 }
 
-/// Type-3 transaction stub (the orchestration VM has no real transaction).
+/// Sandbox non-transaction handle (orchestration / view Context; not a chain tx).
 #[derive(Debug, Clone)]
-pub struct StubTx(pub Address);
+pub struct SandboxTx(pub Address);
 
-impl Encode for StubTx {
+impl Encode for SandboxTx {
     fn size(&self) -> usize {
         0
     }
     fn encode_to(&self, _out: &mut Vec<u8>) {}
 }
 
-impl Transaction for StubTx {
+impl Transaction for SandboxTx {
     fn ty(&self) -> u8 {
+        // V12: SandboxTx is NOT a chain transaction; the numeric 3 is only
+        // the VM entry floor (`main_call` requires ty >= 3). The type name
+        // is the explicit non-transaction Context — no "disguised tx" claim.
         3
     }
     fn main(&self) -> Address {
@@ -143,6 +146,17 @@ impl Default for GuardConfig {
     }
 }
 
+/// V4: shared sandbox Context stubs — gas no-ops / tex ledger / non-tx
+/// handle. `TestRtHost` and `ViewCtx` only specialize layer / logs /
+/// external_call.
+pub(super) fn sandbox_gas_remaining_unlimited() -> i64 {
+    i64::MAX / 4
+}
+
+pub(super) fn sandbox_gas_noop() -> sys::Rerr {
+    Ok(())
+}
+
 /// The `view` hook's Context: a read-only view of the fork (frozen disk
 /// root + write overlay, no chain side, no external seam — the
 /// CALLEXTVIEW resolves through the layer).
@@ -150,7 +164,7 @@ pub(super) struct ViewCtx {
     pub(super) services: Arc<dyn ExecutionServices>,
     pub(super) vm: Option<Box<dyn Vm>>,
     pub(super) layer: ViewLayer,
-    pub(super) tx_stub: StubTx,
+    pub(super) tx_stub: SandboxTx,
     pub(super) exec_from: ExecFrom,
     pub(super) tex: TexLedger,
     pub(super) env: Env,
@@ -180,19 +194,19 @@ impl Context for ViewCtx {
     }
     fn emit_log(&mut self, _entry: LogEntry) {}
     fn gas_remaining(&self) -> i64 {
-        i64::MAX / 4
+        sandbox_gas_remaining_unlimited()
     }
     fn gas_charge(&mut self, _gas: i64) -> sys::Rerr {
-        Ok(())
+        sandbox_gas_noop()
     }
     fn gas_rebate(&mut self, _gas: i64) -> sys::Rerr {
-        Ok(())
+        sandbox_gas_noop()
     }
     fn gas_initialize(&mut self, _budget: i64) -> sys::Rerr {
-        Ok(())
+        sandbox_gas_noop()
     }
     fn gas_refund(&mut self) -> sys::Rerr {
-        Ok(())
+        sandbox_gas_noop()
     }
     fn snapshot_volatile(&self) -> Box<dyn std::any::Any> {
         Box::new(())

@@ -392,7 +392,7 @@ fn parse_balance_entry(who: &Entry) -> Result<BalanceEntry, String> {
                 let s = v.as_str().ok_or_else(|| {
                     ferr(format!("balances.{}.hac must be an amount string", who.key))
                 })?;
-                field::Amount::from(s)
+                crate::amount_lit::parse_amount_lit(s)
                     .map_err(|e| ferr(format!("balances.{}.hac '{s}' invalid: {e}", who.key)))?;
                 entry.hac = Some(s.to_string());
             }
@@ -463,7 +463,7 @@ fn parse_balance_entry(who: &Entry) -> Result<BalanceEntry, String> {
                                 )
                             })?,
                     };
-                    field::Amount::from(amount.as_str()).map_err(|e| {
+                    crate::amount_lit::parse_amount_lit(amount.as_str()).map_err(|e| {
                         format!(
                             "state.json: line {}: balances.{}.assets amount '{amount}' invalid: {e}",
                             a.line, who.key

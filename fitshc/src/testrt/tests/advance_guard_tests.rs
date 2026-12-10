@@ -13,6 +13,7 @@ fn opts(state: Option<PathBuf>, debug: bool) -> TestRtOptions {
         state,
         bless: false,
         locked: false,
+        ignore_lock_height: false,
         debug_mode: debug,
         guards: GuardConfig::default(),
         selectors: Vec::new(),

@@ -73,14 +73,12 @@ fn run_one(
     // B = H.saturating_sub(k + 1), prelude deploys at B+1.., first test
     // block at H.
     let mut exec = test_base_exec(prepared.state.height, sec, state_text);
-    let mut ts = prepared.base_timestamp;
     {
         testrt_front::execute_prelude(
             &mut exec,
             &sec.prelude_steps,
             &sec.names,
             &prepared.fee,
-            &mut ts,
             false,
         )
         .expect("prelude steps");
@@ -92,18 +90,15 @@ fn run_one(
         .unwrap_or_else(|| panic!("root '{root}' not found"));
     // plan §domain-table: slot 0 dummy only — the injected test (254) / main
     // (255) slots answer through the host redirect before any lookup.
-    let lib_table = vec![Address::default(); 1];
     let fork = exec.fork();
     let default_by = sec.default_by.clone();
     let mut host = TestRtHost::new(
         fork,
         &sec.names,
         sec,
-        lib_table,
         sec.deploy_nonces.clone(),
         default_by,
         prepared.fee.clone(),
-        DEFAULT_BASE_TIMESTAMP,
         guards,
         false,
         false,
@@ -112,7 +107,7 @@ fn run_one(
     )
     .expect("host");
     let codes = Arc::from(root_p.codes.clone());
-    let result = run_root(&mut host, codes);
+    let (result, _) = run_root(&mut host, codes);
     let mut segments = host.segments;
     if result.is_ok() {
         for entry in segments.iter_mut() {
@@ -284,11 +279,9 @@ debug sec {
         exec,
         &sec.names,
         sec,
-        vec![Address::default(); 1],
         sec.deploy_nonces.clone(),
         sec.default_by.clone(),
         prepared.fee.clone(),
-        DEFAULT_BASE_TIMESTAMP,
         GuardConfig::default(),
         false,
         false,
@@ -400,14 +393,12 @@ debug sec {
     let sec = &prepared.sections[0];
     assert_eq!(sec.deploy_steps().count(), 4, "explicit prelude chain");
     let mut exec = test_base_exec(prepared.state.height, sec, STATE);
-    let mut ts = prepared.base_timestamp;
     {
         testrt_front::execute_prelude(
             &mut exec,
             &sec.prelude_steps,
             &sec.names,
             &prepared.fee,
-            &mut ts,
             false,
         )
         .expect("prelude steps");
@@ -418,17 +409,14 @@ debug sec {
     let root_p = sec.roots.iter().find(|r| r.name == "rt_deploy").unwrap();
     assert!(root_p.libs.contains(&("main".to_string(), 255)));
     assert!(root_p.libs.contains(&("test".to_string(), 254)));
-    let lib_table = vec![Address::default(); 1];
     let fork = exec.fork();
     let mut host = TestRtHost::new(
         fork,
         &sec.names,
         sec,
-        lib_table,
         sec.deploy_nonces.clone(),
         sec.default_by.clone(),
         prepared.fee.clone(),
-        DEFAULT_BASE_TIMESTAMP,
         GuardConfig::default(),
         false,
         false,
@@ -516,11 +504,9 @@ debug sec {
         exec,
         &sec.names,
         sec,
-        vec![Address::default(); 1],
         sec.deploy_nonces.clone(),
         sec.default_by.clone(),
         prepared.fee.clone(),
-        DEFAULT_BASE_TIMESTAMP,
         GuardConfig::default(),
         false,
         false,
@@ -528,7 +514,7 @@ debug sec {
         entry.display().to_string(),
     )
     .unwrap();
-    let result = run_root(&mut host, Arc::from(root.codes.clone()));
+    let (result, _) = run_root(&mut host, Arc::from(root.codes.clone()));
     result.expect("set_asset root must pass");
     assert!(
         host.segments.is_empty(),
@@ -580,16 +566,13 @@ fn def4_host_for_root<'a>(
     );
     // plan §domain-table: slot 0 dummy only — the injected test (254) / main
     // (255) slots answer through the host redirect before any lookup.
-    let lib_table = vec![Address::default(); 1];
     TestRtHost::new(
         base.fork(),
         &sec.names,
         sec,
-        lib_table,
         sec.deploy_nonces.clone(),
         sec.default_by.clone(),
         fee.clone(),
-        DEFAULT_BASE_TIMESTAMP,
         GuardConfig::default(),
         false,
         false,
@@ -776,6 +759,7 @@ debug sec {
         state: Some(state_path.clone()),
         bless: true,
         locked: false,
+        ignore_lock_height: false,
         debug_mode: false,
         guards: GuardConfig::default(),
         selectors,
@@ -878,16 +862,13 @@ debug sec {
     );
     // plan §domain-table: slot 0 dummy only — the injected test (254) / main
     // (255) slots answer through the host redirect before any lookup.
-    let lib_table = vec![Address::default(); 1];
     let mut host = TestRtHost::new(
         exec.fork(),
         &sec.names,
         sec,
-        lib_table,
         sec.deploy_nonces.clone(),
         sec.default_by.clone(),
         prepared.fee.clone(),
-        DEFAULT_BASE_TIMESTAMP,
         GuardConfig::default(),
         false,
         false,
@@ -978,16 +959,13 @@ debug sec {
     );
     // plan §domain-table: slot 0 dummy only — the injected test (254) / main
     // (255) slots answer through the host redirect before any lookup.
-    let lib_table = vec![Address::default(); 1];
     let mut host = TestRtHost::new(
         exec.fork(),
         &sec.names,
         sec,
-        lib_table,
         sec.deploy_nonces.clone(),
         sec.default_by.clone(),
         prepared.fee.clone(),
-        DEFAULT_BASE_TIMESTAMP,
         GuardConfig::default(),
         false,
         false,
@@ -1649,6 +1627,7 @@ debug sec {
             state: Some(state_path),
             bless: true,
             locked: false,
+            ignore_lock_height: false,
             debug_mode: false,
             guards: GuardConfig::default(),
             selectors: Vec::new(),
@@ -1948,7 +1927,7 @@ debug sec {{
     deploy Counter = {{ by: alice, gas_max: 99 }}
 
     function viewer() {{
-        var a = test.view_raw(Counter, 0x{sel}, 5)
+        var a = test.view(Counter, 0x{sel}, 5)
         assert a == 20
     }}
 }}
@@ -1963,8 +1942,8 @@ debug sec {{
         GuardConfig::default(),
     );
     ran.result
-        .unwrap_or_else(|e| panic!("view_raw with the raw selector must pass: {e}"));
-    assert!(ran.segments.is_empty(), "view_raw reads occupy no segment");
+        .unwrap_or_else(|e| panic!("view with the raw selector must pass: {e}"));
+    assert!(ran.segments.is_empty(), "view reads occupy no segment");
 }
 
 /// T5 acceptance 2 negative: a non-4-byte selector is a directed error (no by-name fallback).
@@ -1992,12 +1971,10 @@ debug sec {
         "viewer",
         GuardConfig::default(),
     );
-    let raw = ran
-        .result
-        .expect_err("a 2-byte selector must fail the root");
+    let raw = ran.result.expect_err("view_raw must fail as retired");
     assert!(
-        raw.contains("test.view_raw selector must be exactly 4 bytes, got 2"),
-        "directed length error expected, got: {raw}"
+        raw.contains("test.view_raw is retired"),
+        "directed retired error expected, got: {raw}"
     );
 }
 
@@ -2044,11 +2021,11 @@ debug sec {
         var r2 = main.mc_emit(2)
         assert r2["ok"]
         // r1's logs only: the emit(2) log of r2 must NOT satisfy it.
-        test.expect_log(r1["ok"], r1["error"], r1["code"], r1["gas_compute"], r1["gas_resource"], r1["gas_storage"], Logger, "emit", 1)
+        test.expect_log(r1, Logger, "emit", 1)
         // r2's logs only: emit(1) is absent in r2.
-        test.expect_log(r2["ok"], r2["error"], r2["code"], r2["gas_compute"], r2["gas_resource"], r2["gas_storage"], Logger, "emit", 2)
+        test.expect_log(r2, Logger, "emit", 2)
         // Cross-scope miss: r2 never emitted 1.
-        test.expect_log(r2["ok"], r2["error"], r2["code"], r2["gas_compute"], r2["gas_resource"], r2["gas_storage"], Logger, "emit", 1)
+        test.expect_log(r2, Logger, "emit", 1)
     }
 }
 "#;
@@ -2124,11 +2101,11 @@ debug sec {
         assert rb["ok"]
         // The by-value lookup takes the last equal receipt (rb) — its log
         // set is identical here, so the scoped assert passes.
-        test.expect_log(rb["ok"], rb["error"], rb["code"], rb["gas_compute"], rb["gas_resource"], rb["gas_storage"], Logger, "emit", 11)
+        test.expect_log(rb, Logger, "emit", 11)
         // The whole-tuple form of the SAME receipt: by-value again, no
         // patterns — "this receipt produced at least one log".
         test.expect_log(rb)
-        // A receipt-shaped tuple never submitted in this root.
+        // T10: six-value / tuple expansion is retired (directed error).
         var fake = tuple { false, 0x, nil, 0, 0, 0 }
         test.expect_log(fake)
     }
@@ -2144,8 +2121,9 @@ debug sec {
     );
     let raw = ran.result.expect_err("the unknown receipt must fail");
     assert!(
-        raw.contains("the given receipt was never submitted in this root"),
-        "directed unknown-receipt error expected, got: {raw}"
+        raw.contains("receipt must be the map form")
+            || raw.contains("the given receipt was never submitted in this root"),
+        "directed receipt-shape or unknown-receipt error expected, got: {raw}"
     );
 }
 
@@ -2717,6 +2695,7 @@ debug sec {
         state: Some(state_path.clone()),
         bless,
         locked,
+        ignore_lock_height: false,
         debug_mode: false,
         guards: GuardConfig::default(),
         selectors: Vec::new(),
@@ -2810,14 +2789,12 @@ fn run_fixture_root(root: &str) -> Ran {
     let sec = &prepared.sections[0];
     assert_eq!(sec.section, "r1");
     let mut exec = test_base_exec(prepared.state.height, sec, STATE);
-    let mut ts = prepared.base_timestamp;
     {
         testrt_front::execute_prelude(
             &mut exec,
             &sec.prelude_steps,
             &sec.names,
             &prepared.fee,
-            &mut ts,
             false,
         )
         .expect("prelude steps");
@@ -2829,18 +2806,15 @@ fn run_fixture_root(root: &str) -> Ran {
         .unwrap_or_else(|| panic!("r1 root '{root}' not found"));
     // plan §domain-table: slot 0 dummy only — the injected test (254) / main
     // (255) slots answer through the host redirect before any lookup.
-    let lib_table = vec![Address::default(); 1];
     let fork = exec.fork();
     let default_by = sec.default_by.clone();
     let mut host = TestRtHost::new(
         fork,
         &sec.names,
         sec,
-        lib_table,
         sec.deploy_nonces.clone(),
         default_by,
         prepared.fee.clone(),
-        DEFAULT_BASE_TIMESTAMP,
         GuardConfig::default(),
         false,
         false,
@@ -2848,7 +2822,7 @@ fn run_fixture_root(root: &str) -> Ran {
         entry.display().to_string(),
     )
     .expect("host");
-    let result = run_root(&mut host, Arc::from(root_p.codes.clone()));
+    let (result, _) = run_root(&mut host, Arc::from(root_p.codes.clone()));
     let mut segments = host.segments;
     if result.is_ok() {
         for entry in segments.iter_mut() {
@@ -3013,11 +2987,9 @@ fn r1_deploy_third_argument_dispatch_error_text() {
         exec,
         &sec.names,
         sec,
-        vec![Address::default(); 1],
         sec.deploy_nonces.clone(),
         sec.default_by.clone(),
         prepared.fee.clone(),
-        DEFAULT_BASE_TIMESTAMP,
         GuardConfig::default(),
         false,
         false,
@@ -3409,13 +3381,11 @@ debug sec {
     let prepared = prepare_file(&entry, STATE).expect("wide gas slot must parse+compile");
     let sec = &prepared.sections[0];
     let mut exec = test_base_exec(prepared.state.height, sec, STATE);
-    let mut ts = prepared.base_timestamp;
     let err = testrt_front::execute_prelude(
         &mut exec,
         &sec.prelude_steps,
         &sec.names,
         &prepared.fee,
-        &mut ts,
         false,
     )
     .expect_err("gas 999 must fail the deploy transaction");
@@ -3536,13 +3506,11 @@ debug sec {
     let prepared = prepare_file(&entry, STATE).expect("checks-off compile must pass");
     let sec = &prepared.sections[0];
     let mut exec = test_base_exec(prepared.state.height, sec, STATE);
-    let mut ts = prepared.base_timestamp;
     let err = testrt_front::execute_prelude(
         &mut exec,
         &sec.prelude_steps,
         &sec.names,
         &prepared.fee,
-        &mut ts,
         false,
     )
     .expect_err("the not-external super call must fail the deploy");
@@ -3564,13 +3532,11 @@ debug sec {
     let prepared = prepare_file(&entry, STATE).expect("checks-off compile must pass");
     let sec = &prepared.sections[0];
     let mut exec = test_base_exec(prepared.state.height, sec, STATE);
-    let mut ts = prepared.base_timestamp;
     let err = testrt_front::execute_prelude(
         &mut exec,
         &sec.prelude_steps,
         &sec.names,
         &prepared.fee,
-        &mut ts,
         false,
     )
     .expect_err("the ghost super call must fail the deploy");

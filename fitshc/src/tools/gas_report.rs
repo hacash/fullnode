@@ -8,11 +8,11 @@
 //! - per entry root: `section::root` with the `#N` blocks summed;
 //! - per file and grand total.
 //!
-//! Lock parsing is deliberately tolerant so this tool survives the parallel
-//! lock-v2 work: the magic may be `v1` or `v2`, header chunks it does not
-//! know are ignored (never an error), and every entry line except `gas` is
-//! ignored. A `gas` line may carry extra `key value` pairs after the three
-//! pinned buckets; unknown pairs are ignored as well.
+//! Lock structure parsing goes through `lockfile::Mode::Tolerant` (T16): the
+//! magic may be any `vN`, unknown header chunks are ignored, and every entry
+//! line except `gas` is ignored here. A `gas` line may carry extra
+//! `key value` pairs after the three pinned buckets; unknown pairs are
+//! ignored as well.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -123,12 +123,14 @@ pub struct ParsedLock {
     pub segments: Vec<SegmentGas>,
 }
 
-/// Parse a lock file tolerantly (v1/v2, unknown header chunks and unknown
+/// Parse a lock file tolerantly (v1/v2/vN, unknown header chunks and unknown
 /// entry lines are ignored). Errors are limited to "this is not a lock file"
 /// and malformed numbers on a `gas = ...` line.
+///
+/// T16: delegates structure to [`crate::lockfile::LockFile::parse_with`]
+/// (`Mode::Tolerant`); only the gas-triplet extract stays here.
 pub fn parse_lock(text: &str) -> Result<ParsedLock, String> {
-    let mut lines = text.lines();
-    let magic = lines.next().unwrap_or("").trim_end();
+    let magic = text.lines().next().unwrap_or("").trim_end();
     let version = magic
         .strip_prefix("# fitshc test lock v")
         .ok_or_else(|| format!("not a fitshc lock file: first line is '{magic}'"))?;
@@ -137,44 +139,25 @@ pub fn parse_lock(text: &str) -> Result<ParsedLock, String> {
             "not a fitshc lock file: unrecognized magic version '{magic}'"
         ));
     }
-    // The environment header (`# fitshc …`) is not a gas carrier and is
-    // ignored like any other non-`gas`/non-entry line — deliberately not
-    // consumed blindly, so a lock without a header still yields its entries.
+    let lf = crate::lockfile::LockFile::parse_with(text, crate::lockfile::Mode::Tolerant)?;
     let mut segments: Vec<SegmentGas> = Vec::new();
-    let mut current: Option<SegmentGas> = None;
-    for (lineno, line) in lines.enumerate() {
-        let lineno = lineno + 2; // 1-based, magic already consumed
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(id) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            if id.is_empty() {
-                return Err(format!("line {lineno}: empty entry id"));
+    for entry in lf.entries {
+        let mut gas = Gas::default();
+        let mut has_gas_line = false;
+        for line in &entry.lines {
+            if let Some(rest) = line.strip_prefix("gas ") {
+                let triplet = parse_gas_line(rest)
+                    .map_err(|e| format!("[{}]: {e} (line: '{line}')", entry.id))?;
+                gas.add(triplet)
+                    .map_err(|e| format!("[{}]: {e} (line: '{line}')", entry.id))?;
+                has_gas_line = true;
             }
-            if let Some(seg) = current.take() {
-                segments.push(seg);
-            }
-            current = Some(SegmentGas {
-                id: id.to_string(),
-                gas: Gas::default(),
-                has_gas_line: false,
-            });
-        } else if let Some(rest) = line.strip_prefix("gas ") {
-            let seg = current
-                .as_mut()
-                .ok_or_else(|| format!("line {lineno}: gas line before first [entry]"))?;
-            let triplet =
-                parse_gas_line(rest).map_err(|e| format!("line {lineno}: {e} (line: '{line}')"))?;
-            seg.gas
-                .add(triplet)
-                .map_err(|e| format!("line {lineno}: {e} (line: '{line}')"))?;
-            seg.has_gas_line = true;
         }
-        // Every other line (result/log/change/setting/height/revert) is not
-        // a gas carrier — ignored by design.
-    }
-    if let Some(seg) = current.take() {
-        segments.push(seg);
+        segments.push(SegmentGas {
+            id: entry.id,
+            gas,
+            has_gas_line,
+        });
     }
     Ok(ParsedLock {
         version: version.to_string(),

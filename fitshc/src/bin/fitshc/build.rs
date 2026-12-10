@@ -351,41 +351,77 @@ fn burn_template_face(
 /// before the unit's own `Burn:`/`Generated:` lines).
 fn print_kernel_and_warnings(artifacts: &[fitshc::KernelArtifact], warnings: &[String]) {
     for a in artifacts {
-        match &a.hcf1_path {
-            Some(hcf1) => println!(
-                "Calc kernel '{}': {} (profile {:#04x}, mem {} KiB, in {}, out {}, image {} B, id {}{})",
-                a.name,
-                hcf1.display(),
-                a.profile_byte,
-                a.mem_kib,
-                a.input_max,
-                a.output_max,
-                a.image_len,
-                &a.image_id[..16.min(a.image_id.len())],
-                if a.cache_hit { " [cache]" } else { "" },
-            ),
-            None => println!(
-                "Calc kernel '{}': built from {} (profile {:#04x}, mem {} KiB, in {}, out {}, image {} B)",
-                a.name,
-                a.source
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default(),
-                a.profile_byte,
-                a.mem_kib,
-                a.input_max,
-                a.output_max,
-                a.image_len,
-            ),
-        }
+        println!(
+            "Calc kernel '{}': built from {} (profile {:#04x}, mem {} KiB, in {}, out {}, image {} B{})",
+            a.name,
+            a.source
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            a.profile_byte,
+            a.mem_kib,
+            a.input_max,
+            a.output_max,
+            a.image_len,
+            if a.cache_hit { " [cache]" } else { "" },
+        )
     }
     for w in warnings {
         println!("Warning: {w}");
     }
 }
 
+/// `-h` / `--help` page (C2): the flags here mirror exactly what
+/// `CommonArgs::parse` admits for `build` (per-arm sub restrictions) and
+/// the main `fitshc --help` wording; keep them in sync.
+fn print_build_usage() {
+    println!(
+        "fitshc build — compile contract/lockscript units (+ rv64im kernels) into\n\
+         deployable bytes under <target>/<flavor>/<unit>.* (default flavor release)\n\
+         \n\
+         USAGE:\n\
+         \x20   fitshc build [<file.fitsh>] [flags]\n\
+         \x20   fitshc build --all                every [project] entry of the pack\n\
+         \x20   (entry defaults to [project] main / a fitsh.toml above the cwd)\n\
+         \n\
+         FLAGS:\n\
+         \x20   --unit Name            emit this unit when a file has several (default: last principal)\n\
+         \x20   --release / --debug    flavor override (build default release; mutually exclusive)\n\
+         \x20   --addr Name=addr       inherit/library CONTRACT address (repeatable; else [addr])\n\
+         \x20   --const NAME=VAL       const override (repeatable; one literal-override grammar)\n\
+         \x20   --header-path <dir>    extra header search dir (repeatable; after [header] paths)\n\
+         \x20   --header-check         enable the cross-contract call checks (default off)\n\
+         \x20   --require-burn         refuse the recompile fallback: every binding must burn\n\
+         \x20                          into the template or the build fails (alias --no-fallback)\n\
+         \x20   --calc name=path       explicit kernel override (repeatable)\n\
+         \x20   --body name=path       explicit function body-file override (repeatable)\n\
+         \x20   --prefer-artifacts     prefer prebuilt .hcf1/.elf over sources and body (alias\n\
+         \x20                          --use-cache; resolution priority, not the build cache)\n\
+         \x20   --no-cache             disable the shared kernel build cache (or FITSHC_NO_CACHE=1)\n\
+         \x20   --strict               rebuild core/compiler_builtins (rv64imc/b: drops prebuilt +A caveat)\n\
+         \x20   --profile P            rv64im|rv64imb|rv64imc|rv64imcb (default rv64im; hash rejected)\n\
+         \x20   --in N --out N         kernel IO byte sizes for bare .elf packing (default 1024/1024)\n\
+         \x20   --mem auto|N           memory window for bare .elf packing (default auto)\n\
+         \x20   --target <dir>         artifact root (default <fitsh.toml dir>/target, or [build] target)\n\
+         \x20   -o <path>              output path override\n\
+         \x20   --guard-level L        runtime guard level 0-3 / L0-L3 (default L2)\n\
+         \x20   --assert-as-require-line / --no-assert-as-require-line\n\
+         \x20                          rewrite failing `assert` into a failing `require` line\n\
+         \x20                          (receipt carries the source line); implied by --debug\n\
+         \x20                          unless overridden\n\
+         \x20   --require-as-assert / --no-require-as-assert\n\
+         \x20                          the inverse rewrite; mutually exclusive with the above\n\
+         \x20   --verbose              print resolved kernel details\n\
+         \x20   -h, --help             show this help message"
+    );
+}
+
 pub(super) fn cmd_build(args: &[String]) -> Result<(), String> {
     let common = CommonArgs::parse(args, "build")?;
+    if common.help {
+        print_build_usage();
+        return Ok(());
+    }
     if common.rest.len() > 1 {
         // Golden T7 C11: no hint pointing at the retired --fee/--nonce flags
         // — the plain unexpected-argument error stands.
@@ -400,6 +436,20 @@ pub(super) fn cmd_build(args: &[String]) -> Result<(), String> {
     // failure (`?` below) drops the transaction, leaving the artifact dirs
     // untouched (not even created).
     let mut txn = fitshc::publish::Publish::new();
+    // B9/B3: one reuse map for the whole command (cross-unit identical kernels).
+    let kernel_reuse = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+        String,
+        fitshc::KernelArtifact,
+    >::new()));
+    // B10: probe rustc/cargo once. Prefer the first unit's [toolchain] pin.
+    let toolchain_versions = {
+        let pin = targets.first().and_then(|t| {
+            fitshcfg::load_for_entry_flavor(&t.file, flavor)
+                .ok()
+                .and_then(|f| f.rustc)
+        });
+        Some(fitshc::rustbuild::probe_toolchain_versions(pin.as_deref())?)
+    };
     // `Generated:` lines are printed only after commit succeeds.
     let mut generated: Vec<String> = Vec::new();
     for target in targets {
@@ -450,13 +500,13 @@ pub(super) fn cmd_build(args: &[String]) -> Result<(), String> {
             overrides: common.overrides.clone(),
             // T8 [body]: toml entries fill in, CLI `--body` wins by name.
             body_overrides: fitshcfg::merge_bodies(common.body_overrides.clone(), &fcfg.body),
-            use_cache: common.use_cache,
+            prefer_artifacts: common.prefer_artifacts,
             strict,
             elf_defaults: common.elf_defaults.clone(),
             cache_root: None,
-            no_cache: true,
-            emit_artifacts: false,
-            artifact_dir: None,
+            no_cache: common.no_cache,
+            toolchain_versions: toolchain_versions.clone(),
+            kernel_reuse: kernel_reuse.clone(),
             rustc_pin: fcfg.rustc.clone(),
             header_check: common.header_check,
             assert_lines,
@@ -698,7 +748,7 @@ fn ship_lockscript_unit(
         &bytes,
         Some(script_face.address.to_readable()),
         cfg.header_check,
-        common.use_cache,
+        common.prefer_artifacts,
         strict,
         cfg.assert_lines,
         cfg.guard_level,
@@ -858,7 +908,7 @@ fn ship_contract_unit(
         &code_bytes,
         None,
         cfg.header_check,
-        common.use_cache,
+        common.prefer_artifacts,
         strict,
         cfg.assert_lines,
         cfg.guard_level,
@@ -920,7 +970,7 @@ fn write_build_json_staged(
     bytes: &[u8],
     address: Option<String>,
     header_check: bool,
-    use_cache: bool,
+    prefer_artifacts: bool,
     strict: bool,
     // Audit A1 IA-BUILD-02: these three also change the `.code` bytes
     // (assert-line receipts embed file:line; the debug flavor keeps debug
@@ -955,13 +1005,29 @@ fn write_build_json_staged(
     let kernels_json: Vec<_> = artifacts
         .iter()
         .map(|a| {
-            json!({
+            let mut k = json!({
                 "name": a.name,
                 "rustc": a.rustc_version,
                 "cargo": a.cargo_version,
                 "recipe": a.recipe,
                 "image_id": a.image_id,
-            })
+            });
+            if !a.deps.is_empty() {
+                let deps: Vec<_> = a
+                    .deps
+                    .iter()
+                    .map(|(path, sha)| {
+                        json!({
+                            "path": path.display().to_string(),
+                            "sha256": sha,
+                        })
+                    })
+                    .collect();
+                k.as_object_mut()
+                    .unwrap()
+                    .insert("deps".into(), json!(deps));
+            }
+            k
         })
         .collect();
     let mut doc = json!({
@@ -973,7 +1039,7 @@ fn write_build_json_staged(
         "output": { "sha256": hex::encode(vm::calc::sha256_bytes(bytes)) },
         "flags": {
             "header_check": header_check,
-            "use_cache": use_cache,
+            "prefer_artifacts": prefer_artifacts,
             "strict": strict,
             "assert_as_require_line": assert_as_require_line,
             // CHANGES C4: levels are policy — same source at different

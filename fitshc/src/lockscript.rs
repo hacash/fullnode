@@ -266,7 +266,6 @@ pub fn instantiate_lockscript(
         }
     }
     let base_cfg = BuildConfig {
-        emit_artifacts: false,
         require_as_assert,
         debug_flavor,
         assert_lines,

@@ -20,6 +20,16 @@ struct CallArgs {
     /// PLAN §value level 4: `--addr Name=address` (CONTRACT addresses only) and
     /// `--const NAME=VAL` (parsed through the ONE literal grammar).
     cli: fitshc::testrt_front::RunOverrides,
+    /// U2: load this `.code` instead of compiling the entry.
+    code: Option<PathBuf>,
+    by: Option<String>,
+    verbose: bool,
+    prefer_artifact: bool,
+    debug: bool,
+    release: bool,
+    guard_level: Option<vm::lang::syntax::GuardLevel>,
+    assert_as_require_line: Option<bool>,
+    require_as_assert: Option<bool>,
 }
 
 fn parse_call_args(args: &[String], _gas_mode: bool) -> Result<CallArgs, String> {
@@ -35,6 +45,15 @@ fn parse_call_args(args: &[String], _gas_mode: bool) -> Result<CallArgs, String>
         blobs: Vec::new(),
         help: false,
         cli: fitshc::testrt_front::RunOverrides::default(),
+        code: None,
+        by: None,
+        verbose: false,
+        prefer_artifact: false,
+        debug: false,
+        release: false,
+        guard_level: None,
+        assert_as_require_line: None,
+        require_as_assert: None,
     };
     let mut pos: Vec<String> = Vec::new();
     let mut i = 0;
@@ -80,6 +99,35 @@ fn parse_call_args(args: &[String], _gas_mode: bool) -> Result<CallArgs, String>
                 me.gas_max = Some(n);
             }
             "--unbounded" => me.unbounded = true,
+            "--code" => {
+                let v = val!("--code");
+                if me.code.is_some() {
+                    return Err("call takes one --code".into());
+                }
+                me.code = Some(PathBuf::from(v));
+            }
+            "--by" => me.by = Some(val!("--by")),
+            "--verbose" | "-v" => me.verbose = true,
+            "--prefer-artifact" => me.prefer_artifact = true,
+            "--debug" => {
+                me.debug = true;
+                me.release = false;
+            }
+            "--release" => {
+                me.release = true;
+                me.debug = false;
+            }
+            "--guard-level" => {
+                let v = val!("--guard-level");
+                me.guard_level = Some(
+                    vm::lang::syntax::GuardLevel::parse(&v)
+                        .ok_or_else(|| format!("--guard-level expects 0-3 or L0-L3, got '{v}'"))?,
+                );
+            }
+            "--assert-as-require-line" => me.assert_as_require_line = Some(true),
+            "--no-assert-as-require-line" => me.assert_as_require_line = Some(false),
+            "--require-as-assert" => me.require_as_assert = Some(true),
+            "--no-require-as-assert" => me.require_as_assert = Some(false),
             "--message" => {
                 let v = val!("--message");
                 let hexpart = v.strip_prefix("0x").ok_or("--message expects 0x.. bytes")?;
@@ -187,6 +235,10 @@ fn call_usage(gas_mode: bool) {
          \x20   --unbounded            unlimited gas (mutually exclusive with --gas-max)\n\
          \x20   --message 0x..         attach a 1..=255-byte message (repeatable)\n\
          \x20   --blob 0x..            attach a <=65535-byte blob (repeatable)\n\
+         \x20   --code <path|.code>    load a built artifact (no entry recompile)\n\
+         \x20   --prefer-artifact      if <target>/release/<unit>.code is newer than source, use it\n\
+         \x20   --by <account>         caller account name (default: built-in caller)\n\
+         \x20   --verbose              print artifact vs source resolution\n\
          \x20   -h, --help             show this help message"
     );
 }
@@ -198,12 +250,39 @@ fn cmd_call_impl(args: &[String], gas_mode: bool) -> Result<(), String> {
         return Ok(());
     }
     let entry = Path::new(&cargs.file);
-    let state_path = resolve_state_arg(entry, &cargs.state, fitshcfg::TomlFlavor::Release)?;
+    let state_flavor = if cargs.debug && !cargs.release {
+        fitshcfg::TomlFlavor::Debug
+    } else {
+        fitshcfg::TomlFlavor::Release
+    };
+    let state_path = resolve_state_arg(entry, &cargs.state, state_flavor)?;
     let state_text = match &state_path {
         Some(p) => std::fs::read_to_string(p).map_err(|e| format!("reading {p}: {e}"))?,
         None => "{}".to_string(),
     };
-    let prepared = fitshc::callplan::prepare_call(
+    let entry_code = resolve_call_code(&cargs, entry)?;
+    let flavor_debug = if cargs.release {
+        Some(false)
+    } else if cargs.debug {
+        Some(true)
+    } else {
+        None
+    };
+    let policy = resolve_run_policy(
+        entry,
+        flavor_debug,
+        false, // call/gas default Release overlay
+        cargs.guard_level,
+        cargs.assert_as_require_line,
+        cargs.require_as_assert,
+    )?;
+    let call_policy = fitshc::testrt_front::CallRunPolicy {
+        debug_overlay: policy.overlay_debug,
+        assert_lines: policy.assert_lines,
+        require_as_assert: policy.require_as_assert,
+        guard_level: policy.guard_level,
+    };
+    let prepared = fitshc::callplan::prepare_call_ex(
         entry,
         &state_text,
         &cargs.func,
@@ -214,6 +293,10 @@ fn cmd_call_impl(args: &[String], gas_mode: bool) -> Result<(), String> {
         &cargs.messages,
         &cargs.blobs,
         &cargs.cli,
+        entry_code,
+        cargs.verbose,
+        cargs.by.clone(),
+        call_policy,
     )?;
 
     // Chain + prelude (BTP T6): the SAME executor the test track uses —
@@ -224,14 +307,12 @@ fn cmd_call_impl(args: &[String], gas_mode: bool) -> Result<(), String> {
     }
     let exec = fitshc::simexec::SimExec::from_state_json(Some(&state_text), &names_map)?;
     let mut exec = exec;
-    let mut ts = fitshc::plan::DEFAULT_BASE_TIMESTAMP;
     {
         fitshc::testrt_front::execute_prelude(
             &mut exec,
             &prepared.steps,
             &prepared.names,
             &prepared.fee,
-            &mut ts,
             false,
         )?;
     }
@@ -250,7 +331,7 @@ fn cmd_call_impl(args: &[String], gas_mode: bool) -> Result<(), String> {
         &[],
         prepared.codes.clone(),
         prepared.addrlist.clone(),
-        fitshc::plan::DEFAULT_BASE_TIMESTAMP + 100,
+        exec.alloc_timestamp(),
     )?;
     let receipt = fitshc::runner::ExecChain::execute_tx(&mut exec, tx);
 
@@ -296,6 +377,59 @@ fn cmd_call_impl(args: &[String], gas_mode: bool) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// Resolve `--code` / `--prefer-artifact` to an optional entry `.code` path.
+fn resolve_call_code(cargs: &CallArgs, entry: &Path) -> Result<Option<PathBuf>, String> {
+    if let Some(p) = &cargs.code {
+        let path = if p.extension().and_then(|e| e.to_str()) == Some("code")
+            || p.extension().and_then(|e| e.to_str()) == Some("lockscript")
+        {
+            p.clone()
+        } else {
+            // Stem form: treat as `<stem>.code` next to cwd/entry.
+            let candid = PathBuf::from(format!("{}.code", p.display()));
+            if candid.is_file() { candid } else { p.clone() }
+        };
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e == "lockscript")
+        {
+            return Err(
+                "--code points at a .lockscript — use `fitshc unlock --simulate` for lockscript units"
+                    .into(),
+            );
+        }
+        if !path.is_file() {
+            return Err(format!("--code {}: file not found", path.display()));
+        }
+        return Ok(Some(path));
+    }
+    if cargs.prefer_artifact {
+        let fcfg = fitshcfg::load_for_entry(entry)
+            .unwrap_or_else(|_| fitshcfg::defaults(entry.parent().unwrap_or(Path::new("."))));
+        let flavor_dir = artifact_dir(&fcfg, None, cargs.debug)?;
+        let stem = entry
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("contract");
+        let art = flavor_dir.join(format!("{stem}.code"));
+        if art.is_file() {
+            let src_mtime = std::fs::metadata(entry).and_then(|m| m.modified()).ok();
+            let art_mtime = std::fs::metadata(&art).and_then(|m| m.modified()).ok();
+            if match (src_mtime, art_mtime) {
+                (Some(s), Some(a)) => a >= s,
+                _ => true,
+            } {
+                if cargs.verbose {
+                    eprintln!("fitshc: call source=artifact {}", art.display());
+                }
+                return Ok(Some(art));
+            }
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn cmd_call(args: &[String]) -> Result<(), String> {
@@ -374,5 +508,130 @@ mod parse_call_args_tests {
                     .is_err()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod resolve_call_code_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "fitshc-call-code-tests-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn base_args() -> CallArgs {
+        parse_call_args(&["App.fitsh".to_string(), "run".to_string()], false).unwrap()
+    }
+
+    fn set_mtime(path: &Path, secs: u64) {
+        let f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        f.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)),
+        )
+        .unwrap();
+    }
+
+    /// U2 `--code` faces: a full `.code` path passes through, a stem
+    /// resolves to `<stem>.code` when that exists, a `.lockscript` target
+    /// is a directed error, a missing file is a directed error.
+    #[test]
+    fn code_flag_faces_pass_stem_lockscript_and_missing() {
+        let dir = scratch("code-faces");
+        let entry = dir.join("App.fitsh");
+        std::fs::write(&entry, b"").unwrap();
+        let art = dir.join("App.code");
+        std::fs::write(&art, b"ARTEXE").unwrap();
+
+        // Full path.
+        let mut a = base_args();
+        a.code = Some(art.clone());
+        assert_eq!(
+            resolve_call_code(&a, &entry).unwrap(),
+            Some(art.clone()),
+            "a full .code path passes through"
+        );
+
+        // Stem form resolves to the sibling .code.
+        let mut a = base_args();
+        a.code = Some(dir.join("App"));
+        assert_eq!(resolve_call_code(&a, &entry).unwrap(), Some(art.clone()));
+
+        // .lockscript is a directed error (unlock --simulate owns those).
+        let lock = dir.join("Mini.lockscript");
+        std::fs::write(&lock, b"").unwrap();
+        let mut a = base_args();
+        a.code = Some(lock.clone());
+        let err = match resolve_call_code(&a, &entry) {
+            Ok(_) => panic!("a .lockscript --code must be a directed error"),
+            Err(e) => e,
+        };
+        assert!(err.contains("unlock --simulate"), "{err}");
+
+        // Missing file is a directed error.
+        let mut a = base_args();
+        a.code = Some(dir.join("Ghost.code"));
+        let err = match resolve_call_code(&a, &entry) {
+            Ok(_) => panic!("a missing --code must be a directed error"),
+            Err(e) => e,
+        };
+        assert!(err.contains("file not found"), "{err}");
+    }
+
+    /// `--prefer-artifact` mtime rule (A2 matrix cell 8): the sibling
+    /// `target/release/<stem>.code` wins only when it is at least as new
+    /// as the entry source; an older artifact (and the flag omitted — the
+    /// default) recompiles.
+    #[test]
+    fn prefer_artifact_mtime_rule() {
+        let dir = scratch("mtime");
+        let entry = dir.join("App.fitsh");
+        std::fs::write(&entry, b"").unwrap();
+        let art = dir.join("target").join("release").join("App.code");
+        std::fs::create_dir_all(art.parent().unwrap()).unwrap();
+        std::fs::write(&art, b"ARTEXE").unwrap();
+
+        // (a) artifact newer than the source → the artifact wins.
+        set_mtime(&entry, 1_000);
+        set_mtime(&art, 2_000);
+        let mut a = base_args();
+        a.prefer_artifact = true;
+        assert_eq!(
+            resolve_call_code(&a, &entry).unwrap(),
+            Some(art.clone()),
+            "a newer artifact must be preferred"
+        );
+
+        // (b) artifact older than the source → recompile (None).
+        set_mtime(&entry, 3_000);
+        assert_eq!(
+            resolve_call_code(&a, &entry).unwrap(),
+            None,
+            "an older artifact must not be preferred"
+        );
+
+        // (c) equal mtimes count as fresh enough (the `>=` law).
+        set_mtime(&entry, 4_000);
+        set_mtime(&art, 4_000);
+        assert_eq!(
+            resolve_call_code(&a, &entry).unwrap(),
+            Some(art.clone()),
+            "an equally fresh artifact must be preferred"
+        );
+
+        // (d) the flag omitted (default) recompiles even with a fresh
+        // artifact.
+        let a = base_args();
+        assert_eq!(
+            resolve_call_code(&a, &entry).unwrap(),
+            None,
+            "the default must recompile (no --prefer-artifact)"
+        );
     }
 }

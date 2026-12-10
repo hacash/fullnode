@@ -7,10 +7,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use field::Address;
 use vm::{Value, calc_func_sign};
 
-use crate::plan::DEFAULT_BASE_TIMESTAMP;
 use crate::runner::ExecChain;
 use crate::simexec::SimExec;
 use crate::testrt_front;
@@ -71,13 +69,11 @@ debug sec {
     // The base chain carries the executed prelude (the driver's law): the
     // deploy transaction lands before any root fork.
     let mut exec = SimExec::from_state_json(Some(STATE), &sec.state_names).unwrap();
-    let mut ts = prepared.base_timestamp;
     testrt_front::execute_prelude(
         &mut exec,
         &sec.prelude_steps,
         &sec.names,
         &prepared.fee,
-        &mut ts,
         false,
     )
     .expect("prelude steps");
@@ -92,11 +88,9 @@ fn host_for<'a>(prepared: &'a testrt_front::PreparedFile, exec: SimExec) -> Test
         exec.fork(),
         &sec.names,
         sec,
-        vec![Address::default(); 1],
         sec.deploy_nonces.clone(),
         sec.default_by.clone(),
         prepared.fee.clone(),
-        DEFAULT_BASE_TIMESTAMP,
         GuardConfig::default(),
         false,
         false,
@@ -128,6 +122,7 @@ fn main_slot_redirect_answers_over_a_one_entry_lib_table() {
     let mut host = host_for(&prepared, exec);
     let codes = callext_payload(255, &calc_func_sign("tx"));
     run_root(&mut host, codes)
+        .0
         .unwrap_or_else(|e| panic!("the redirected main-slot call must succeed: {e}"));
     assert!(
         !host.last_submitted_codes().is_empty(),
@@ -183,6 +178,7 @@ fn unbound_slots_fail_deterministically_never_oob() {
         let mut host = host_for(&prepared, exec.fork());
         let codes = callext_payload(lib, &calc_func_sign("height"));
         let err = run_root(&mut host, codes)
+            .0
             .expect_err(&format!("lib {lib} has no binding and no table entry"));
         assert!(
             err.contains("52"),
@@ -206,6 +202,7 @@ fn driver_run_matches_the_hand_built_redirect_pins() {
         cli: Default::default(),
         bless: true,
         locked: false,
+        ignore_lock_height: false,
         debug_mode: false,
         guards: GuardConfig::default(),
         selectors: Vec::new(),
