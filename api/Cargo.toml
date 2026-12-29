@@ -1,11 +1,28 @@
 [package]
-name = "api"
+name = "fullnode-api"
 version.workspace = true
 edition.workspace = true
 
+[features]
+test-support = []
+default = ["mining"]
+mining = ["dep:miner", "dep:base64"]
+
 [dependencies]
-sys = { workspace = true }
-base = { workspace = true }
-field = { workspace = true }
-hacash-params = { workspace = true }
-getrandom = "0.3.2"
+miner = { path = "../miner", optional = true }
+base64 = { version = "0.22", optional = true }
+chain = { path = "../../kit/chain", features = ["execute"] }
+api = { package = "node-api", path = "../../kit/api" }
+api-service = { path = "../../kit/api-service" }
+hvm-api = { path = "../hvm-api" }
+server = { package = "hacash-api", path = "../../base/api" }
+node = { path = "../../kit/node", features = ["execute"] }
+base = { path = "../../protocol/base" }
+protocol = { path = "../../protocol/protocol" }
+field = { path = "../../protocol/field" }
+vmwire = { path = "../../hvm/wire" }
+sys = { path = "../../protocol/sys" }
+mainnet = { path = "../mainnet", features = ["node"] }
+serde_json = "1"
+mainnet-tx = { path = "../../mainnet/tx" }
+hacash-params = { path = "../../mainnet/params" }

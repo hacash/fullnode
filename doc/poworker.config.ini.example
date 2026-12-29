@@ -1,0 +1,21 @@
+[default]
+connect = 127.0.0.1:8082
+notice_wait = 45
+# Use a separate directory per worker on this node. Reuse it on restart.
+pending_dir = worker-pending
+# Only for cargo build -p worker --bin poworker --features testsleep
+# One CPU thread, first valid proof, no GPU. Production builds ignore this.
+# block_interval_ms = 5000
+supervene = 2
+nonce_chunk = 4096
+# Nonce count starting at 0. 2^32 includes u32::MAX.
+nonce_max = 4294967296
+
+[gpu]
+use_opencl = false
+platform_id = 0
+# List comma-separated device IDs or leave blank for all devices on this platform that pass self-test.
+device_ids =
+work_groups = 32
+local_size = 64
+unit_size = 1

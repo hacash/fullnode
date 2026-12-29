@@ -1,8 +1,0 @@
-[package]
-name = "hacash-params"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-base = { path = "../base", default-features = false }
-field = { workspace = true, default-features = false }

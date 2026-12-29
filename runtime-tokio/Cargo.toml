@@ -1,0 +1,14 @@
+[package]
+name = "runtime-tokio"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+http = ["dep:http-axum"]
+
+[dependencies]
+http-axum = { path = "../http-axum", optional = true }
+futures = "0.3"
+runtime = { path = "../../kit/runtime" }
+tokio = { version = "1", features = ["rt", "net", "time", "io-util"] }
+tokio-util = { version = "0.7", features = ["compat"] }

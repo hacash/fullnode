@@ -1,0 +1,11 @@
+[package]
+name = "http-axum"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+server = { package = "hacash-api", path = "../../base/api" }
+sys = { package = "hacash-sys", path = "../../base/sys" }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "1", features = ["net", "rt", "time"] }
+http-body-util = "0.1"

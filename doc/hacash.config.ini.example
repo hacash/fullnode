@@ -1,0 +1,134 @@
+# Configuration for the fullnode application, relative paths for data_dir
+# resolve against the working directory.
+
+[database]
+data_dir = ./hacash_mainnet_data
+small_machine = false
+sync = false
+# backend = leveldb
+
+[p2p]
+# Set enable = false to run offline without starting P2P.
+enable = true
+# Set listen_port = 0 for outbound-only operation.
+listen_ip = 0.0.0.0
+listen_port = 3337
+# Effective window is min(sync_window, max(2, block_queue_cap)).
+block_queue_cap = 8
+# Window 1–8. Block counts must be positive. Legacy sessions cap batches at 10000 blocks.
+# Mainnet payload must fit one maximum-size legal block. Smaller values would prevent syncing some blocks.
+sync_window = 3
+sync_max_blocks = 10000
+sync_max_bytes = 20971520
+# Independent response limits. Byte budgets only count raw block data.
+serve_max_blocks = 10000
+serve_max_bytes = 20971520
+# Mainnet bootstrap peers. To clear the list, replace this line with boot_nodes = "".
+boot_nodes = 182.92.163.225:3337,3.145.123.7:3337,54.219.80.127:3337
+node_name =
+find_nodes = true
+accept_nodes = true
+# Stable cached peers may reconnect independently of find_nodes.
+use_stable_nodes = true
+backbone_peers = 4
+offshoot_peers = 200
+
+
+[server]
+enable = true
+listen_ip = 127.0.0.1
+listen_port = 8082
+# Upper bound in bytes for a cross-block response. Requests may lower it with size.
+max_size = 10485760
+# Amounts default to native fin. Other unit values are for display and may lose
+# precision when converted by clients. Action JSON always uses fin.
+
+[miner]
+# Enables the block mining service and selects default pool capacities.
+# Worker endpoints require [server].enable. Hashing runs in a separate worker.
+enable = false
+# Required when enabled. Use a PRIVAKEY reward address.
+# reward =
+# Block message uses 16 bytes, space-padded or truncated.
+# message =
+# 0 refreshes templates only on selected head changes.
+refresh_after_secs = 0
+
+[diamond_miner]
+# Independent of [miner].enable. Enables the diamond mining service.
+# Worker endpoints require [server].enable. Hashing runs in a separate worker.
+enable = false
+auto_bid = false
+# Required when either enable or auto_bid is true.
+# reward sets the payout address for this node's mining tasks.
+# reward =
+# Optional comma-separated payout addresses authorized for automatic fee increases.
+# Include reward exactly once. Omission or an unquoted blank authorizes only reward.
+# A quoted empty value or an empty list entry is invalid.
+# Use one auto_bid=true node per shared payment account. Other nodes can
+# mine with auto_bid=false and still submit their initial bids.
+# bid_rewards =
+# The first eligible proof competes. Additional authorized proofs enter at
+# the effective minimum and can take over if the active bid leaves the pool.
+# A leading bid from this payment account never triggers a fee increase.
+# bid_password =
+# Defaults in HAC amount syntax. Amounts are compacted for bidding.
+# bid_min = 1:248
+# bid_max = 31:248
+# bid_step = 5:247
+
+[txpool]
+# Normal and HACD capacities, in that order. 0 means unlimited.
+# Defaults are 10, 10 with miner.enable=false and 2000, 100 with true.
+# maxs = 10, 10
+min_fee_purity = 6024000000
+
+[chain]
+# 0 disables the limit. A lower value truncates local canonical history on startup.
+# Change this setting and restart to resume synchronization and mining.
+height_max = 0
+# Trust peer-provided historical hashes in fast synchronization (requires unstable_block >= 1).
+# Historical consensus checks may be skipped.
+fast_sync = false
+# Maximum number of live side chunks above the stable root.
+side_tree_capacity = 256
+
+[runtime]
+worker_threads = 4
+max_blocking_threads = 8
+
+[display]
+enable = false
+# Keep the samples used by /block/recent and /fee even with console output off.
+recent_blocks = true
+average_fee_purity = true
+show_miner_name = false
+
+[receipt]
+enable = false
+open_height = 0
+keep_blocks = 0
+
+[receipt.collect]
+# core sets gas, fee, gas_fee, reward and burn together.
+# Individual settings below override core.
+gas = true
+fee = false
+gas_fee = false
+reward = false
+burn = false
+ast = true
+transfer = true
+tex = true
+channel = false
+asset_create = false
+# Generic application logs use a separate selector.
+log = false
+
+[receipt.collect.hvm]
+log = true
+maincall_return = true
+
+[receipt.collect.hacd]
+mint = false
+inscription = false

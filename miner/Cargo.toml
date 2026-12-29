@@ -1,0 +1,20 @@
+[package]
+name = "miner"
+version.workspace = true
+edition.workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+base = { path = "../../protocol/base" }
+chain = { path = "../../kit/chain", features = ["execute"] }
+field = { path = "../../protocol/field" }
+getrandom = "0.2"
+mainnet = { path = "../mainnet", features = ["node"] }
+node = { path = "../../kit/node", features = ["execute"] }
+sys = { path = "../../protocol/sys" }
+txpool = { path = "../../kit/txpool" }
+
+[lints.rust]
+unsafe_code = "forbid"

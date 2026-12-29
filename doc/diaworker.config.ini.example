@@ -1,0 +1,16 @@
+[default]
+connect = 127.0.0.1:8082
+notice_wait = 45
+# Use a separate directory per worker on this node. Reuse it on restart.
+pending_dir = worker-pending
+supervene = 2
+nonce_chunk = 4096
+
+[gpu]
+use_opencl = false
+platform_id = 0
+# List comma-separated device IDs or leave blank for all devices on this platform that pass self-test.
+device_ids =
+work_groups = 32
+local_size = 64
+unit_size = 1

@@ -1,0 +1,25 @@
+[package]
+build = "../../build.rs"
+name = "worker"
+version.workspace = true
+edition.workspace = true
+
+[features]
+test-support = []
+testsleep = []
+opencl = ["dep:worker-opencl"]
+cx16rs = ["mainnet/cx16rs"]
+
+[dependencies]
+mainnet = { path = "../../mainnet" }
+base = { path = "../../../protocol/base" }
+protocol = { path = "../../../protocol/protocol" }
+field = { path = "../../../protocol/field" }
+sys = { package = "hacash-sys", path = "../../../base/sys" }
+anyhow = "1"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+tokio = { version = "1", features = ["rt", "macros", "signal", "time", "sync"] }
+getrandom = "0.3"
+worker-opencl = { path = "gpu", features = ["runtime"], optional = true }

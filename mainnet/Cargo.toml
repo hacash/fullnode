@@ -1,0 +1,34 @@
+[package]
+name = "mainnet"
+version.workspace = true
+edition.workspace = true
+
+[features]
+test-support = []
+close-rv64-aot = ["hvm?/close-rv64-aot"]
+default = []
+cx16rs = ["x16rs/cx16rs", "mainnet-headers/cx16rs"]
+execute = ["dep:mainnet-exec-params", "base/execute", "protocol/execute", "dep:engine", "engine/execute", "dep:hvm", "hvm/builtin"]
+headers = ["mainnet-headers/verify"]
+chain = ["execute", "headers", "dep:chain", "chain/execute"]
+node = ["chain", "dep:node", "node/execute", "txpool"]
+txpool = ["dep:txpool"]
+
+[dependencies]
+chain-policy = { path = "../../protocol/policy" }
+chain = { path = "../../kit/chain", optional = true }
+node = { path = "../../kit/node", optional = true }
+mainnet-headers = { path = "../../mainnet/headers", default-features = false }
+base = { path = "../../protocol/base" }
+engine = { path = "../../kit/engine", optional = true }
+field = { path = "../../protocol/field" }
+mainnet-exec-params = { path = "../../mainnet/exec-params", optional = true }
+hacash-params = { path = "../../mainnet/params", default-features = false, features = ["actions"] }
+hvm = { path = "../../hvm", optional = true }
+protocol = { path = "../../protocol/protocol" }
+sys = { path = "../../protocol/sys" }
+txpool = { path = "../../kit/txpool", optional = true }
+x16rs = { path = "../../mainnet/x16rs" }
+
+[lints.rust]
+unsafe_code = "forbid"

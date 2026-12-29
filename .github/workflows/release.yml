@@ -1,0 +1,198 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || contains(github.event.head_commit.message, '[preview]')
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: linux-x64,      runner: ubuntu-22.04,  target: native }
+          - { label: linux-musl-x64, runner: ubuntu-22.04,  target: musl }
+          - { label: windows-x64,    runner: windows-2022,  target: native }
+          - { label: macos-x64,      runner: macos-15-intel, target: native }
+          - { label: macos-arm64,    runner: macos-15,       target: native }
+          - { label: sdk,            runner: ubuntu-24.04,   target: sdk }
+          - { label: desktop-linux-x64,   runner: ubuntu-22.04,    target: desktop }
+          - { label: desktop-windows-x64, runner: windows-2022,    target: desktop }
+          - { label: desktop-macos-x64,   runner: macos-15-intel,  target: desktop }
+          - { label: desktop-macos-arm64, runner: macos-15,        target: desktop }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      CARGO_TERM_COLOR: always
+    defaults:
+      run:
+        shell: bash
+        working-directory: fullnode
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: fullnode
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Fetch exact sibling commits
+        env:
+          GH_TOKEN: ${{ secrets.HACASH_REPOS_TOKEN }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: python -B release/main.py fetch ${{ matrix.target }}
+      - name: Select Rust toolchain and build timestamp
+        id: version
+        run: |
+          echo "version=$(cd release && python -B -c 'import build; print(build.version())')" >> "$GITHUB_OUTPUT"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      - name: Linux OpenCL loader
+        if: matrix.label == 'linux-x64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ocl-icd-opencl-dev
+      - name: Static Linux toolchain
+        if: matrix.target == 'musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+      - name: Windows OpenCL loader
+        if: matrix.label == 'windows-x64'
+        shell: pwsh
+        run: |
+          vcpkg install opencl:x64-windows
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $sdk = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
+          if (!(Test-Path "$sdk\lib\OpenCL.lib")) { throw "Missing OpenCL import library" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-Lnative=$sdk\lib" >> $env:GITHUB_ENV
+          "$sdk\bin" >> $env:GITHUB_PATH
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.target == 'sdk' || matrix.target == 'desktop'
+        with:
+          node-version: '22.13.1'
+          package-manager-cache: false
+      - name: Desktop webview and native libraries
+        if: matrix.label == 'desktop-linux-x64'
+        run: |
+          sudo apt-get update
+          echo "DESKTOP_GLIBC_MAX=2.35" >> "$GITHUB_ENV"
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev librsvg2-dev libssl-dev libgl1-mesa-dev
+      - name: Desktop npm registry
+        if: matrix.target == 'desktop'
+        run: echo "npm_config_replace_registry_host=always" >> "$GITHUB_ENV"
+      - name: WASM and JavaScript tools
+        if: matrix.target == 'sdk'
+        run: |
+          echo "SDK_NO_MODULES_DIR=$RUNNER_TEMP/explorer-sdk" >> "$GITHUB_ENV"
+          rustup target add wasm32-unknown-unknown
+          sudo apt-get update
+          sudo apt-get install -y wabt
+          npm install --global esbuild@0.25.12
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.100/wasm-bindgen-0.2.100-x86_64-unknown-linux-musl.tar.gz -o bindgen.tgz
+          curl -fsSL --retry 3 https://github.com/WebAssembly/binaryen/releases/download/version_116/binaryen-version_116-x86_64-linux.tar.gz -o binaryen.tgz
+          echo '63d6a38deb65bd7023c02bdf382ab66b0d2c0241c8582fd3413b5a808b8aeb5b  bindgen.tgz' | sha256sum -c -
+          echo 'c55b74f3109cdae97490faf089b0286d3bba926bb6ea5ed00c8c784fc53718fd  binaryen.tgz' | sha256sum -c -
+          tar xzf bindgen.tgz
+          tar xzf binaryen.tgz
+          echo "$RUNNER_TEMP/wasm-bindgen-0.2.100-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/binaryen-version_116/bin" >> "$GITHUB_PATH"
+      - name: Build, verify and package
+        run: python -B release/main.py local ${{ matrix.target }}
+      - name: Verify Explorer against the packaged SDK
+        if: matrix.target == 'sdk'
+        run: |
+          node ../explorer/tests/sdk-bridge.mjs "$SDK_NO_MODULES_DIR"
+          cd ../explorer
+          SDK_WASM_PATH="$SDK_NO_MODULES_DIR/hacashsdk_bg.wasm" cargo test --locked -p explorer --lib views::sdk::tests -- --include-ignored
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ matrix.label }}
+          path: |
+            fullnode/dist/*.tar.gz
+            fullnode/dist/*.zip
+            fullnode/dist/desktop-*.deb
+            fullnode/dist/desktop-*.exe
+            fullnode/dist/desktop-*.dmg
+            fullnode/dist/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  verify:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          path: packages
+      - name: Verify all ten packages
+        env:
+          TAG: v${{ needs.build.outputs.version }}
+        shell: bash
+        run: |
+          mkdir assets
+          for label in linux-x64 linux-musl-x64 windows-x64 macos-x64 macos-arm64 sdk \
+                       desktop-linux-x64 desktop-windows-x64 desktop-macos-x64 desktop-macos-arm64; do
+            case "$label" in
+              desktop-linux-*) file="desktop-$TAG-${label#desktop-}.deb" ;;
+              desktop-windows-*) file="desktop-$TAG-${label#desktop-}.exe" ;;
+              desktop-macos-*) file="desktop-$TAG-${label#desktop-}.dmg" ;;
+              sdk) file="hacash-sdk-$TAG.zip" ;;
+              windows-*) file="hacash-$TAG-$label.zip" ;;
+              *) file="hacash-$TAG-$label.tar.gz" ;;
+            esac
+            (cd "packages/package-$label" && sha256sum "$file" | diff - SHA256SUMS)
+            cp "packages/package-$label/$file" assets/
+          done
+          cd assets
+          sha256sum hacash-* desktop-* > SHA256SUMS
+          sha256sum --strict -c SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-assets
+          path: assets/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  draft:
+    needs: verify
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-assets
+          path: assets
+      - name: Create release draft from verified assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          [[ "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" == "$GITHUB_SHA" ]]
+          cd assets
+          sha256sum --strict -c SHA256SUMS
+          gh release create "$TAG" --verify-tag --draft --generate-notes --title "Hacash $TAG" SHA256SUMS hacash-* desktop-*

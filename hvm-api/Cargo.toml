@@ -1,0 +1,21 @@
+[package]
+name = "hvm-api"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chain-policy = { path = "../../protocol/policy" }
+api-service = { path = "../../kit/api-service" }
+base = { path = "../../protocol/base", features = ["execute"] }
+chain = { path = "../../kit/chain", features = ["execute"] }
+engine = { path = "../../kit/engine", features = ["execute"] }
+server = { package = "hacash-api", path = "../../base/api" }
+field = { path = "../../protocol/field" }
+sys = { path = "../../protocol/sys" }
+hvm = { path = "../../hvm", features = ["execute"] }
+vmwire = { path = "../../hvm/wire", features = ["actions", "program"] }
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+
+[features]
+test-support = []

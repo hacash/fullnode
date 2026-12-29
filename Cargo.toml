@@ -1,92 +1,49 @@
+[package]
+name = "fullnode"
+version.workspace = true
+edition.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
 [workspace]
 resolver = "2"
-members = [
-    "sys",
-    "field",
-    "base",
-    "hacash-params",
-    "action-derive",
-    "field-derive",
-    "protocol",
-    "vm",
-    "fitshc",
-    "mint",
-    "mint-core",
-    "simcore",
-    "chain",
-    "node",
-    "server",
-    "api",
-    "app",
-    "sdk",
-    "db",
-    "x16rs",
-    "testkit",
-]
-
-default-members = [
-    "sys",
-    "field",
-    "base",
-    "hacash-params",
-    "action-derive",
-    "field-derive",
-    "protocol",
-    "vm",
-    "fitshc",
-    "mint",
-    "mint-core",
-    "simcore",
-    "chain",
-    "node",
-    "server",
-    "api",
-    "app",
-    "sdk",
-    "db",
-    "x16rs",
-    "testkit",
-]
+members = ["runtime-tokio", "http-axum", "apps/worker", "apps/worker/gpu", "apps/supply-audit", "api", "hvm-api", "mainnet", "miner"]
 
 [workspace.package]
-version = "1.0.0"
-edition = "2024"
+version = "1.5.0"
+edition = "2021"
 
-[workspace.dependencies]
-sys        = { path = "sys" }
-field      = { path = "field", default-features = false }
-base       = { path = "base" }
-hacash-params = { path = "hacash-params" }
-action-derive = { path = "action-derive" }
-field-derive = { path = "field-derive" }
-protocol   = { path = "protocol" }
-vm         = { path = "vm" }
-mint       = { path = "mint" }
-mint-core = { path = "mint-core", default-features = false }
-simcore    = { path = "simcore" }
-chain      = { path = "chain" }
-node       = { path = "node" }
-server     = { path = "server" }
-api        = { path = "api" }
-app        = { path = "app" }
-sdk        = { path = "sdk" }
-db         = { path = "db", default-features = false }
-x16rs      = { path = "x16rs" }
-testkit    = { path = "testkit" }
-serde      = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+[features]
+test-support = []
+close-rv64-aot = ["mainnet/close-rv64-aot"]
+default = ["tokio-host", "redb", "http-api", "mining"]
+http-api = ["dep:fullnode-api", "dep:server", "app/http", "runtime-tokio?/http"]
+tokio-host = ["dep:runtime-tokio", "dep:tokio"]
+mining = ["dep:miner", "fullnode-api?/mining"]
+leveldb = ["db/leveldb"]
+redb = ["db/redb"]
+cx16rs = ["mainnet/cx16rs"]
 
-[profile.release]
-debug = false
-opt-level = 3
-lto = true
-codegen-units = 1
-# Zero panic recovery in the codebase: a panic must terminate the process
-# instead of continuing on unknown in-process state; the supervisor restarts
-# from durable state (§9 of the state-read error contract).
-panic = "abort"
-strip = true
+[[bin]]
+name = "fullnode"
+path = "src/main.rs"
+required-features = ["tokio-host"]
 
-[profile.wasm-release]
-inherits = "release"
-opt-level = "z"
+[dependencies]
+runtime-tokio = { path = "runtime-tokio", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "signal", "macros", "net", "time"], optional = true }
+base = { path = "../protocol/base" }
+engine = { path = "../kit/engine" }
+chain = { path = "../kit/chain", features = ["execute"] }
+node = { path = "../kit/node", features = ["execute"] }
+app = { path = "../kit/app", features = ["full-node"] }
+db = { path = "../kit/db" }
+field = { path = "../protocol/field" }
+hacash-net = { path = "../kit/net" }
+sys = { path = "../protocol/sys" }
+mainnet = { path = "mainnet", features = ["node"] }
+miner = { path = "miner", optional = true }
+txpool = { path = "../kit/txpool" }
+fullnode-api = { path = "api", default-features = false, optional = true }
+server = { package = "hacash-api", path = "../base/api", optional = true }
