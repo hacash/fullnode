@@ -91,8 +91,9 @@ def run(command):
     binary = DIST / "build" / ("desktop-" + label) / ver / ("hacash-desktop" + EXE)
     if command == "pack" and not binary.is_file():
         raise SystemExit(f"Missing {binary}. Run build desktop first.")
-    with tempfile.TemporaryDirectory() as tmp:
-        folder = Path(tmp)
+    # Windows TEMP may use an 8.3 alias. Vite compares its cwd with real paths.
+    with tempfile.TemporaryDirectory(dir=os.getenv("RUNNER_TEMP")) as tmp:
+        folder = Path(tmp).resolve()
         if command != "pack" or ext != "deb":
             root = workspace(folder, ver)
             install(root / "ui")
