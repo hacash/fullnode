@@ -14,27 +14,26 @@ pub(super) fn supply(
 ) -> Ret<Output> {
     let table = head.params().get_shared::<RewardTable>()?;
     let mainnet::supply::Supply {
-        base: b,
-        mint: m,
         reward,
-        burned,
-        interest,
+        exact,
         circulation,
-    } = mainnet::supply::calculate(head.tip().height, &table, state)?;
+    } = mainnet::supply::calculate(head.tip().height, &table, state.0)?;
+    let b = state.get_base_total()?;
+    let m = state.get_mint_total()?;
     let hac = |n| Amount::coin_u128(n, UNIT_238).to_unit_string(unit);
     let created = m.dia_insc_push.uint();
     let destroyed = m.dia_insc_drop.uint();
     let mut response = json!({
         "latest_height": head.tip().height,
-        "current_circulation": hac(circulation),
+        "current_circulation": circulation.to_unit_string(unit),
         "block_reward": hac(reward),
-        "burned_fee": hac(burned),
+        "burned_fee": exact.protocol_burn.to_unit_string(unit),
         "minted_diamond": m.minted_diamond.uint(),
         "burned_diamond_bid": hac(m.hacd_bid_burn_238.uint()),
         "channel_opening": m.opening_channel.uint(),
         "channel_deposit": hac(m.channel_deposit_238.uint()),
         "channel_deposit_sat": m.channel_deposit_sat.uint().to_string(),
-        "channel_interest": hac(interest),
+        "channel_interest": exact.channel_interest.to_unit_string(unit),
         "channel_open_total": m.channel_open_total.uint(),
         "channel_close_total": m.channel_close_total.uint(),
         "channel_closed_hac_volume": hac(m.channel_closed_hac_volume_238.uint()),
@@ -57,7 +56,8 @@ pub(super) fn supply(
         "contract_deploy_count": b.contracts.deploy_count.uint(),
         "contract_update_count": b.contracts.update_count.uint(),
         "contract_charge_bytes_total": b.contracts.charge_bytes_total.uint().to_string(),
-        "burned_blackhole_hac": hac(b.blackhole_hac_burn_238.uint()),
+        "burned_miner_precision": exact.miner_precision_burn.to_unit_string(unit),
+        "burned_blackhole_hac": exact.blackhole_burn.to_unit_string(unit),
         "blackhole_sat_burn": b.blackhole_sat_burn.uint().to_string(),
         "blackhole_asset_burn_count": b.blackhole_asset_burn_count.uint(),
         "blackhole_hacd_burn_count": b.blackhole_hacd_burn_count.uint(),

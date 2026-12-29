@@ -28,6 +28,7 @@ fn block(head: &Head<'_>, height: u64) -> Ret<mainnet::BlockRef> {
 }
 
 pub use api::SubmitGate;
+pub use events::PROFILE as RECEIPT_PROFILE;
 
 #[derive(Default)]
 pub struct Services {
@@ -64,6 +65,12 @@ impl HostCapabilities {
 }
 
 fn annotate(tx: &mainnet::TxRef, body: &mut serde_json::Value) {
+    if let (3, Some(byte)) = (tx.tx().ty(), tx.tx().gas_max_byte()) {
+        // Same mainnet cap and decoder as transaction execution.
+        static RULES: std::sync::LazyLock<protocol::ProtocolParams> =
+            std::sync::LazyLock::new(hacash_params::protocol_params);
+        body["gas_budget"] = json!(RULES.effective_tx_gas_budget(byte));
+    }
     if let Some(address) = tx.tx().actions().iter().find_map(|a| match a {
         MainnetAction::ContractDeploy(d) => Some(
             vmwire::rt::ContractAddress::calculate(
@@ -235,4 +242,28 @@ pub use derived::derived_routes;
 #[cfg(feature = "test-support")]
 pub mod test_support {
     pub use super::{stats::test_support::*, wallet::build};
+}
+
+#[cfg(test)]
+mod billing_tests {
+    use super::*;
+    use base::types::{TxBuilder, TX_TYPE_2, TX_TYPE_3};
+
+    #[test]
+    fn gas_budget_uses_mainnet_cap_and_only_applies_to_type_three() {
+        let describe = |kind, byte| {
+            let mut tx =
+                TxBuilder::standard_by(kind, field::Address::default(), Amount::zhu(1), 1).unwrap();
+            tx.set_gas_max(byte).unwrap();
+            let tx = tx.finalize(params::address_policy().context()).unwrap();
+            let mut v = json!({});
+            annotate(&tx, &mut v);
+            v
+        };
+        let rules = hacash_params::protocol_params();
+        assert!(describe(TX_TYPE_2, 0).get("gas_budget").is_none());
+        assert_eq!(describe(TX_TYPE_3, 0)["gas_budget"], 0);
+        assert_eq!(describe(TX_TYPE_3, 43)["gas_budget"], rules.decode_gas_budget(43));
+        assert_eq!(describe(TX_TYPE_3, 255)["gas_budget"], rules.cap_gas_budget());
+    }
 }

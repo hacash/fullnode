@@ -1,4 +1,4 @@
-"""Local builds, dependency pinning and tag-driven GitHub releases."""
+"""Local builds, verified release candidates and GitHub drafts."""
 import argparse
 import os
 import subprocess
@@ -8,6 +8,7 @@ if sys.version_info < (3, 11):
     sys.exit("Release tooling requires Python 3.11 or newer")
 
 import build
+import github
 import repos
 
 
@@ -16,42 +17,56 @@ def main():
     parser = argparse.ArgumentParser(
         prog="release.sh" if not build.WINDOWS else "release.bat",
         description=__doc__,
-        epilog="OPENCL=0 disables GPU workers. MUSL=0 skips the extra Linux x64 build in all. "
-               "SDK builds require the sibling SDK's Bash and WASM toolchain.",
+        epilog="OPENCL=0 disables GPU workers. For pack only, MUSL=0 skips the extra Linux x64 "
+               "archive, HACASH_DOCKER=1 uses the Linux release images, and "
+               "HACASH_MACOS_TARGET selects x86_64-apple-darwin or aarch64-apple-darwin on macOS.",
     )
     commands = parser.add_subparsers(dest="command")
     targets = ("all", "native", "musl", "sdk", "desktop")
-    for name, summary in [
-        ("build", "Build into dist/build or sdk/dist without archiving"),
-        ("pack", "Package existing build outputs"),
-        ("local", "Build, verify and package locally; no commits or pushes"),
-    ]:
-        choices = targets + build.PROGRAMS + ("worker",) if name == "build" else targets
-        commands.add_parser(name, help=summary).add_argument(
-            "target", nargs="?", choices=choices, default="all")
+    commands.add_parser("local", help="Compile for this host into dist/local without packaging").add_argument(
+        "target", nargs="?", choices=("all", "native", "sdk", "desktop", "worker", *build.PROGRAMS),
+        default="all")
+    commands.add_parser("pack", help="Build, verify and package release artifacts without publishing").add_argument(
+        "target", nargs="?", choices=targets, default="all")
     commands.add_parser("prepare", help="Pin clean, published dependencies and update Cargo versions").add_argument(
         "version", nargs="?", default=build.version(), metavar="X.Y.Z")
     commands.add_parser("check", help="Check clean sibling checkouts against the release lock")
-    commands.add_parser("preview", help="Build a remote branch or tag in Actions without a release (requires gh)").add_argument(
-        "ref", nargs="?", help="Defaults to GitHub's default branch")
-    commands.add_parser("publish", help="Commit release files and push branch + vX.Y.Z tag atomically")
-    commands.add_parser("status", help="Show GitHub release workflow runs (requires gh)")
+    preview = commands.add_parser("preview", help="Build and accept the current main commit in Actions (requires gh)")
+    preview.add_argument("--push", action="store_true",
+                         help="First commit prepared version/lock files and push main without tags")
+    preview.add_argument("--force", action="store_true", help="Create a separate candidate even if one exists")
+    retry = commands.add_parser("retry", help="Rerun failures, one platform, or the failed draft (never publish)")
+    retry.add_argument("target", nargs="?", help="Platform label, draft or run ID")
+    retry.add_argument("--run", type=int, help="Specific run ID")
+    retry.add_argument("--job", type=int, help="Specific failed GitHub job ID")
+    commands.add_parser("draft", help="Create or resume a draft without a tag or rebuild").add_argument(
+        "candidate", nargs="?", help="RUN_ID[.ATTEMPT], defaults to current HEAD preview")
+    commands.add_parser("publish", help="Reverify a draft, publish it and create the version tag").add_argument(
+        "version", nargs="?", help="X.Y.Z, optional if there is only one draft")
+    commands.add_parser("status", help="Show recent previews and drafts, or the jobs of one run").add_argument(
+        "run_id", nargs="?", type=int)
     commands.add_parser("fetch", help="CI: check out locked siblings into empty paths").add_argument(
         "target", nargs="?", choices=targets, default="all")
     args = parser.parse_args()
-    if args.command in ("build", "pack", "local"):
-        build.run(args.command, args.target)
+    if args.command == "local":
+        build.local(args.target)
+    elif args.command == "pack":
+        build.pack(args.target)
     elif args.command == "prepare":
         repos.prepare(args.version)
     elif args.command == "check":
         repos.check()
+        repos.preflight()
     elif args.command == "preview":
-        ref = ["--ref", args.ref] if args.ref else []
-        subprocess.run(["gh", "workflow", "run", "release.yml", *ref], check=True)
+        github.preview(args.push, args.force)
+    elif args.command == "retry":
+        github.retry(args.target, args.run, args.job)
+    elif args.command == "draft":
+        github.dispatch("draft", args.candidate)
     elif args.command == "publish":
-        repos.publish()
+        github.dispatch("publish", args.version)
     elif args.command == "status":
-        subprocess.run(["gh", "run", "list", "--workflow", "release.yml", "--limit", "5"], check=True)
+        github.status(args.run_id)
     elif args.command == "fetch":
         repos.fetch(args.target)
     else:

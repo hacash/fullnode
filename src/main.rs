@@ -1,7 +1,8 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let default_backend = if cfg!(feature = "leveldb") && !cfg!(feature = "redb") {
+    let default_backend = if cfg!(feature = "leveldb") && (cfg!(windows) || !cfg!(feature = "redb"))
+    {
         fullnode::Backend::LevelDb
     } else {
         fullnode::Backend::Redb

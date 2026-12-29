@@ -41,6 +41,8 @@ impl PoolCapacities {
 }
 
 pub struct ChainSettings {
+    /// Scan the restored mainnet head once before network services start.
+    pub supply_audit: bool,
     pub unstable_block: u64,
     pub options: chain::ChainOptions,
 }
@@ -48,6 +50,7 @@ pub struct ChainSettings {
 impl Default for ChainSettings {
     fn default() -> Self {
         Self {
+            supply_audit: false,
             unstable_block: 4,
             options: Default::default(),
         }

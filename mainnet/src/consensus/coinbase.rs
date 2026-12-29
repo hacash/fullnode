@@ -130,28 +130,7 @@ impl TxSign for CoinbaseTx {
 #[cfg(feature = "execute")]
 impl base::types::TxExec for CoinbaseTx {
     fn execute(&self, ledger: &mut dyn base::Ledger) -> Rerr {
-        base::corestate::hac_add(ledger.layer(), &self.address, &self.reward)?;
-        let features = ledger.receipt_features();
-        if features.any(protocol::receipt::REWARD) {
-            ledger.record_event(
-                protocol::receipt::EventData::Reward {
-                    receiver: self.address,
-                    amount: self.reward.clone(),
-                }
-                .into(),
-            );
-        }
-        if features.any(protocol::receipt::BURN) && self.address == base::BLACKHOLE_ADDR {
-            ledger.record_event(
-                protocol::receipt::EventData::Burn {
-                    owner: self.address,
-                    asset: base::TransferAsset::Hac(self.reward.clone()),
-                    kind: protocol::receipt::BURN_REWARD_KIND,
-                }
-                .into(),
-            );
-        }
-        Ok(())
+        protocol::exec::credit_block_reward(ledger, self.address, &self.reward)
     }
 }
 

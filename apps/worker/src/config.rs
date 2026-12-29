@@ -19,7 +19,7 @@ impl Worker {
         let mut conf = ini.take("default");
         let addr = conf
             .take("connect")
-            .unwrap_or("127.0.0.1:8082")
+            .unwrap_or("127.0.0.1:8081")
             .trim_end_matches('/');
         let addr = addr.strip_prefix("http://").unwrap_or(addr);
         ensure!(

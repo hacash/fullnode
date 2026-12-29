@@ -3,11 +3,17 @@
 mod device_check;
 
 use anyhow::{ensure, Context, Result};
-use ocl::enums::{
-    DeviceInfo as D, DeviceInfoResult as V, KernelWorkGroupInfo as K,
-    KernelWorkGroupInfoResult as R,
+use opencl3::{
+    command_queue::CommandQueue,
+    context::Context as ClContext,
+    device::{Device as ClDevice, CL_DEVICE_TYPE_ALL},
+    kernel::Kernel,
+    memory::{Buffer, ClMem, CL_MEM_READ_WRITE},
+    platform::get_platforms,
+    program::Program,
+    types::CL_BLOCKING,
 };
-use ocl::{Buffer, Kernel, Platform, ProQue};
+use std::ptr;
 
 const SLOTS: usize = 32;
 const HEADER: usize = 10;
@@ -26,6 +32,7 @@ pub struct Batch {
 
 pub struct Device {
     pub name: String,
+    queue: CommandQueue,
     kernel: Kernel,
     seed: Buffer<u8>,
     finish: Kernel,
@@ -36,14 +43,23 @@ pub struct Device {
     local: usize,
 }
 
-pub fn devices(platform: usize) -> Result<Vec<ocl::Device>> {
-    let platforms = Platform::list_from_core(ocl::core::get_platform_ids()?);
-    let platform = *platforms.get(platform).context("invalid OpenCL platform")?;
-    Ok(ocl::Device::list_all(platform)?)
+#[derive(Clone, Copy)]
+pub struct Adapter(ClDevice);
+
+pub fn devices(platform: usize) -> Result<Vec<Adapter>> {
+    let platforms = get_platforms().context(
+        "OpenCL unavailable: install the OpenCL loader and GPU driver or disable use_opencl",
+    )?;
+    let platform = platforms.get(platform).context("invalid OpenCL platform")?;
+    Ok(platform
+        .get_devices(CL_DEVICE_TYPE_ALL)?
+        .into_iter()
+        .map(|id| Adapter(ClDevice::new(id)))
+        .collect())
 }
 
 impl Device {
-    pub fn open(dev: ocl::Device, groups: usize, local: usize, units: u32) -> Result<Self> {
+    pub fn open(dev: Adapter, groups: usize, local: usize, units: u32) -> Result<Self> {
         Self::build(
             dev,
             groups,
@@ -54,12 +70,7 @@ impl Device {
     }
 
     #[cfg(feature = "test-support")]
-    pub fn open_filter_test(
-        dev: ocl::Device,
-        groups: usize,
-        local: usize,
-        units: u32,
-    ) -> Result<Self> {
+    pub fn open_filter_test(dev: Adapter, groups: usize, local: usize, units: u32) -> Result<Self> {
         Self::build(
             dev,
             groups,
@@ -86,17 +97,11 @@ impl Device {
         count: usize,
     ) -> Result<Batch> {
         self.prepare(&[0; 93], 1, Filter::Diamond(number), 2)?;
-        self.seed.write(&data[..]).enq()?;
+        self.write_seed(data)?;
         self.collect(first, count)
     }
 
-    fn build(
-        dev: ocl::Device,
-        groups: usize,
-        local: usize,
-        units: u32,
-        source: &str,
-    ) -> Result<Self> {
+    fn build(dev: Adapter, groups: usize, local: usize, units: u32, source: &str) -> Result<Self> {
         let global = groups.checked_mul(local).context("work size overflow")?;
         let size = global
             .checked_mul(units as usize)
@@ -110,77 +115,57 @@ impl Device {
             .context("lane size overflow")?
             .max(CHECK_BATCH * 8);
         let bytes = words.checked_mul(4).context("buffer size overflow")?;
+        let dev = dev.0;
+        ensure!(dev.endian_little()?, "little-endian GPU required");
         ensure!(
-            matches!(dev.info(D::EndianLittle)?, V::EndianLittle(true)),
-            "little-endian GPU required"
-        );
-        ensure!(
-            matches!(dev.info(D::MaxWorkItemSizes)?,V::MaxWorkItemSizes(v) if local<=v[0]),
+            local <= dev.max_work_item_sizes()?[0],
             "local_size exceeds device limit"
         );
         ensure!(
-            matches!(dev.info(D::MaxMemAllocSize)?,V::MaxMemAllocSize(max) if bytes as u64<=max),
+            bytes as u64 <= dev.max_mem_alloc_size()?,
             "reduce GPU batch size"
         );
-        let platform = match dev.info(D::Platform)? {
-            V::Platform(id) => Platform::new(id),
-            _ => anyhow::bail!("device platform unavailable"),
-        };
-        let queue = ProQue::builder()
-            .platform(platform)
-            .device(dev)
-            .src(source)
-            .dims(global)
-            .build()?;
-        let seed = Buffer::<u8>::builder()
-            .queue(queue.queue().clone())
-            .len(128usize)
-            .build()?;
-        let lanes = Buffer::<u32>::builder()
-            .queue(queue.queue().clone())
-            .len(words)
-            .build()?;
-        let result = Buffer::<u32>::builder()
-            .queue(queue.queue().clone())
-            .len(HEADER + SLOTS)
-            .build()?;
-        let kernel = queue
-            .kernel_builder("search")
-            .local_work_size(local)
-            .arg(&seed)
-            .arg(0u64)
-            .arg(0u32)
-            .arg(0u32)
-            .arg(0u32)
-            .arg(0u32)
-            .arg(&lanes)
-            .arg(&result)
-            .arg(SLOTS as u32)
-            .build()?;
+        let context = ClContext::from_device(&dev)?;
+        let queue = CommandQueue::create_default(&context, 0)?;
+        let program = Program::create_and_build_from_source(&context, source, "")
+            .map_err(|log| anyhow::anyhow!("OpenCL build: {log}"))?;
+        let kernel = Kernel::create(&program, "search")?;
+        let finish = Kernel::create(&program, "finish_batch")?;
         ensure!(
-            matches!(kernel.wg_info(dev,K::WorkGroupSize)?,R::WorkGroupSize(max) if local<=max),
+            local <= kernel.get_work_group_size(dev.id())?,
             "local_size exceeds kernel limit"
         );
         ensure!(
-            matches!((kernel.wg_info(dev,K::LocalMemSize)?,dev.info(D::LocalMemSize)?),(R::LocalMemSize(need),V::LocalMemSize(have)) if need<=have),
+            kernel.get_local_mem_size(dev.id())? <= dev.local_mem_size()?,
             "insufficient local memory"
         );
-        let finish = queue
-            .kernel_builder("finish_batch")
-            .global_work_size(64usize)
-            .local_work_size(64usize)
-            .arg(&seed)
-            .arg(&lanes)
-            .arg(&result)
-            .arg(0u32)
-            .arg(0u32)
-            .build()?;
         ensure!(
-            matches!(finish.wg_info(dev,K::WorkGroupSize)?,R::WorkGroupSize(max) if max>=64),
+            finish.get_work_group_size(dev.id())? >= 64,
             "reduction needs 64 lanes"
         );
+        // SAFETY: no host pointer, sizes checked above. Both kernels retain
+        // access to these buffers for the lifetime of this device.
+        let (seed, lanes, result) = unsafe {
+            let seed = Buffer::<u8>::create(&context, CL_MEM_READ_WRITE, 128, ptr::null_mut())?;
+            let lanes = Buffer::<u32>::create(&context, CL_MEM_READ_WRITE, words, ptr::null_mut())?;
+            let result = Buffer::<u32>::create(
+                &context,
+                CL_MEM_READ_WRITE,
+                HEADER + SLOTS,
+                ptr::null_mut(),
+            )?;
+            kernel.set_arg(0, &seed.get())?;
+            kernel.set_arg(6, &lanes.get())?;
+            kernel.set_arg(7, &result.get())?;
+            kernel.set_arg(8, &(SLOTS as u32))?;
+            finish.set_arg(0, &seed.get())?;
+            finish.set_arg(1, &lanes.get())?;
+            finish.set_arg(2, &result.get())?;
+            (seed, lanes, result)
+        };
         let mut d = Self {
             name: dev.name()?,
+            queue,
             kernel,
             seed,
             lanes,
@@ -216,23 +201,42 @@ impl Device {
         };
         padded[..input.len()].copy_from_slice(input);
         padded[input.len()] = 6;
-        self.seed.write(&padded[..]).enq()?;
-        self.kernel.set_arg(2, rounds)?;
-        self.kernel.set_arg(4, number)?;
-        self.kernel.set_arg(5, mode)?;
-        self.finish.set_arg(4, number)?;
+        self.write_seed(&padded)?;
+        // SAFETY: scalar arguments match the two embedded kernel signatures.
+        unsafe {
+            self.kernel.set_arg(2, &rounds)?;
+            self.kernel.set_arg(4, &number)?;
+            self.kernel.set_arg(5, &mode)?;
+            self.finish.set_arg(4, &number)?;
+        }
+        Ok(())
+    }
+
+    fn write_seed(&mut self, data: &[u8; 128]) -> Result<()> {
+        // SAFETY: exact seed size, blocking transfer completes before return.
+        unsafe {
+            self.queue
+                .enqueue_write_buffer(&mut self.seed, CL_BLOCKING, 0, data, &[])?;
+        }
         Ok(())
     }
 
     fn launch(&mut self, first: u64, count: usize) -> Result<()> {
         ensure!(count > 0 && count <= self.capacity, "invalid OpenCL batch");
-        self.kernel.set_arg(1, first)?;
-        self.kernel.set_arg(3, count as u32)?;
         let active = self.global.min(count.div_ceil(self.local) * self.local);
         // SAFETY: one writer per lane, fixed argument types, retained buffers.
         // Diagnostic runs are separately bounded by CHECK_BATCH.
         unsafe {
-            self.kernel.cmd().global_work_size(active).enq()?;
+            self.kernel.set_arg(1, &first)?;
+            self.kernel.set_arg(3, &(count as u32))?;
+            self.queue.enqueue_nd_range_kernel(
+                self.kernel.get(),
+                1,
+                ptr::null(),
+                &active,
+                &self.local,
+                &[],
+            )?;
         }
         Ok(())
     }
@@ -264,15 +268,24 @@ impl Device {
         count: usize,
         hits: &mut Vec<u32>,
     ) -> Result<[u8; 32]> {
-        self.result.write(&[0u32][..]).enq()?;
+        // SAFETY: reset the hit counter before search on the same in-order queue.
+        unsafe {
+            self.queue
+                .enqueue_write_buffer(&mut self.result, CL_BLOCKING, 0, &[0], &[])?;
+        }
         self.launch(first.wrapping_add(base as u64), count)?;
-        self.finish.set_arg(3, self.global.min(count) as u32)?;
         // SAFETY: same in-order queue, exactly one 64-lane reduction group.
         unsafe {
-            self.finish.enq()?;
+            self.finish.set_arg(3, &(self.global.min(count) as u32))?;
+            self.queue
+                .enqueue_nd_range_kernel(self.finish.get(), 1, ptr::null(), &64, &64, &[])?;
         }
         let mut header = [0u32; HEADER];
-        self.result.read(&mut header[..]).enq()?;
+        // SAFETY: blocking read of the fixed header.
+        unsafe {
+            self.queue
+                .enqueue_read_buffer(&self.result, CL_BLOCKING, 0, &mut header, &[])?;
+        }
         let n = header[0] as usize;
         ensure!(
             n <= count && (header[1] as usize) < count,
@@ -287,7 +300,16 @@ impl Device {
             ensure!(hits.len() - before == n, "inconsistent GPU overflow replay");
         } else if n > 0 {
             let mut offsets = [0u32; SLOTS];
-            self.result.read(&mut offsets[..n]).offset(HEADER).enq()?;
+            // SAFETY: n <= SLOTS, OpenCL offsets are measured in bytes.
+            unsafe {
+                self.queue.enqueue_read_buffer(
+                    &self.result,
+                    CL_BLOCKING,
+                    HEADER * size_of::<u32>(),
+                    &mut offsets[..n],
+                    &[],
+                )?;
+            }
             for &index in &offsets[..n] {
                 ensure!((index as usize) < count, "invalid GPU hit index");
                 hits.push((base + index as usize) as u32);

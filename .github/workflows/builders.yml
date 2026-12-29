@@ -1,0 +1,30 @@
+name: Linux build images
+
+on:
+  push:
+    branches: [main]
+    paths: ['release/docker/Dockerfile', 'release/docker/install.sh', 'release/docker/musl.sh']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [linux, musl, desktop, sdk]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: release/docker
+      - name: Publish toolchain image for this recipe
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          bash release/docker/image.sh "${{ matrix.profile }}" publish

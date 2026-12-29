@@ -14,17 +14,33 @@ import time
 import tomllib
 import zipfile
 
+import macos
+from runtime import PROGRAMS, programs, verify_program
+
 ROOT = Path(__file__).resolve().parents[1]
 SDK = ROOT.parent / "sdk"
 FITSHC = ROOT.parent / "fitshc"
+HASCAN = ROOT.parent / "hascan"
 DIST = ROOT / "dist"
 WINDOWS = sys.platform == "win32"
 LINUX_X64 = sys.platform == "linux" and platform.machine() == "x86_64"
 MUSL = "x86_64-unknown-linux-musl"
 EXE = ".exe" if WINDOWS else ""
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
-CONFIGS = ("hacash", "poworker", "diaworker")
-PROGRAMS = ("fullnode", "poworker", "diaworker", "fitshc")
+CONFIGS = {"fullnode": "hacash", "hascan": "hascan", "poworker": "poworker", "diaworker": "diaworker"}
+BUILD_COMMANDS = []
+
+
+def compile_command(args, cwd, env):
+    """Record only build inputs, never the process environment or credentials."""
+    BUILD_COMMANDS.append(dict(argv=list(args), rustflags={
+        k: v for k, v in env.items() if k in (
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS",
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS",
+        )
+    }))
+    subprocess.run(args, cwd=cwd, env=env, check=True)
 
 
 def version(root=ROOT):
@@ -40,7 +56,8 @@ def platform_name(kind):
             raise SystemExit("musl requires Linux x86_64")
         return "linux-musl-x64"
     host = {"win32": "windows", "darwin": "macos", "linux": "linux"}[sys.platform]
-    arch = platform.machine().lower()
+    target = macos.target()
+    arch = target.split("-")[0] if target else platform.machine().lower()
     arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64"}.get(arch, arch)
     return f"{host}-{arch}"
 
@@ -60,43 +77,113 @@ def checksums(files, dest):
             out.write(f"{digest}  {file.name}\n")
 
 
-def compile_native(kind, stage, component):
+def musl_toolchain(env):
+    # LevelDB needs a musl C++ compiler and static C++ runtime, not just musl-gcc.
+    cxx = env.setdefault("CXX_x86_64_unknown_linux_musl", MUSL + "-g++")
+    cc = env.setdefault("CC_x86_64_unknown_linux_musl", MUSL + "-gcc")
+    if cxx == MUSL + "-g++" and not shutil.which(cxx):
+        tools = subprocess.check_output(
+            ["bash", ROOT / "release/docker/musl.sh", TARGET / "musl-cross"], text=True).strip()
+        env["PATH"] = tools + os.pathsep + env["PATH"]
+    env.setdefault("CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER", cc)
+    archive = Path(subprocess.check_output([cxx, "-print-file-name=libstdc++.a"], env=env, text=True).strip())
+    if not archive.is_file():
+        raise SystemExit("Missing musl libstdc++.a")
+    env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS"] = "-Lnative=" + str(archive.parent)
+
+
+def compile_native(kind, stage, component=None):
     stage.mkdir(parents=True, exist_ok=True)
+    local = kind == "local"
     musl = kind == "musl"
-    target = ["--target", MUSL] if musl else []
-    binaries = (TARGET / MUSL if musl else TARGET) / "release"
+    target = None if local else MUSL if musl else macos.target()
+    env = os.environ.copy()
+    if WINDOWS and not local:
+        target = "x86_64-pc-windows-msvc"
+        env["CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS"] = "-C target-feature=+crt-static"
 
-    def cargo(*args, cwd=ROOT):
-        subprocess.run(["cargo", "build", "--locked", "--release", *target, *args],
-                       cwd=cwd, check=True)
+    def cargo(*args, cwd=ROOT, static_node=False):
+        triple = target
+        flags = env
+        command = "build"
+        if static_node and LINUX_X64 and kind == "native":
+            # Keep dlopen available to the separate native OpenCL workers.
+            triple = "x86_64-unknown-linux-gnu"
+            flags = dict(env, CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-feature=+crt-static")
+            # Before glibc 2.34, libstdc++'s weak references alone cannot pull
+            # LevelDB's condition variables into the static executable.
+            command = "rustc"
+            args = (*args, "--", "-l", "static:+whole-archive=pthread")
+        options = ["--target", triple] if triple else []
+        compile_command(["cargo", command, "--locked", "--release", *options, *args], cwd, flags)
+        return (TARGET / triple if triple else TARGET) / "release"
 
-    def install(name, suffix=""):
+    def install(binaries, name, suffix=""):
         dest = stage / (name + suffix + EXE)
         shutil.copy2(binaries / (name + EXE), dest)
 
+    def node(storage, suffix=""):
+        binaries = cargo("-p", "fullnode", "--bin", "fullnode", "--no-default-features", "--features",
+                         f"tokio-host,{storage},http-api,mining", static_node=True)
+        install(binaries, "fullnode", suffix)
+
+    if musl:
+        # Build the Rust-only variant before adding the C++ linker and library path.
+        node("redb", "_redb")
+        musl_toolchain(env)
     if component in (None, "fullnode"):
-        if musl:
-            cargo("-p", "fullnode", "--no-default-features", "--features", "tokio-host,redb,http-api,mining")
+        if local:
+            install(cargo("-p", "fullnode", "--bin", "fullnode"), "fullnode")
         else:
-            cargo("-p", "fullnode", "--features", "leveldb")
-        install("fullnode")
+            node("leveldb,redb" if WINDOWS or sys.platform == "darwin" else "leveldb")
+    if component in (None, "hascan"):
+        from repos import host_workspace
+        with host_workspace(HASCAN / "adapters/fullnode", "native") as host:
+            binaries = cargo("--bin", "hascan", "--no-default-features", "--features",
+                             "leveldb,redb", cwd=host, static_node=True)
+        install(binaries, "hascan")
     if component in (None, "worker", "poworker", "diaworker"):
         workers = ("poworker", "diaworker") if component in (None, "worker") else (component,)
         args = ["-p", "worker"]
         for exe in workers:
             args.extend(["--bin", exe])
-        features = [] if musl or WINDOWS else ["cx16rs"]
         for gpu in (False, True):
             if gpu and (musl or os.getenv("OPENCL") == "0"):
                 continue
-            selected = features + (["opencl"] if gpu else [])
-            flags = ["--features", ",".join(selected)] if selected else []
-            cargo(*args, *flags)
+            binaries = cargo(*args, "--features", "cx16rs,opencl" if gpu else "cx16rs")
             for name in workers:
-                install(name, "_opencl" if gpu else "")
+                install(binaries, name, "_opencl" if gpu else "")
     if component in (None, "fitshc"):
-        cargo("-p", "fitshc", "--bin", "fitshc", cwd=FITSHC)
-        install("fitshc")
+        binaries = cargo("-p", "fitshc", "--bin", "fitshc", cwd=FITSHC)
+        install(binaries, "fitshc")
+
+
+def config_file(program, directory):
+    dest = directory / (CONFIGS[program] + ".config.ini")
+    if not dest.exists():
+        source = HASCAN if program == "hascan" else ROOT / "doc"
+        shutil.copyfile(source / (dest.name + ".example"), dest)
+    return dest
+
+
+def local(item):
+    out = DIST / "local"
+    out.mkdir(parents=True, exist_ok=True)
+    os.environ["CARGO_TARGET_DIR"] = str(TARGET)
+    os.environ.setdefault("CARGO_INCREMENTAL", "1")
+    if item not in ("desktop", "sdk"):
+        component = None if item in ("all", "native") else item
+        compile_native("local", out, component)
+        for name in CONFIGS:
+            if component in (None, name) or (component == "worker" and name.endswith("worker")):
+                config_file(name, out)
+    if item in ("all", "sdk"):
+        subprocess.run(["bash", "pack.sh", "--local", (out / "sdk").as_posix()], cwd=SDK, check=True,
+                       env=dict(os.environ, SDK_WASM_OPT=os.getenv("SDK_WASM_OPT", "0")))
+    if item in ("all", "desktop"):
+        import desktop
+        desktop.local(out)
+    print(out)
 
 
 def check_sdk_version(directory):
@@ -133,25 +220,15 @@ def compile_sdk():
     check_sdk_version(SDK / "js")
     # pack.sh also runs the SDK's checks against the actual minified package.
     os.environ.setdefault("SDK_WASM_MODE", "stable")
-    subprocess.run(["bash", "pack.sh", "--release"], cwd=SDK, check=True)
+    compile_command(["bash", "pack.sh", "--release"], SDK, os.environ)
     sdk_manifest(SDK / "dist")
-
-
-def verify_program(path, name):
-    if name == "fitshc":
-        subprocess.run([path, "--help"], check=True, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL)
-        return
-    banner = subprocess.check_output([path, "--version"], text=True).strip()
-    print(banner)
-    if not banner.startswith(f"{name.removesuffix('_opencl')} v{version()} "):
-        raise SystemExit(f"Unexpected version: {path}")
-    if "worker" in name and f"opencl={str(name.endswith('_opencl')).lower()}" not in banner:
-        raise SystemExit(f"Incorrect OpenCL variant: {path}")
 
 
 def package(kind, stage):
     label = platform_name(kind)
+    # A cross build must not require Rosetta. The runtime job executes the archive.
+    mac_target = macos.target()
+    cross = mac_target and kind == "native" and platform.machine() != macos.ARCHES[label]
     dest = DIST / archive_name(label, version())
     if kind == "sdk":
         check_sdk_version(stage)
@@ -162,25 +239,26 @@ def package(kind, stage):
                 raise SystemExit(f"SDK output missing: {file}")
         files = [p for p in stage.rglob("*") if p.is_file()]
     else:
-        names = list(PROGRAMS)
-        if kind != "musl" and os.getenv("OPENCL") != "0":
-            names += ["poworker_opencl", "diaworker_opencl"]
+        names = programs(label, opencl=os.getenv("OPENCL") != "0")
         files = [stage / (name + EXE) for name in names]
         for name, path in zip(names, files):
-            verify_program(path, name)
+            if mac_target:
+                macos.check_binary(path, label)
+            if not cross:
+                verify_program(path, name, version(), label)
     # Keep host usernames, local file dates and the build directory out of releases.
     epoch = int(os.environ["SOURCE_DATE_EPOCH"])
     with tempfile.TemporaryDirectory(dir=DIST) as tmp:
         archive = Path(tmp) / dest.name
         if kind != "sdk":
             # Only ship repository templates, never a local node's credentials.
-            for name in CONFIGS:
-                config = Path(tmp) / f"{name}.config.ini"
-                shutil.copyfile(ROOT / "doc" / f"{config.name}.example", config)
-                files.append(config)
-            node = Path(tmp) / ("fullnode" + EXE)
-            shutil.copy2(stage / node.name, node)
-            subprocess.run([node, "--check-config"], cwd=tmp, check=True)
+            files.extend(config_file(name, Path(tmp)) for name in CONFIGS)
+            if not cross:
+                for name in names:
+                    program = name.removesuffix("_redb")
+                    if program in ("fullnode", "hascan"):
+                        subprocess.run([stage / (name + EXE), "--check-config", "--config",
+                                        Path(tmp) / (CONFIGS[program] + ".config.ini")], cwd=tmp, check=True)
             sums = Path(tmp) / "SHA256SUMS"
             checksums(files, sums)
             files.append(sums)
@@ -209,7 +287,9 @@ def package(kind, stage):
     return dest
 
 
-def run(command, item):
+def pack(item):
+    if macos.target():
+        os.environ["MACOSX_DEPLOYMENT_TARGET"] = macos.MINIMUM
     os.environ.setdefault("SOURCE_DATE_EPOCH", str(int(time.time())))
     os.environ["CARGO_TARGET_DIR"] = str(TARGET)
     DIST.mkdir(exist_ok=True)
@@ -221,22 +301,24 @@ def run(command, item):
         kinds = [item]
     archives = []
     for kind in kinds:
+        BUILD_COMMANDS.clear()
+        if LINUX_X64 and os.getenv("HACASH_DOCKER") == "1":
+            subprocess.run(["bash", ROOT / "release/docker/run.sh", "pack", kind], check=True)
+            # Each container packages a single target. Rebuild the joint manifest for all.
+            _, filename = (DIST / "SHA256SUMS").read_text("ascii").strip().split("  ")
+            archives.append(DIST / filename)
+            continue
         if kind == "desktop":
             import desktop
-            package_path = desktop.run(command)
-            if package_path:
-                archives.append(package_path)
-            continue
-        if kind not in ("native", "musl", "sdk"):
-            compile_native("native", DIST / "build" / platform_name("native"), kind)
+            archives.append(desktop.pack())
             continue
         stage = SDK / "dist" if kind == "sdk" else DIST / "build" / platform_name(kind)
-        if command != "pack":
-            if kind == "sdk":
-                compile_sdk()
-            else:
-                compile_native(kind, stage, None)
-        if command != "build":
-            archives.append(package(kind, stage))
-    if archives:
-        checksums(archives, DIST / "SHA256SUMS")
+        if kind == "sdk":
+            compile_sdk()
+        else:
+            compile_native(kind, stage)
+        archives.append(package(kind, stage))
+    checksums(archives, DIST / "SHA256SUMS")
+    if os.getenv("HACASH_PACKAGE") and os.getenv("HACASH_DOCKER") != "1":
+        import candidate
+        candidate.record(os.environ["HACASH_PACKAGE"], archives[0], BUILD_COMMANDS)

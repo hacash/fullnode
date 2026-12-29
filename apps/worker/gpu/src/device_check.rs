@@ -46,7 +46,16 @@ impl Device {
                     self.prepare(&input, r, filter, 1)?;
                     self.launch(start, n)?;
                     let mut words = vec![0u32; n * 8];
-                    self.lanes.read(&mut words[..]).enq()?;
+                    // SAFETY: the lanes allocation always covers CHECK_BATCH hashes.
+                    unsafe {
+                        self.queue.enqueue_read_buffer(
+                            &self.lanes,
+                            super::CL_BLOCKING,
+                            0,
+                            &mut words,
+                            &[],
+                        )?;
+                    }
                     let hashes = words.chunks_exact(8).map(digest).collect::<Vec<_>>();
                     for (i, actual) in hashes.iter().enumerate() {
                         let nonce = start.wrapping_add(i as u64).to_be_bytes();

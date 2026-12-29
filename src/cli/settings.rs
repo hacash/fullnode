@@ -1,6 +1,6 @@
 //! Decode chain, pool, network, HTTP, VM and receipt options from INI sections.
 
-use super::IniPresentation;
+use super::{IniPresentation, ReceiptDefaults};
 #[cfg(feature = "mining")]
 use crate::MiningConfig;
 use crate::{ChainSettings, DisplayConfig, FullnodeSettings};
@@ -10,9 +10,11 @@ use sys::{ini::Ini, Ret};
 pub(super) fn parse_settings(
     ini: &mut Ini<'_>,
     warnings: &mut Vec<String>,
+    receipt_defaults: ReceiptDefaults,
 ) -> Ret<(FullnodeSettings, IniPresentation)> {
     let mut settings = FullnodeSettings::memory();
     let mut chain = ini.take("chain");
+    let supply_audit = chain.flag("supply_audit", settings.chain.supply_audit)?;
     let unstable_block = chain.value("unstable_block", settings.chain.unstable_block)?;
     let fast_sync = chain.flag("fast_sync", settings.p2p.fast_sync)?;
     let side_tree_capacity = chain.value(
@@ -46,7 +48,7 @@ pub(super) fn parse_settings(
         return Err(sys::errf!("log deletion requires the http-api feature"));
     }
     vm.finish()?;
-    let (receipt_enable, receipt_config) = parse_receipt(ini)?;
+    let (receipt_enable, receipt_config) = parse_receipt(ini, receipt_defaults)?;
     let mut mint = ini.take("mint");
     if mint.value("chain_id", crate::MAINNET_CHAIN_ID)? != crate::MAINNET_CHAIN_ID
         || !mint.flag("diamond_form", true)?
@@ -169,6 +171,7 @@ pub(super) fn parse_settings(
     p2p.offshoot_peers = section.value("offshoot_peers", p2p.offshoot_peers)?;
     section.finish()?;
     settings.chain = ChainSettings {
+        supply_audit,
         unstable_block,
         options: chain::ChainOptions {
             height_max: (height_max != 0).then_some(height_max),
@@ -229,9 +232,13 @@ pub(super) const COLLECTIONS: &[(&str, &[CollectionFlag])] = &[
     ),
 ];
 
-pub fn parse_receipt(ini: &mut Ini<'_>) -> Ret<(bool, ReceiptConfig)> {
+pub(super) fn parse_receipt(
+    ini: &mut Ini<'_>,
+    defaults: ReceiptDefaults,
+) -> Ret<(bool, ReceiptConfig)> {
+    let collect_all = defaults == ReceiptDefaults::All;
     let mut section = ini.take("receipt");
-    let enable = section.flag("enable", false)?;
+    let enable = section.flag("enable", collect_all)?;
     let open_height = section.value("open_height", 0)?;
     let keep_blocks = section.value("keep_blocks", 0)?;
     section.finish()?;
@@ -255,6 +262,7 @@ pub fn parse_receipt(ini: &mut Ini<'_>) -> Ret<(bool, ReceiptConfig)> {
                     "duplicate receipt event selector in [{name}].{key}"
                 ));
             }
+            let default = collect_all || default;
             let default = match key {
                 "gas" | "fee" | "gas_fee" | "reward" | "burn" => core.unwrap_or(default),
                 _ => default,

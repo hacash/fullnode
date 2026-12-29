@@ -30,7 +30,9 @@ cargo build --release --locked --bin fullnode \
   --no-default-features --features tokio-host,leveldb,http-api,mining
 ```
 
-To include both backends, add `--features leveldb` to the default build. The node then defaults to redb. Set `backend = leveldb` under `[database]` to switch. Use a separate data directory for each backend.
+To include both backends, add `--features leveldb` to the default build. Under `[database]`, `backend = auto` (or omitting the key) reuses the existing archive. For a new directory, dual-backend builds default to LevelDB on Windows and redb on macOS. Use `backend = leveldb` or `backend = redb` to select explicitly. Changing the setting does not convert data. Use separate directories for different backends.
+
+Official Linux builds use LevelDB. The musl archive also includes a separate redb-only `fullnode_redb`. Run `--version` to see the executable's default and available backends.
 
 ### Configure and start
 
@@ -48,8 +50,23 @@ Use `--print-config` to inspect effective settings. Both inspection commands ret
 - **Storage.** The example stores data in `./hacash_mainnet_data`. The lookup order is `--data-dir`, `HACASH_DATA_DIR`, then `[database].data_dir`. Use `--memory` for a temporary node.
 - **Networking.** The example listens on `0.0.0.0:3337`. In `[p2p]`, set `listen_port = 0` for outbound connections only or `enable = false` to run offline.
 - **Sync.** Keep `fast_sync = false` under `[chain]` for full historical validation. Lowering `height_max` to a positive value below the local tip truncates canonical history on startup.
-- **HTTP.** Set `enable = true` under `[server]` to listen on `127.0.0.1:8082`. Check `/status` for node status and `/capabilities` or `/openapi.json` for available routes.
+- **HTTP.** The bundled configuration enables `[server]` on `127.0.0.1:8081`. Check `/status` for node status and `/capabilities` or `/openapi.json` for available routes.
 - **Receipts.** Set `enable = true` under `[receipt]` and select the fields to store under `[receipt.collect]` and its subsections.
+
+### Check HAC supply
+
+Set `supply_audit = true` in `[chain]` to check the restored canonical head once at startup, before networking starts. The default is off. The scan includes blocks above the stable checkpoint and may delay startup. It reads balances, open channel deposits, and the exact `_hac.reconcile` record. Rebuild any state created before this record was introduced.
+
+The node prints the height, block hash, holdings, expected supply including the genesis allocation, and the exact difference in HAC. A mismatch or read error prints a warning and startup continues. The check is independent of receipt collection and `[display].enable`.
+
+For a separate inspection of the stable checkpoint, the same executable also supports the following commands. Stop the node before using `--data-dir`. On Unix, `--snapshot` can read a running node's published snapshot.
+
+```sh
+./target/release/fullnode supply-audit --data-dir ./hacash_mainnet_data --top 10
+./target/release/fullnode supply-audit --snapshot ./hacash_mainnet_data/state_v2 --dump balances.tsv
+```
+
+The subcommand exits with code 0 for a match, 2 for a mismatch, or 1 for an error. The dump path must be new.
 
 ### Mining workers
 

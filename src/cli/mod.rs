@@ -4,6 +4,8 @@
 mod mining;
 mod print;
 mod settings;
+#[cfg(any(feature = "leveldb", feature = "redb"))]
+mod supply_audit;
 
 use print::print_config;
 use settings::parse_settings;
@@ -21,8 +23,14 @@ use sys::Ret;
 use crate::{Fullnode, FullnodeConfig, StoragePlan};
 
 fn version(name: &str, backend: &str) -> String {
+    let available = [Backend::LevelDb, Backend::Redb]
+        .into_iter()
+        .filter(|backend| backend.is_available())
+        .map(Backend::as_str)
+        .collect::<Vec<_>>()
+        .join(",");
     format!(
-        "{name} v{} build={} state_db=v{} backend={backend}",
+        "{name} v{} build={} state_db=v{} backend={backend} available={available}",
         env!("CARGO_PKG_VERSION"),
         env!("HACASH_BUILD_TIME"),
         mainnet::STATE_DB_VERSION
@@ -38,6 +46,15 @@ fn usage(name: &str) -> String {
 Configuration checks cover storage, chain, transaction pool, P2P, API and mining settings. Run restores the mainnet Chain and starts the Node, P2P service and configured mining services.")
 }
 
+/// Defaults applied before explicit INI settings and collection overrides.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptDefaults {
+    /// Collection disabled, with the standard feature subset preselected.
+    Standard,
+    /// Collection enabled with every registered feature selected.
+    All,
+}
+
 struct IniPresentation {
     #[cfg(feature = "mining")]
     message: String,
@@ -51,13 +68,21 @@ fn storage_plan(
     default_backend: Backend,
     receipts: Option<ReceiptConfig>,
 ) -> Ret<StoragePlan> {
-    let requested: Option<Backend> = config.backend.as_deref().map(str::parse).transpose()?;
+    let requested: Option<Backend> = match config.backend.as_deref() {
+        None | Some("auto") => None,
+        Some(value) => Some(value.parse()?),
+    };
     if memory {
         if let Some(backend) = requested {
             backend.require_available()?;
         }
         return Ok(StoragePlan::Memory { receipts });
     }
+    #[cfg(all(feature = "redb", feature = "leveldb"))]
+    let requested = match requested {
+        None => db::Database::existing_backend(&config.data_dir)?,
+        explicit => explicit,
+    };
     Ok(StoragePlan::Persistent {
         data_dir: config.data_dir.clone(),
         backend: requested.unwrap_or(default_backend),
@@ -71,6 +96,7 @@ fn configure<T>(
     args: &Args,
     default_file: &str,
     default_backend: Backend,
+    receipt_defaults: ReceiptDefaults,
     parse: impl FnOnce(&mut Ini<'_>, bool) -> Ret<T>,
 ) -> Ret<(FullnodeConfig, Config, T, IniPresentation)> {
     let names = ConfigNames {
@@ -81,7 +107,7 @@ fn configure<T>(
     };
     let (source, ((mut settings, presentation), extra)) =
         Config::load_with(args, names, |ini, warnings| {
-            let settings = parse_settings(ini, warnings)?;
+            let settings = parse_settings(ini, warnings, receipt_defaults)?;
             let extra = parse(ini, args.memory)?;
             Ok((settings, extra))
         })?;
@@ -112,6 +138,38 @@ pub fn launch<T>(
     print: impl FnOnce(&T),
     assemble: impl FnOnce(FullnodeConfig, T) -> Ret<Fullnode>,
 ) -> ExitCode {
+    launch_with_receipt_defaults(
+        name,
+        default_file,
+        default_backend,
+        ReceiptDefaults::Standard,
+        parse,
+        print,
+        assemble,
+    )
+}
+
+/// Launch a host with its own defaults for omitted receipt settings.
+pub fn launch_with_receipt_defaults<T>(
+    name: &'static str,
+    default_file: &'static str,
+    default_backend: Backend,
+    receipt_defaults: ReceiptDefaults,
+    parse: impl FnOnce(&mut sys::ini::Ini<'_>, bool) -> Ret<T>,
+    print: impl FnOnce(&T),
+    assemble: impl FnOnce(FullnodeConfig, T) -> Ret<Fullnode>,
+) -> ExitCode {
+    #[cfg(any(feature = "leveldb", feature = "redb"))]
+    if name == "fullnode"
+        && std::env::args_os()
+            .nth(1)
+            .is_some_and(|arg| arg == "supply-audit")
+    {
+        return supply_audit::run(std::env::args_os().skip(2)).unwrap_or_else(|error| {
+            eprintln!("{name} supply-audit: {error}");
+            ExitCode::FAILURE
+        });
+    }
     let args = match Args::parse(std::env::args_os().skip(1)) {
         Ok(args) => args,
         Err(error) => {
@@ -122,6 +180,10 @@ pub fn launch<T>(
     match args.mode {
         Mode::Help => {
             println!("{}", usage(name));
+            #[cfg(any(feature = "leveldb", feature = "redb"))]
+            if name == "fullnode" {
+                println!("Use fullnode supply-audit --help for snapshot inspection and export.");
+            }
             return ExitCode::SUCCESS;
         }
         Mode::Version => {
@@ -131,8 +193,13 @@ pub fn launch<T>(
         _ => {}
     }
     let result = (|| -> sys::Rerr {
-        let (host, source, extra, presentation) =
-            configure(&args, default_file, default_backend, parse)?;
+        let (host, source, extra, presentation) = configure(
+            &args,
+            default_file,
+            default_backend,
+            receipt_defaults,
+            parse,
+        )?;
         for warning in source.warnings() {
             eprintln!("warning: {warning}");
         }
@@ -172,13 +239,17 @@ pub fn launch<T>(
 
 #[cfg(feature = "test-support")]
 pub mod test_support {
-    pub use super::settings::parse_receipt;
     use super::*;
+
+    pub fn parse_receipt(ini: &mut Ini<'_>) -> Ret<(bool, ReceiptConfig)> {
+        settings::parse_receipt(ini, ReceiptDefaults::Standard)
+    }
 
     pub fn parse_settings(
         ini: &mut Ini<'_>,
         warnings: &mut Vec<String>,
     ) -> Ret<crate::FullnodeSettings> {
-        super::parse_settings(ini, warnings).map(|(settings, _)| settings)
+        super::parse_settings(ini, warnings, ReceiptDefaults::Standard)
+            .map(|(settings, _)| settings)
     }
 }

@@ -5,10 +5,10 @@ edition.workspace = true
 
 [features]
 test-support = ["runtime"]
-runtime = ["dep:ocl", "dep:anyhow", "dep:sys", "dep:hacash-x16rs"]
+runtime = ["dep:opencl3", "dep:anyhow", "dep:sys", "dep:hacash-x16rs"]
 
 [dependencies]
-ocl = { version = "0.19.7", optional = true }
+opencl3 = { version = "0.12.4", optional = true }
 anyhow = { version = "1", optional = true }
 sys = { package = "hacash-sys", path = "../../../../base/sys", optional = true }
 hacash-x16rs = { path = "../../../../base/x16rs", optional = true }

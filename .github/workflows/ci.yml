@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      GIT_TERMINAL_PROMPT: '0'
+    defaults:
+      run:
+        working-directory: fullnode
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: fullnode
+          persist-credentials: false
+      - name: Resolve pinned sources
+        env:
+          GH_TOKEN: ${{ secrets.HACASH_REPOS_TOKEN }}
+        run: python3 -B release/main.py fetch native
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            fullnode/target/debug
+          key: ci-v1-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('fullnode/Cargo.lock', 'fullnode/release/dependencies.toml') }}
+      - name: Check node and workers
+        run: |
+          (cd release && python3 -B -c 'import repos; repos.ci()')
+          python3 -B release/candidate.py matrix

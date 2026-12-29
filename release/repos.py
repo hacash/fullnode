@@ -1,12 +1,15 @@
 """Bind the sibling workspaces to the release commit, independently of their branches."""
+import hashlib
 import os
+from contextlib import contextmanager
+import shutil
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 import tomllib
 
-from build import ROOT, version
+from build import HASCAN, ROOT, version
 
 REPOS = ("base", "protocol", "kit", "hvm", "mainnet", "fitshc", "sdk", "explorer", "hascan", "desktop")
 LOCK = ROOT / "release" / "dependencies.toml"
@@ -22,8 +25,11 @@ def git(*args, cwd=ROOT):
 def pins():
     if not LOCK.exists():
         raise SystemExit("Missing release/dependencies.toml. Run release.sh prepare and commit it.")
-    with LOCK.open("rb") as f:
-        data = tomllib.load(f)
+    return parse_pins(LOCK.read_bytes())
+
+
+def parse_pins(raw):
+    data = tomllib.loads(raw.decode("utf8"))
     if set(data) != set(REPOS) or not all(
         isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha) for sha in data.values()
     ):
@@ -72,17 +78,21 @@ def verify_remote(heads):
             fetch_commit(tmp, name, sha)
 
 
+def dependencies(target):
+    if target in ("native", "musl"):
+        return tuple(name for name in REPOS if name not in ("sdk", "explorer", "desktop"))
+    if target == "sdk":
+        return tuple(name for name in REPOS if name not in ("hascan", "desktop"))
+    return REPOS
+
+
 def fetch(target):
     # A clean Actions workspace contains only fullnode before this step.
     locked = pins()
     if os.getenv("GITHUB_REF_TYPE") == "tag":
         if not re.fullmatch(VERSION, version()) or os.environ["GITHUB_REF_NAME"] != "v" + version():
             raise SystemExit("Git tag does not match a stable version in Cargo.toml")
-    for name in REPOS:
-        if target in ("native", "musl", "sdk") and name in ("hascan", "desktop"):
-            continue
-        if target in ("native", "musl") and name in ("sdk", "explorer"):
-            continue
+    for name in dependencies(target):
         repo = ROOT.parent / name
         repo.mkdir()  # Never reset an existing checkout.
         sha = locked[name]
@@ -108,7 +118,7 @@ def release_changes():
     for line in status.splitlines():
         change, path = line.split(maxsplit=1)
         if change not in ("M", "A", "??") or path not in files:
-            raise SystemExit("Commit unrelated fullnode changes before preparing or publishing.")
+            raise SystemExit("Commit unrelated fullnode changes before preparing or pushing a preview.")
     before = git("show", "HEAD:Cargo.toml")
     current = MANIFEST.read_text(encoding="utf8").strip()
     if set_version(before, version()) != current:
@@ -121,12 +131,130 @@ def release_changes():
     return files
 
 
+def copy_sources(parent, names, *, regenerate_assets=False):
+    # Copy sources only. npm ci and the resource generators replace entire directories.
+    for name in (*names, "fullnode"):
+        src = ROOT if name == "fullnode" else ROOT.parent / name
+        paths = subprocess.check_output(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=src)
+        for rel in paths.decode("utf8").split("\0"):
+            if not rel or not (src / rel).is_file():
+                continue
+            if regenerate_assets and name == "explorer" and rel.startswith(("assets/generated/", "assets/static/jscss/")):
+                continue  # Regenerate the browser assets, including after a page is removed.
+            dest = parent / name / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src / rel, dest)
+
+
+def version_lock(lock, ver, *workspaces):
+    # Only change versions inherited from the release workspaces. Keep
+    # registry packages, other path crates and dependency resolution locked.
+    names = set()
+    for repo in workspaces:
+        members = tomllib.loads((repo / "Cargo.toml").read_text("utf8"))["workspace"]["members"]
+        for member in [".", *members]:
+            pkg = tomllib.loads((repo / member / "Cargo.toml").read_text("utf8"))["package"]
+            if pkg["version"] == {"workspace": True}:
+                names.add(pkg["name"])
+    parts = lock.read_text("utf8").split("[[package]]")
+    for i, part in enumerate(parts):
+        match = re.match(r'\s*name = "([^"]+)"\nversion = "([^"]+)"', part)
+        if match and match[1] in names and '\nsource = ' not in part:
+            parts[i] = part[:match.start(2)] + ver + part[match.end(2):]
+    lock.write_text("[[package]]".join(parts), encoding="utf8")
+
+
+@contextmanager
+def host_workspace(host, target):
+    ver = version()
+    lock = tomllib.loads((host / "Cargo.lock").read_text("utf8"))
+    if any(p["name"] == "fullnode" and p["version"] == ver for p in lock["package"]):
+        yield host
+        return
+    # Update inherited fullnode versions only in a disposable copy of the consumer.
+    with tempfile.TemporaryDirectory() as tmp:
+        parent = Path(tmp).resolve()
+        copy_sources(parent, dependencies(target))
+        host = parent / host.relative_to(ROOT.parent)
+        version_lock(host / "Cargo.lock", ver, parent / "fullnode")
+        yield host
+
+
+REDB = "5.0.1"
+LOCKFILES = (
+    "fullnode/Cargo.lock", "kit/Cargo.lock", "desktop/Cargo.lock", "hascan/adapters/fullnode/Cargo.lock",
+    "mainnet/Cargo.lock", "fitshc/Cargo.lock", "sdk/Cargo.lock", "explorer/Cargo.lock",
+    "desktop/ui/package-lock.json", "explorer/tools/assets/package-lock.json",
+)
+RESOURCES = (
+    "hascan/hascan.config.ini.example", "desktop/app/icons/icon.png", "desktop/scripts/linux-package.sh",
+    "explorer/tests/sdk-bridge.mjs", "explorer/assets/static/sdk/hacash_sdk.js",
+    "explorer/assets/static/sdk/hacash_sdk.wasm", "explorer/assets/static/sdk/sdk-bridge.js",
+    "sdk/pack.sh", "sdk/build.sh", "sdk/tests/packaged.mjs", "sdk/tests/compare-targets.mjs",
+)
+
+
+def lock_hash(raw):
+    return hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
+
+
+def lock_hashes():
+    return {name: lock_hash((ROOT.parent / name).read_bytes())
+            for name in LOCKFILES if (ROOT.parent / name).is_file()}
+
+
+def check_inputs():
+    from build import CONFIGS, check_sdk_version, SDK
+    from candidate import formats
+
+    files = [*LOCKFILES, *RESOURCES, *(f"fullnode/doc/{v}.config.ini.example"
+                                      for k, v in CONFIGS.items() if k != "hascan")]
+    errors = []
+    for name in files:
+        path = ROOT.parent / name
+        if not path.is_file() or not path.stat().st_size:
+            errors.append(f"Missing release input: {name}")
+        elif name in LOCKFILES[:4]:
+            packages = tomllib.loads(path.read_text("utf8"))["package"]
+            if [p["version"] for p in packages if p["name"] == "redb"] != [REDB]:
+                errors.append(f"{name} must resolve redb {REDB}")
+    db = tomllib.loads((ROOT.parent / "kit/db/Cargo.toml").read_text("utf8"))
+    if db["dependencies"]["redb"]["version"] != "=" + REDB:
+        errors.append(f"kit/db must pin redb ={REDB}")
+    app = (ROOT.parent / "desktop/app/src/main.rs").read_text("utf8")
+    for flag in ("--check-node", "--check-ui"):
+        if flag not in app:
+            errors.append(f"Desktop is missing {flag}")
+    if errors:
+        raise SystemExit("\n".join(errors))
+    if not re.fullmatch(VERSION, version()):
+        raise SystemExit("Expected a stable x.y.z release version")
+    check_sdk_version(SDK / "js")
+    formats()
+
+
+def ci():
+    subprocess.run(["cargo", "check", "--workspace", "--locked", "--all-targets", "--features",
+                    "leveldb,worker/opencl,worker/cx16rs"], cwd=ROOT, check=True)
+    subprocess.run(["cargo", "test", "--locked", "-p", "runtime-tokio", "--test", "adapter"],
+                   cwd=ROOT, check=True)
+
+
+def preflight(update=False):
+    check_inputs()
+    check_cargo(update)
+
+
 def check_cargo(update=False):
     import desktop
 
-    for repo in (ROOT, ROOT.parent / "mainnet", ROOT.parent / "fitshc", ROOT.parent / "sdk"):
+    for repo in (ROOT, ROOT.parent / "mainnet", ROOT.parent / "fitshc", ROOT.parent / "sdk", ROOT.parent / "explorer"):
         args = [] if update and repo == ROOT else ["--locked"]
         subprocess.run(["cargo", "tree", "--workspace", *args], cwd=repo,
+                       stdout=subprocess.DEVNULL, check=True)
+    with host_workspace(HASCAN / "adapters/fullnode", "native") as host:
+        subprocess.run(["cargo", "tree", "--locked", "--features", "leveldb,redb"], cwd=host,
                        stdout=subprocess.DEVNULL, check=True)
     # Check the same versioned path dependencies that the CI build will use.
     with tempfile.TemporaryDirectory() as tmp:
@@ -140,10 +268,10 @@ def prepare(ver):
         raise SystemExit("Expected a version such as 1.5.1")
     heads = local_heads()
     release_changes()
-    for name in ("mainnet", "fitshc", "sdk", "desktop"):
-        git("ls-files", "--error-unmatch", "Cargo.lock", cwd=ROOT.parent / name)
-    for name, lock in (("desktop", "ui/package-lock.json"), ("explorer", "tools/assets/package-lock.json")):
-        git("ls-files", "--error-unmatch", lock, cwd=ROOT.parent / name)
+    check_inputs()
+    for name in (*LOCKFILES, *RESOURCES):
+        repo, path = name.split("/", 1)
+        git("ls-files", "--error-unmatch", path, cwd=ROOT.parent / repo)
     verify_remote(heads)
     original = {p: p.read_bytes() if p.exists() else None for p in (MANIFEST, CARGO_LOCK, LOCK)}
     try:
@@ -161,26 +289,21 @@ def prepare(ver):
             else:
                 path.write_bytes(content)
         raise
-    print(f"Prepared v{ver}. Review Cargo.toml, Cargo.lock and {LOCK.relative_to(ROOT)} before publish.")
+    print(f"Prepared v{ver}. Review Cargo.toml, Cargo.lock and {LOCK.relative_to(ROOT)} before preview --push.")
 
 
-def publish():
+def push_preview():
+    """Explicitly push only the reviewed release files and branch, never a version tag."""
+    if git("branch", "--show-current") != "main":
+        raise SystemExit("preview --push requires main")
     check()
-    check_cargo()
-    ver = version()
-    if not re.fullmatch(VERSION, ver):
-        raise SystemExit("Expected a stable x.y.z version")
-    tag = "v" + ver
-    branch = git("symbolic-ref", "--short", "HEAD")
     files = release_changes()
-    if git("ls-remote", "--tags", "origin", f"refs/tags/{tag}"):
-        raise SystemExit(f"Remote tag {tag} already exists")
+    preflight()
     verify_remote(pins())
     if files:
-        subprocess.run(["git", "add", "--", *files], check=True)
-        subprocess.run(["git", "commit", "-m", f"Release {tag}", "--", *files], check=True)
+        subprocess.run(["git", "commit", "--only", "-m", f"Prepare v{version()}", "--", *files],
+                       cwd=ROOT, check=True)
     if git("status", "--porcelain"):
-        raise SystemExit("Worktree changed during release")
-    # Create the remote tag and update the branch in a single non-forced push.
-    subprocess.run(["git", "push", "--atomic", "origin", f"HEAD:refs/heads/{branch}",
-                    f"HEAD:refs/tags/{tag}"], check=True)
+        raise SystemExit("Worktree changed while preparing the preview")
+    subprocess.run(["git", "push", "--no-follow-tags", "origin", "HEAD:refs/heads/main"],
+                   cwd=ROOT, check=True)

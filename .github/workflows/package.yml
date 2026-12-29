@@ -1,0 +1,253 @@
+name: Build and accept one package
+
+on:
+  workflow_call:
+    inputs:
+      label: { type: string, required: true }
+      runner: { type: string, required: true }
+      target: { type: string, required: true }
+      triple: { type: string, default: '' }
+      sdk_package: { type: string, default: '' }
+    outputs:
+      package:
+        value: ${{ jobs.build.outputs.package }}
+    secrets:
+      HACASH_REPOS_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      package: ${{ steps.version.outputs.package }}
+    permissions:
+      contents: read
+      packages: read
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 120
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
+      HACASH_MACOS_TARGET: ${{ inputs.triple }}
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      CARGO_TERM_COLOR: always
+    defaults:
+      run:
+        shell: bash
+        working-directory: fullnode
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: fullnode
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Fetch exact sibling commits
+        env:
+          GH_TOKEN: ${{ secrets.HACASH_REPOS_TOKEN }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: python -B release/main.py fetch ${{ inputs.target }}
+      - name: Select version and build timestamp
+        id: version
+        run: |
+          version=$(cd release && python -B -c 'import build; print(build.version())')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "package=package-${{ inputs.label }}-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      - name: Select pinned Linux environment
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          echo "HACASH_DOCKER=1" >> "$GITHUB_ENV"
+      - name: Install native build tools
+        if: runner.os != 'Linux'
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            [[ "$(uname -m)" == arm64 ]]
+            rustup target add "$HACASH_MACOS_TARGET"
+            xcodebuild -version
+          fi
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: runner.os != 'Linux' && inputs.target == 'desktop'
+        with:
+          node-version: '22.13.1'
+          package-manager-cache: false
+      - uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.npm/_cacache
+            fullnode/target/docker-cache/cargo/registry/index
+            fullnode/target/docker-cache/cargo/registry/cache
+            fullnode/target/docker-cache/cargo/git/db
+            fullnode/target/docker-cache/npm/_cacache
+            fullnode/target/**/release/deps
+            fullnode/target/**/release/.fingerprint
+            fullnode/target/**/release/build
+            fullnode/target/**/wasm-release/deps
+            fullnode/target/**/wasm-release/.fingerprint
+            fullnode/target/**/wasm-release/build
+          key: release-v1-${{ inputs.label }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('fullnode/release/dependencies.toml', 'fullnode/release/docker/*', 'fullnode/Cargo.lock', 'desktop/ui/package-lock.json', 'explorer/tools/assets/package-lock.json') }}
+      - name: Use the accepted SDK for the embedded Explorer
+        if: inputs.target == 'desktop'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.sdk_package }}
+          path: fullnode/target/sdk-input
+      - name: Build, verify and package
+        env:
+          HACASH_PACKAGE: ${{ inputs.label }}
+          npm_config_replace_registry_host: always
+        run: python -B release/main.py pack ${{ inputs.target }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.version.outputs.package }}
+          path: |
+            fullnode/dist/bridge
+            fullnode/dist/sdk-tests
+            fullnode/dist/*.tar.gz
+            fullnode/dist/*.zip
+            fullnode/dist/desktop-*.deb
+            fullnode/dist/desktop-*.exe
+            fullnode/dist/desktop-*.dmg
+            fullnode/dist/SHA256SUMS
+            fullnode/dist/build-info.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  runtime:
+    needs: build
+    # Intel is used only for execution. An Intel self-hosted label or a Rosetta
+    # runner can replace it without changing the build or package names.
+    runs-on: ${{ inputs.triple == 'x86_64-apple-darwin' && (vars.HACASH_INTEL_RUNNER || 'macos-26-intel') || inputs.runner }}
+    env:
+      PACKAGE_VERSION: ${{ needs.build.outputs.version }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: release
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.package }}
+          path: package
+      - name: Check downloaded package
+        working-directory: package
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then shasum -a 256 -c SHA256SUMS; else sha256sum -c SHA256SUMS; fi
+      - name: Check Intel execution support
+        if: inputs.triple == 'x86_64-apple-darwin'
+        run: arch -x86_64 /usr/bin/true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: inputs.target == 'sdk'
+        with:
+          node-version: '22.13.1'
+          package-manager-cache: false
+      - name: Run packaged SDK
+        if: inputs.target == 'sdk'
+        run: |
+          unzip -q package/*.zip
+          mv package/sdk-tests tests
+          node tests/check-sdk-compat.mjs "$PWD/dist/js/hacashsdk.mjs"
+          node tests/packaged.mjs
+          node tests/compare-targets.mjs
+          node -e "if (!require('./dist/nodejs/hacashsdk.js').sdk_has_vm_view()) process.exit(1)"
+          echo "PASSED_LABEL=${{ inputs.label }}" >> "$GITHUB_ENV"
+      - name: Extract command line programs
+        if: inputs.target == 'native' || inputs.target == 'musl'
+        run: |
+          mkdir run
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            unzip -q package/*.zip -d run
+          else
+            tar xzf package/*.tar.gz -C run
+          fi
+          cd run
+          if [[ "$RUNNER_OS" == macOS ]]; then shasum -a 256 -c SHA256SUMS; else sha256sum -c SHA256SUMS; fi
+      - name: Run Linux programs without build tools or OpenCL
+        if: startsWith(inputs.label, 'linux-')
+        run: |
+          image=python:3.12-slim-bullseye@sha256:9323da90ffa74944efca668f09ce7a0f8be95264e43dc87f2807556f1e82edbf
+          if [[ "${{ inputs.target }}" == musl ]]; then image=python:3.12-alpine@sha256:8c37df459620ab644e3142a181e01740087b8ad1b0fe52b82529949098fb8e10; fi
+          for file in run/fullnode* run/hascan run/fitshc run/*worker run/*worker_opencl; do
+            [[ -f "$file" ]] || continue
+            readelf -dWl "$file" > dynamic.txt
+            if [[ "$file" == run/fullnode || "$file" == run/hascan || "${{ inputs.target }}" == musl ]]; then
+              if grep -Eq 'NEEDED|INTERP' dynamic.txt; then cat dynamic.txt; exit 1; fi
+            elif grep -qi 'NEEDED.*libOpenCL' dynamic.txt; then
+              echo "$file requires OpenCL at startup"; exit 1
+            fi
+          done
+          echo "TEST_IMAGE=$image" >> "$GITHUB_ENV"
+          docker run --rm --network none -v "$PWD/run:/app" -w /app \
+            -v "$PWD/release/runtime.py:/runtime.py:ro" "$image" python /runtime.py "${{ inputs.label }}" "$PACKAGE_VERSION"
+          echo "PASSED_LABEL=${{ inputs.label }}" >> "$GITHUB_ENV"
+      - name: Run Windows and macOS programs
+        if: inputs.target == 'native' && runner.os != 'Linux'
+        working-directory: run
+        run: |
+          python_cmd=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python_cmd=python; fi
+          "$python_cmd" ../release/runtime.py "${{ inputs.label }}" "$PACKAGE_VERSION"
+          echo "PASSED_LABEL=${{ inputs.label }}" >> "$GITHUB_ENV"
+      - name: Install and launch Debian package
+        if: inputs.label == 'desktop-linux-x64'
+        run: |
+          image=ubuntu:22.04@sha256:9040fa528ca1bf83869d9572c53fa2047335e980ac5606774b369d3363d97591
+          echo "TEST_IMAGE=$image" >> "$GITHUB_ENV"
+          docker run --rm -i -v "$PWD/package:/pkg:ro" -v "$PWD/release/runtime.py:/runtime.py:ro" "$image" bash -eu <<'INSTALL'
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y --no-install-recommends /pkg/*.deb xvfb xauth dbus-x11 python3
+          useradd -m desktop
+          cd /home/desktop
+          runuser -u desktop -- env WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 LIBGL_ALWAYS_SOFTWARE=1 \
+            xvfb-run -a dbus-run-session -- python3 /runtime.py desktop hacash-desktop
+          INSTALL
+          echo "PASSED_LABEL=${{ inputs.label }}" >> "$GITHUB_ENV"
+      - name: Install and launch Windows package
+        if: inputs.label == 'desktop-windows-x64'
+        shell: pwsh
+        run: |
+          $dest = "$env:RUNNER_TEMP\\desktop"
+          $installer = (Get-Item package/*.exe).FullName
+          $install = Start-Process $installer -ArgumentList "/S /D=$dest" -Wait -PassThru
+          if ($install.ExitCode) { throw "Installation failed" }
+          python release/runtime.py desktop "$dest\hacash-desktop.exe"
+          if ($LASTEXITCODE) { throw "Desktop verification failed" }
+          "PASSED_LABEL=${{ inputs.label }}" >> $env:GITHUB_ENV
+      - name: Mount and launch macOS package
+        if: startsWith(inputs.label, 'desktop-macos-')
+        run: |
+          mount="$RUNNER_TEMP/desktop"
+          hdiutil attach package/*.dmg -readonly -nobrowse -mountpoint "$mount"
+          trap 'hdiutil detach "$mount"' EXIT
+          apps=("$mount"/*.app)
+          [[ ${#apps[@]} == 1 ]]
+          python3 -B release/macos.py "${apps[0]}" "${{ inputs.label }}"
+          python3 release/runtime.py desktop "${apps[0]}/Contents/MacOS/hacash-desktop"
+          echo "PASSED_LABEL=${{ inputs.label }}" >> "$GITHUB_ENV"
+      - name: Record successful checks against this exact build
+        run: python -B release/candidate.py accept "${{ inputs.label }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: passed-${{ inputs.label }}-${{ github.run_attempt }}
+          path: acceptance.json
+          if-no-files-found: error
+          retention-days: 30

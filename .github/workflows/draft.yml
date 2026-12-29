@@ -1,0 +1,70 @@
+name: Promote release candidate
+run-name: ${{ inputs.operation == 'publish' && 'Publish' || 'Draft' }} from preview ${{ inputs.run_id }} attempt ${{ inputs.attempt }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Publish creates the public release and tag
+        type: choice
+        options: [draft, publish]
+        default: draft
+        required: true
+      release_id:
+        description: Required only for publishing the exact existing draft
+        type: string
+        required: false
+      run_id:
+        description: Successful release candidate run ID on main
+        type: string
+        required: true
+      attempt:
+        description: Successful attempt number for that run
+        type: string
+        required: true
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: release-draft
+  cancel-in-progress: false
+
+jobs:
+  draft:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: write
+    env:
+      OPERATION: ${{ inputs.operation }}
+      RELEASE_ID: ${{ inputs.release_id }}
+      GH_REPO: ${{ github.repository }}
+      CANDIDATE_RUN: ${{ inputs.run_id }}
+      CANDIDATE_ATTEMPT: ${{ inputs.attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check source, workflow and successful attempt
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(python3 -B release/github.py select)
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run_id }}
+          artifact-ids: ${{ steps.source.outputs.id }}
+          path: assets
+      - name: Verify source and files before promotion
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_ID: ${{ steps.source.outputs.id }}
+        run: python3 -B release/github.py promote

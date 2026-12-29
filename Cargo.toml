@@ -8,7 +8,7 @@ unsafe_code = "forbid"
 
 [workspace]
 resolver = "2"
-members = ["runtime-tokio", "http-axum", "apps/worker", "apps/worker/gpu", "apps/supply-audit", "api", "hvm-api", "mainnet", "miner"]
+members = ["runtime-tokio", "http-axum", "apps/worker", "apps/worker/gpu", "api", "hvm-api", "mainnet", "miner"]
 
 [workspace.package]
 version = "1.5.0"

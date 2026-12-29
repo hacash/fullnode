@@ -1,5 +1,5 @@
 [default]
-connect = 127.0.0.1:8082
+connect = 127.0.0.1:8081
 notice_wait = 45
 # Use a separate directory per worker on this node. Reuse it on restart.
 pending_dir = worker-pending

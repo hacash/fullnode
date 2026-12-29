@@ -80,7 +80,7 @@ fn schema(path: &str) -> Value {
             ("array", "actions addresses descriptions signatures"),
             (
                 "integer",
-                "action_count billing_size gas_max size timestamp type",
+                "action_count billing_size gas_max gas_budget size timestamp type",
             ),
             (
                 "string",
@@ -319,7 +319,7 @@ fn schema(path: &str) -> Value {
                 "string",
                 "blackhole_sat_burn block_reward burned_asset_issue burned_ast_vm_gas \
                 burned_blackhole_hac burned_contract_protocol_cost burned_diamond_bid \
-                burned_diamond_insc burned_fee burned_legacy_tx_extra9_fee \
+                burned_diamond_insc burned_fee burned_miner_precision burned_legacy_tx_extra9_fee \
                 channel_closed_hac_volume channel_deposit channel_deposit_sat channel_interest \
                 contract_charge_bytes_total current_circulation tx_fee_got_total \
                 tx_fee_pay_total unit",
@@ -330,7 +330,7 @@ fn schema(path: &str) -> Value {
             ("boolean", "pending stable unstable"),
             (
                 "integer",
-                "action_count billing_size confirmations gas_max latest_height timestamp type",
+                "action_count billing_size confirmations gas_max gas_budget size latest_height timestamp type",
             ),
             ("object", "block receipt scan"),
             (

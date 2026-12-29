@@ -1,28 +1,21 @@
-//! Mainnet issuance and destruction, expressed in unit 238.
-use base::corestate::BaseTotal;
+//! Mainnet issuance and destruction, with exact HAC reconciliation.
+mod audit;
+pub use audit::{Audit, AuditReport};
+use base::corestate::HacReconciliation;
 use field::Amount;
-use protocol::{
-    mainnet::state::{MintStateRead, MintTotal},
-    params::RewardTable,
-};
+use protocol::params::RewardTable;
 use sys::{errf, Ret};
 
-/// Point reads needed before the audit scans all logical state rows.
-pub fn audit_keys() -> [Vec<u8>; 2] {
-    [
-        base::corestate::base_total_key().to_vec(),
-        MintStateRead::TOTAL_KEY.to_vec(),
-    ]
+/// Online reconciliation needs only the ledger record and the scanned holdings.
+pub fn audit_keys() -> [Vec<u8>; 1] {
+    [HacReconciliation::KEY.to_vec()]
 }
 
 pub struct Supply {
-    pub base: BaseTotal,
-    pub mint: MintTotal,
     pub reward: u128,
-    pub burned: u128,
-    pub interest: u128,
+    pub exact: HacReconciliation,
     /// Excludes the initial distribution, as in the public supply API.
-    pub circulation: u128,
+    pub circulation: Amount,
 }
 
 pub(crate) fn genesis_balances() -> [(&'static str, Amount); 5] {
@@ -58,26 +51,22 @@ fn rewards(height: u64, table: &RewardTable) -> Ret<u128> {
     Amount::coin_u128(total, field::UNIT_MEI).to_238_u128()
 }
 
-pub fn calculate(height: u64, table: &RewardTable, state: MintStateRead<'_>) -> Ret<Supply> {
-    let b = state.get_base_total()?;
-    let m = state.get_mint_total()?;
+/// Accounting must also work when statistical tables are absent.
+pub fn calculate(
+    height: u64,
+    table: &RewardTable,
+    state: &dyn base::state::StateRead,
+) -> Ret<Supply> {
     let reward = rewards(height, table)?;
-    // Diamond bidding is already included in the 90% transaction fee burn.
-    let burned = b.tx_fee_burn90_238.uint()
-        + m.diamond_insc_burn_238.uint()
-        + b.ast_vm_gas_burn_238.uint()
-        + m.asset_issue_burn_238.uint()
-        + b.contracts.protocol_cost_burn_238.uint();
-    let interest = u128::from(m.channel_interest_238.uint());
-    let circulation = (reward + interest)
-        .checked_sub(burned + b.blackhole_hac_burn_238.uint())
-        .ok_or_else(|| errf!("invalid circulation totals"))?;
+    let exact = HacReconciliation::read(state)?;
+    let circulation = Amount::coin_u128(reward, field::UNIT_238)
+        .add_exact(&exact.channel_interest)?
+        .sub_exact(&exact.protocol_burn)?
+        .sub_exact(&exact.blackhole_burn)?
+        .sub_exact(&exact.miner_precision_burn)?;
     Ok(Supply {
-        base: b,
-        mint: m,
         reward,
-        burned,
-        interest,
+        exact,
         circulation,
     })
 }

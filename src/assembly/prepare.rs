@@ -39,6 +39,7 @@ impl FullnodeConfig {
             #[cfg(feature = "mining")]
             miner_reward: mining.block.as_ref().map(|block| block.reward()),
         };
+        let supply_audit = chain.supply_audit;
         let (host, node) = super::open_node(
             app,
             app::host::Plan {
@@ -60,6 +61,25 @@ impl FullnodeConfig {
             pool_policy,
             replacement,
         )?;
+        if supply_audit {
+            check_running(handle)?;
+            sys::display::line("[SupplyAudit] Checking restored canonical state...");
+            let result = node.node.reader().read_canonical(|head, state| {
+                let tip = head.tip();
+                let mut audit = mainnet::supply::Audit::new(tip.height, tip.block_hash, state)?;
+                head.scan_state(|key, raw| {
+                    check_running(handle)?;
+                    audit.observe(key, raw).map(|_| ())
+                })?;
+                audit.finish()
+            });
+            check_running(handle)?;
+            match result {
+                Ok(report) if report.balanced => sys::display::line(&report.summary),
+                Ok(report) => sys::notice!("{}", report.summary),
+                Err(error) => sys::notice!("[SupplyAudit] ERROR: {error}"),
+            }
+        }
         #[cfg(feature = "mining")]
         let network = host.network();
         #[cfg(feature = "mining")]

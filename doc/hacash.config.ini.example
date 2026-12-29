@@ -4,8 +4,11 @@
 [database]
 data_dir = ./hacash_mainnet_data
 small_machine = false
+# Asynchronous redb writes since the last durable commit may be lost on a crash.
 sync = false
-# backend = leveldb
+# auto reuses the existing database. New directories use the executable default.
+# Windows and macOS also accept leveldb or redb. See fullnode --version.
+backend = auto
 
 [p2p]
 # Set enable = false to run offline without starting P2P.
@@ -37,7 +40,7 @@ offshoot_peers = 200
 [server]
 enable = true
 listen_ip = 127.0.0.1
-listen_port = 8082
+listen_port = 8081
 # Upper bound in bytes for a cross-block response. Requests may lower it with size.
 max_size = 10485760
 # Amounts default to native fin. Other unit values are for display and may lose
@@ -84,6 +87,9 @@ auto_bid = false
 min_fee_purity = 6024000000
 
 [chain]
+# Scan the restored canonical head once before P2P starts and print the exact HAC
+# balance check. This can delay startup. A mismatch is reported without stopping the node.
+supply_audit = false
 # 0 disables the limit. A lower value truncates local canonical history on startup.
 # Change this setting and restart to resume synchronization and mining.
 height_max = 0

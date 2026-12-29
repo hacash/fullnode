@@ -23,11 +23,12 @@ pub(super) fn print_config(host: &FullnodeConfig, config: &Config, presentation:
         .collect::<Vec<_>>()
         .join(", ");
     println!(
-                "# Effective storage: {}\n{}\n\n[txpool]\n# Normal and HACD capacities (0 means unlimited).\nmaxs = {}\nmin_fee_purity = {}\n\n[chain]\nheight_max = {}\nunstable_block = {}\nfast_sync = {}\nside_tree_capacity = {}\n\n[display]\nenable = {}\nrecent_blocks = {}\naverage_fee_purity = {}\nshow_miner_name = {}",
+                "# Effective storage: {}\n{}\n\n[txpool]\n# Normal and HACD capacities (0 means unlimited).\nmaxs = {}\nmin_fee_purity = {}\n\n[chain]\nsupply_audit = {}\nheight_max = {}\nunstable_block = {}\nfast_sync = {}\nside_tree_capacity = {}\n\n[display]\nenable = {}\nrecent_blocks = {}\naverage_fee_purity = {}\nshow_miner_name = {}",
                 plan.name(),
                 config.supported(plan.backend()),
                 capacities,
                 host.minimum_fee_purity,
+                host.chain.supply_audit,
                 host.chain.options.height_max.unwrap_or(0),
                 host.chain.unstable_block,
                 p2p.fast_sync,

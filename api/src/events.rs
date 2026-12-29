@@ -4,7 +4,7 @@ use mainnet::{MainnetAction, MainnetChain};
 use serde_json::{json, Value};
 use sys::{Ret, ToHex};
 
-pub(super) const PROFILE: api::EventProfile<MainnetChain> = api::EventProfile {
+pub const PROFILE: api::EventProfile<MainnetChain> = api::EventProfile {
     address_fields: &["left", "right", "from_owner", "to_owner", "issuer", "miner"],
     features: &[
         ("maincall_return", r::MAINCALL_RETURN),
