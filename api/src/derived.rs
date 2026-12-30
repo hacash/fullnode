@@ -41,15 +41,16 @@ where
     api::pool(&mut routes, txs.clone(), max);
     api::blocks::register(&mut routes, reader.clone(), max);
     api::accounts::register(&mut routes, reader.clone());
-    api::transactions::register(
+    let history = api_service::HistoryIndex::new(reader.clone());
+    api::transactions::register_indexed(
         &mut routes,
-        reader.clone(),
+        history.clone(),
         txs.clone(),
         |_, _| {},
         max,
         events,
     );
-    api::events::register(&mut routes, reader, events, max);
+    api::events::register_indexed(&mut routes, history, events, max);
     api::submit_block(&mut routes, node.node.clone(), blocks, None);
     let input = Arc::new(api::TxInput::new(codec, node.node.max_tx_bytes(), |tx| {
         mainnet_tx::check_user_tx_type(tx.tx().ty())

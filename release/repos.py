@@ -182,8 +182,11 @@ def host_workspace(host, target):
 
 
 REDB = "5.0.1"
-LOCKFILES = (
+REDB_LOCKS = (
     "fullnode/Cargo.lock", "kit/Cargo.lock", "desktop/Cargo.lock", "hascan/adapters/fullnode/Cargo.lock",
+)
+LOCKFILES = (
+    *REDB_LOCKS,
     "mainnet/Cargo.lock", "fitshc/Cargo.lock", "sdk/Cargo.lock", "explorer/Cargo.lock",
     "desktop/ui/package-lock.json", "explorer/tools/assets/package-lock.json",
 )
@@ -215,7 +218,7 @@ def check_inputs():
         path = ROOT.parent / name
         if not path.is_file() or not path.stat().st_size:
             errors.append(f"Missing release input: {name}")
-        elif name in LOCKFILES[:4]:
+        elif name in REDB_LOCKS:
             packages = tomllib.loads(path.read_text("utf8"))["package"]
             if [p["version"] for p in packages if p["name"] == "redb"] != [REDB]:
                 errors.append(f"{name} must resolve redb {REDB}")

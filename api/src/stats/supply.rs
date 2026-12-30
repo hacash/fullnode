@@ -11,6 +11,7 @@ pub(super) fn supply(
     state: MintStateRead<'_>,
     unit: &str,
     groups: bool,
+    fees: Option<api_service::ExactFees>,
 ) -> Ret<Output> {
     let table = head.params().get_shared::<RewardTable>()?;
     let mainnet::supply::Supply {
@@ -85,6 +86,17 @@ pub(super) fn supply(
         }
         response["unit"] = json!(unit);
         response["groups"] = by_group;
+    }
+    if let Some(fees) = fees {
+        // BaseTotal remains the original per-transaction u238 accounting.
+        // The gas charge itself is already settled exactly in that unit.
+        response["exact_fees"] = json!({
+            "unit": unit,
+            "tx_fee_pay_total": fees.paid.to_unit_string(unit),
+            "tx_fee_got_total": fees.received.to_unit_string(unit),
+            "burned_legacy_tx_extra9_fee": fees.legacy_burn.to_unit_string(unit),
+            "burned_ast_vm_gas": hac(b.ast_vm_gas_burn_238.uint()),
+        });
     }
     Ok(Output::Json(response))
 }

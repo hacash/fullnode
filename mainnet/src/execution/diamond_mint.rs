@@ -6,7 +6,7 @@ use base::tx_view::ExecMode;
 use base::DIAMOND_STATUS_NORMAL;
 use field::{DiamondSmelt, DiamondSto, Encode, Inscripts, Uint2};
 use protocol::mainnet::consts::HACD_BURN_AFTER;
-use protocol::mainnet::params::{DiamondMintRules, UPGRADE_DIAMOND_FORM};
+use protocol::mainnet::params::DiamondMintRules;
 use protocol::mainnet::state::{balance_hacd_add, with_mint_total, MintState};
 use sys::Ret;
 
@@ -58,6 +58,7 @@ pub fn execute_hacd_mint(mint: &HacdMint, ctx: &mut dyn Ledger) -> Ret<ActOut> {
     let act = &mint.d;
     let env = ctx.env().clone();
     let rules = ctx.params().get_shared::<DiamondMintRules>()?;
+    let diamond_form = protocol::transfer::diamond_form(ctx)?;
     let strict = env.mode != ExecMode::Sync;
     if strict {
         verify_diamond_reward(act.address)?;
@@ -168,7 +169,7 @@ pub fn execute_hacd_mint(mint: &HacdMint, ctx: &mut dyn Ledger) -> Ret<ActOut> {
         },
     );
     state.diamond_name_set(act.number, &name);
-    if env.flags.has(UPGRADE_DIAMOND_FORM) {
+    if diamond_form {
         let mut owned = state.read().diamond_owned(&address)?.unwrap_or_default();
         owned.push_one(&name)?;
         state.diamond_owned_set(&address, &owned);

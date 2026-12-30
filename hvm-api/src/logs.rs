@@ -6,7 +6,7 @@ use sys::{errf, Ret};
 use vmwire::receipt::LOG;
 
 use api_service::events::{entries, Filter};
-use api_service::{read_history, Query};
+use api_service::{read_history_checked, Query};
 
 pub fn log_at(
     record: Option<&BlockReceipts>,
@@ -88,7 +88,7 @@ pub(super) fn register<C: ChainConfig + 'static>(routes: &mut Routes, logs: Chai
         let height = q.parse("height")?.unwrap_or(0);
         let index = q.parse("index")?.unwrap_or(0);
         let filter = Filter::parse(&q, &[], policy.context())?;
-        read_history(&logs, true, |head, _| {
+        read_history_checked(&logs, true, Some(super::check_receipt_event), |head, _| {
             if height > head.stable {
                 return head.single(&q, "/contract/logs", json!({"unstable":true}));
             }

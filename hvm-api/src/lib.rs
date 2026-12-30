@@ -182,6 +182,24 @@ pub fn log_payload(data: &[u8], policy: &chain_policy::ChainPolicy) -> Ret<Value
     Ok(out)
 }
 
+/// Validate known wire versions before filtering, even when a different
+/// transaction or log was requested. Future versions stay opaque.
+pub fn check_receipt_event(
+    event: &engine::receipts::Event,
+    ctx: chain_policy::DecodeContext<'_>,
+) -> Ret<bool> {
+    match event.kind {
+        vmwire::receipt::LOG => {
+            vmwire::receipt::VmLog::from_bytes(&event.data, ctx).map_err(sys::Error::from)?;
+        }
+        vmwire::receipt::MAIN_CALL_RETURN => {
+            vmwire::receipt::decode_return(&event.data, ctx)?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 /// The HVM adapter owns JSON semantics as well as version dispatch.
 pub fn receipt_event(
     kind: base::receipt::EventKind,

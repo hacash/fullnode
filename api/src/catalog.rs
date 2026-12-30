@@ -216,7 +216,7 @@ fn schema(path: &str) -> Value {
             ("string", "bid_address prev_hash reward_address"),
         ],
         "/events" => &[
-            ("array", "features list"),
+            ("array", "features list selectors"),
             ("boolean", "available unstable"),
             (
                 "integer",
@@ -264,7 +264,7 @@ fn schema(path: &str) -> Value {
         "/p2sh/scriptmh" => &[("string", "address root")],
         "/peers" => &[("array", "list"), ("integer", "count")],
         "/receipt" => &[
-            ("array", "block_events events features list transactions"),
+            ("array", "block_events events features list selectors transactions"),
             ("boolean", "available pending stable unstable"),
             (
                 "integer",
@@ -278,7 +278,7 @@ fn schema(path: &str) -> Value {
             ("boolean", "production_allowed vm_contract_storage_enabled"),
             (
                 "integer",
-                "block_target_seconds chain_id height max_size peers stable_height uptime \
+                "block_target_seconds chain_id height max_size peers stable_height sync_target uptime \
                 vm_contract_storage_periods vm_contract_store_perm_periods vm_fee_purity_unit",
             ),
             ("object", "receipt"),
@@ -314,7 +314,7 @@ fn schema(path: &str) -> Value {
                 diamond_inscription_live_diamond diamond_inscription_move latest_height \
                 minted_diamond transferred_bitcoin trsbtc_subsidy",
             ),
-            ("object", "groups"),
+            ("object", "groups exact_fees"),
             (
                 "string",
                 "blackhole_sat_burn block_reward burned_asset_issue burned_ast_vm_gas \
@@ -501,6 +501,9 @@ pub(super) fn publish(routes: &mut Routes, mut capabilities: Value) {
                 "retry":{"type":"boolean"},"status":{"type":"string"},"category":{"type":"string"},
                 "retry_at":{"type":"integer"},"refresh":{"type":"boolean"},"check_by":{"type":"string"},
                 "id":{"type":"string"},"hash":{"type":"string"},"pool_accepted":{"type":"boolean"},
+                "tx_id":{"type":"string"},"height":{"type":"integer"},"tx_index":{"type":"integer"},
+                "block_hash":{"type":"string"},"heights":{"type":"array","items":{"type":"integer"}},
+                "tx_indexes":{"type":"array","items":{"type":"integer"}},
                 "relay_queued":{"type":"boolean"}}}}}}}}});
     routes.enable_v2();
     routes.document("/capabilities", capabilities);

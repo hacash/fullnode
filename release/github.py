@@ -69,7 +69,9 @@ def select(key=None):
         run = latest(repos.git("rev-parse", "HEAD"))
         if not run:
             raise SystemExit("No preview for HEAD. Specify RUN_ID.ATTEMPT or run preview.")
-    if (run["path"] != ".github/workflows/release.yml" or run["event"] != "workflow_dispatch"
+    workflow, _, ref = run["path"].partition("@")
+    if (workflow != ".github/workflows/release.yml" or ref not in ("", "main", "refs/heads/main", run["head_sha"])
+            or run["event"] != "workflow_dispatch"
             or run["head_branch"] != "main" or not re.fullmatch("[0-9a-f]{40}", run["head_sha"])
             or run["head_repository"]["full_name"] != run["repository"]["full_name"]):
         raise SystemExit("Expected a release preview from this repository's main branch")
@@ -108,8 +110,11 @@ def retry(target, run_id, job_id):
         else:
             jobs = [j for j in jobs if j["name"].split(" / ")[0] == target]
         failed = [j for j in jobs if j["conclusion"] in ("failure", "timed_out", "cancelled")]
+        # An expired or missing upload can fail aggregation after both jobs succeeded.
+        if not failed and target in candidate.TARGETS:
+            failed = [j for j in jobs if j["name"].endswith(" / build") and j["conclusion"] == "success"]
         if not failed:
-            raise SystemExit("No failed job for this target. Use status RUN_ID to inspect jobs.")
+            raise SystemExit("No matching job. Use status RUN_ID to inspect jobs.")
         gh("run", "rerun", "--job", failed[0]["id"])
     elif run["conclusion"] in ("failure", "cancelled", "timed_out"):
         gh("run", "rerun", rid, "--failed")

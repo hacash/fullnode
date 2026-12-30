@@ -151,15 +151,17 @@ pub fn routes_for_host(
     api::pool(&mut routes, txs.clone(), max);
     api::blocks::register(&mut routes, reader.clone(), max);
     api::accounts::register(&mut routes, reader.clone());
-    api::transactions::register(
+    let history =
+        api_service::HistoryIndex::with_extensions(reader.clone(), hvm_api::check_receipt_event);
+    api::transactions::register_indexed(
         &mut routes,
-        reader.clone(),
+        history.clone(),
         txs.clone(),
         annotate,
         max,
         events::PROFILE,
     );
-    api::events::register(&mut routes, reader.clone(), events::PROFILE, max);
+    api::events::register_indexed(&mut routes, history.clone(), events::PROFILE, max);
     let input = Arc::new(api_service::TxInput::new(
         node.node.codec(),
         node.node.max_tx_bytes(),
@@ -225,7 +227,7 @@ pub fn routes_for_host(
         );
         routes.recovery("/submit/diamondminer/success", "mint");
     }
-    stats::register(&mut routes, reader.clone());
+    stats::register(&mut routes, history);
     channel::register(&mut routes, reader.clone());
     diamond::register(&mut routes, reader.clone(), txs);
     inscription::register(&mut routes, reader, max);
@@ -263,7 +265,13 @@ mod billing_tests {
         let rules = hacash_params::protocol_params();
         assert!(describe(TX_TYPE_2, 0).get("gas_budget").is_none());
         assert_eq!(describe(TX_TYPE_3, 0)["gas_budget"], 0);
-        assert_eq!(describe(TX_TYPE_3, 43)["gas_budget"], rules.decode_gas_budget(43));
-        assert_eq!(describe(TX_TYPE_3, 255)["gas_budget"], rules.cap_gas_budget());
+        assert_eq!(
+            describe(TX_TYPE_3, 43)["gas_budget"],
+            rules.decode_gas_budget(43)
+        );
+        assert_eq!(
+            describe(TX_TYPE_3, 255)["gas_budget"],
+            rules.cap_gas_budget()
+        );
     }
 }

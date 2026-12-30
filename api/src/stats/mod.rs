@@ -2,7 +2,6 @@
 
 use super::Head;
 use api_service::{ChainQuery, Query};
-use chain::ChainReader;
 use mainnet::MainnetChain;
 use protocol::{mainnet::state::MintStateRead, params::RewardTable};
 use server::http::Routes;
@@ -14,7 +13,11 @@ use hashrate::hashrate;
 use pools::Pools;
 use supply::supply;
 
-pub(super) fn register(routes: &mut Routes, reader: ChainReader<MainnetChain>) {
+pub(super) fn register(
+    routes: &mut Routes,
+    index: std::sync::Arc<api_service::HistoryIndex<MainnetChain>>,
+) {
+    let reader = index.reader().clone();
     let r = reader.clone();
     routes.register("/supply", false, move |params, _| {
         let q = Query(params);
@@ -24,6 +27,9 @@ pub(super) fn register(routes: &mut Routes, reader: ChainReader<MainnetChain>) {
                 MintStateRead::wrap(state),
                 q.unit()?,
                 q.include("groups"),
+                q.include("exact_fees")
+                    .then(|| index.exact_fees(head))
+                    .transpose()?,
             )
         })
     });

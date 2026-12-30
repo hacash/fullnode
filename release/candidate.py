@@ -80,6 +80,7 @@ def constant(source, name):
 
 def formats():
     return {
+        "redb": repos.REDB,
         "protocol_crate": build.version(build.ROOT.parent / "protocol"),
         "chain_id": constant("mainnet/params/src/lib.rs", "MAINNET_CHAIN_ID"),
         "block": constant("protocol/base/src/types/header.rs", "BLOCK_VERSION"),
@@ -169,7 +170,10 @@ def checks(label):
     if label == "sdk":
         return ["compatibility", "packaged", "node-web", "vm-view"]
     if label.startswith("desktop-"):
-        return ["install", "embedded-redb", "online-ui", "offline-ui"]
+        result = ["install", "embedded-redb", "online-ui", "offline-ui"]
+        if label == "desktop-linux-x64":
+            result.append("host-webkit")
+        return result
     return ["programs", "linkage", "storage", "p2p", "node-api", "hascan-api"]
 
 
