@@ -162,7 +162,7 @@ jobs:
       - name: Run packaged SDK
         if: inputs.target == 'sdk'
         run: |
-          unzip -q package/*.zip
+          python -m zipfile -e package/*.zip .
           mv package/sdk-tests tests
           node tests/check-sdk-compat.mjs "$PWD/dist/js/hacashsdk.mjs"
           node tests/packaged.mjs
@@ -174,7 +174,7 @@ jobs:
         run: |
           mkdir run
           if [[ "$RUNNER_OS" == Windows ]]; then
-            unzip -q package/*.zip -d run
+            python -m zipfile -e package/*.zip run
           else
             tar xzf package/*.tar.gz -C run
           fi

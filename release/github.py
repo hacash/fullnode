@@ -182,14 +182,15 @@ def dispatch(operation, key):
 
 
 def approved():
-    if os.getenv("GITHUB_EVENT_NAME") != "workflow_dispatch":
-        raise SystemExit("Draft and publish require a manual workflow dispatch")
     run = select(os.environ["CANDIDATE_RUN"] + "." + os.environ["CANDIDATE_ATTEMPT"])
     if (os.environ["GITHUB_REF"] != "refs/heads/main" or run["conclusion"] != "success"
             or run["repository"]["full_name"] != os.environ["GITHUB_REPOSITORY"]):
         raise SystemExit("Only a successful main candidate can be promoted")
     subprocess.run(["git", "merge-base", "--is-ancestor", run["head_sha"], "HEAD"], cwd=repos.ROOT, check=True)
-    # Previously built push candidates can still be selected manually.
+    event = os.environ["GITHUB_EVENT_NAME"]
+    if event != "workflow_dispatch" and not (
+            event == "workflow_run" and run["event"] == "push" and os.environ["OPERATION"] == "draft"):
+        raise SystemExit("Automatic promotion only creates drafts from release pushes")
     if run["event"] == "push":
         message = repos.git("log", "-1", "--format=%B", run["head_sha"])
         if not re.fullmatch("Release candidate v" + repos.VERSION, message):

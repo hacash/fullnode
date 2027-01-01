@@ -29,7 +29,7 @@ def main():
         default="all")
     commands.add_parser("pack", help="Build, verify and package release artifacts without publishing").add_argument(
         "target", nargs="?", choices=targets, default="all")
-    commands.add_parser("release", help="Snapshot dependencies and push a candidate commit to main").add_argument(
+    commands.add_parser("release", help="Test locally, then push a version commit for a GitHub draft").add_argument(
         "version", metavar="X.Y.Z")
     commands.add_parser("prepare", help="Pin clean, published dependencies and update Cargo versions").add_argument(
         "version", nargs="?", default=build.version(), metavar="X.Y.Z")

@@ -128,7 +128,10 @@ Implement `chain::Indexer<mainnet::MainnetChain>` and register its factory with 
 
 ## Run GitHub Actions
 
-Pushes and pull requests do not start workflows. In [Actions](https://github.com/hacash/fullnode/actions),
+Only **Release candidate** listens for pushes to `main`. Ordinary pushes show
+as skipped. The build requires the tip commit's full message to match
+`Release candidate vX.Y.Z` with the current workspace version. Pull requests
+do not trigger workflows. In [Actions](https://github.com/hacash/fullnode/actions),
 select **CI** to check a branch or **Linux build images** to publish the build
 images, then click **Run workflow**. Run the image workflow on `main` after
 changing the Dockerfile, install.sh or musl.sh in `release/docker/`.
@@ -145,26 +148,36 @@ does not require GitHub CLI. For private siblings, configure the Actions secret
 ./release.sh release 1.5.1
 ```
 
-On Windows use `release.bat release 1.5.1`. The command snapshots the local
-sibling commits automatically, checks that GitHub can serve them, updates
-the workspace version and Cargo.lock, and pushes a `Release candidate v1.5.1`
-commit to main. The command stops after pushing. Start each step separately.
+On Windows use `release.bat release 1.5.1`. Keep the terminal open until the
+push finishes. Each sibling must have a clean working tree, including staged
+and untracked files, and its HEAD must be reachable from a branch on GitHub
+under `hacash/<repo>`. The command rechecks these conditions after testing.
 
-1. In [Release candidate](https://github.com/hacash/fullnode/actions/workflows/release.yml),
-   click **Run workflow** on `main`. Optionally enter the full commit SHA in
-   `expected_sha` to ensure the branch has not moved. This runs CI, builds and
-   tests ten packages, and records the run ID and attempt in the job summary.
-2. In [Promote release candidate](https://github.com/hacash/fullnode/actions/workflows/draft.yml),
-   click **Run workflow** on `main`. Choose `draft`, leave `release_id` empty,
-   and enter the successful candidate's `run_id` and `attempt`. This creates
-   or resumes a draft with the packages, manifest and checksums.
-3. Edit the notes in [Releases](https://github.com/hacash/fullnode/releases)
-   and click **Publish release** to create the tag and publish.
+The command prepares the version and dependency locks in temporary checkouts.
+It builds the optimized SDK, reports WASM sizes, tests the SDK and
+Explorer bridge, runs the release tooling and fullnode workspace tests, and
+packages native tools, workers and Desktop for the host. Linux x64 also builds
+the musl package. Install the [SDK build tools](https://github.com/hacash/sdk#readme),
+Node.js, npm and the host's Desktop build dependencies first. On Linux x64
+install the Rust `x86_64-unknown-linux-musl` target as well.
 
-With GitHub CLI installed, you can also use `./release.sh preview` for step 1
-and `./release.sh draft RUN_ID.ATTEMPT` for step 2.
+If a check fails, the command stops before committing or pushing. After all
+checks pass, it copies the version and lock files back and pushes the
+`Release candidate v1.5.1` commit to main. A failed push can be retried with
+the same command, which repeats the checks before pushing the existing commit.
 
-If the push failed, repeat the same command. If Actions failed, rerun the failed
+[Actions](https://github.com/hacash/fullnode/actions) runs CI, builds and tests
+ten packages, then creates a draft with the packages, manifest and checksums.
+Once the upload finishes, edit the draft in
+[Releases](https://github.com/hacash/fullnode/releases) and click **Publish release**
+to create the tag and publish.
+
+Manually starting **Release candidate** or running `./release.sh preview`
+only builds and tests the packages. To create a draft from a manual preview,
+run **Promote release candidate** on `main` with `draft` and the successful
+run ID and attempt, or use `./release.sh draft RUN_ID.ATTEMPT`.
+
+If Actions failed, rerun the failed
 jobs there. For a failed draft upload, rerun **Promote release candidate** to
 resume without rebuilding. An existing draft for a different commit requires
 review.

@@ -69,6 +69,12 @@ def embed_sdk(folder):
     if (data["source"] != candidate.identity(os.environ["GITHUB_RUN_ID"])
             or data["package"]["label"] != "sdk" or data["package"]["bridge"] != hashes):
         raise SystemExit("Explorer bridge is not from this candidate SDK")
+    install_bridge(folder, bridge)
+
+
+def install_bridge(folder, bridge):
+    import candidate
+
     dest = folder / "explorer/assets/static/sdk"
     wrapper = dest / "hacash_sdk.js"
     marker = b"globalThis.hacash_sdk = function"
@@ -88,7 +94,7 @@ def embed_sdk(folder):
     subprocess.run(["node", "tests/sdk-bridge.mjs"], cwd=folder / "explorer", check=True)
 
 
-def pack():
+def pack(*, local_bridge=None):
     label = platform_name("native")
     target = macos.target()
     if label not in FORMATS:
@@ -103,6 +109,8 @@ def pack():
         root = workspace(folder, ver)
         if os.getenv("HACASH_PACKAGE"):
             embed_sdk(folder)
+        elif local_bridge is not None:
+            install_bridge(folder, local_bridge)
         install(root / "ui")
         if ext != "deb":
             cli = root / "ui/node_modules/@tauri-apps/cli/tauri.js"

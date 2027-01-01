@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import tomllib
 
@@ -44,7 +45,7 @@ def local_heads():
         repo = ROOT.parent / name
         if not (repo / ".git").exists():
             issues.append(f"{name}: missing sibling Git checkout")
-        elif git("status", "--porcelain", "--untracked-files=normal", cwd=repo):
+        elif git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none", cwd=repo):
             issues.append(f"{name}: uncommitted changes")
         else:
             heads[name] = git("rev-parse", "HEAD", cwd=repo)
@@ -73,9 +74,26 @@ def fetch_commit(directory, name, sha):
 
 
 def verify_remote(heads):
+    # A SHA may be fetchable even after a force push removed it from every branch.
+    issues = []
     for name, sha in heads.items():
-        with tempfile.TemporaryDirectory() as tmp:
-            fetch_commit(tmp, name, sha)
+        url = f"https://github.com/hacash/{name}.git"
+        print(f"Checking hacash/{name} at {sha}", flush=True)
+        try:
+            refs = git("ls-remote", "--heads", url)
+            if any(line.split()[0] == sha for line in refs.splitlines()):
+                continue
+            # A checkout behind a published branch is also reproducible.
+            with tempfile.TemporaryDirectory() as tmp:
+                git("init", "-q", cwd=tmp)
+                git("fetch", "-q", "--no-tags", "--filter=blob:none", url,
+                    "+refs/heads/*:refs/remotes/origin/*", cwd=tmp)
+                if sha not in git("rev-list", "--remotes", cwd=tmp).splitlines():
+                    issues.append(f"{name}: unpushed HEAD {sha} (not on any GitHub branch)")
+        except subprocess.CalledProcessError:
+            issues.append(f"{name}: could not verify GitHub branches")
+    if issues:
+        raise SystemExit("Cannot verify dependencies:\n  " + "\n  ".join(issues))
 
 
 def dependencies(target):
@@ -238,11 +256,12 @@ def check_inputs():
     formats()
 
 
-def ci():
+def ci(*, workspace_tests=False):
+    features = "leveldb,worker/opencl,worker/cx16rs"
     subprocess.run(["cargo", "check", "--workspace", "--locked", "--all-targets", "--features",
-                    "leveldb,worker/opencl,worker/cx16rs"], cwd=ROOT, check=True)
-    subprocess.run(["cargo", "test", "--locked", "-p", "runtime-tokio", "--test", "adapter"],
-                   cwd=ROOT, check=True)
+                    features], cwd=ROOT, check=True)
+    tests = ["--workspace", "--features", features] if workspace_tests else ["-p", "runtime-tokio", "--test", "adapter"]
+    subprocess.run(["cargo", "test", "--locked", *tests], cwd=ROOT, check=True)
 
 
 def preflight(update=False):
@@ -298,8 +317,49 @@ def prepare(ver, *, announce=True):
     return files
 
 
+def tested_release(ver, head, *, retry):
+    """Only copy version files back after the exact release sources pass locally."""
+    heads = local_heads()
+    release_changes()
+    original = {p: p.read_bytes() for p in (MANIFEST, CARGO_LOCK, LOCK)}
+    print(f"Testing v{ver} locally before commit and push", flush=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        parent = Path(tmp).resolve()
+        for name, sha in {**heads, "fullnode": head}.items():
+            src = ROOT if name == "fullnode" else ROOT.parent / name
+            git("clone", "-q", "--shared", "--no-checkout", str(src), str(parent / name))
+            git("-c", "core.autocrlf=false", "checkout", "-q", "--detach", sha, cwd=parent / name)
+        root = parent / "fullnode"
+        for path, data in original.items():
+            (root / path.relative_to(ROOT)).write_bytes(data)
+        env = dict(os.environ, CARGO_TARGET_DIR=str(ROOT / "target"))
+        env.setdefault("CMAKE_POLICY_VERSION_MINIMUM", "3.5")
+        for directory in ("sdk", "desktop/ui"):
+            tool = ROOT.parent / directory / "node_modules/.bin/esbuild"
+            if tool.is_file():
+                env.setdefault("SDK_MINIFIER", str(tool))
+                break
+        command = [sys.executable, "-B", "release/local_check.py", ver]
+        if retry:
+            command.append("--retry")
+        if subprocess.run(command, cwd=root, env=env).returncode:
+            raise SystemExit("Local release checks failed. No commit or push was made.")
+        verify_remote(heads)
+        if local_heads() != heads:
+            raise SystemExit("Dependency commits changed during local tests")
+        if (git("branch", "--show-current") != "main" or git("rev-parse", "HEAD") != head
+                or any(path.read_bytes() != data for path, data in original.items())):
+            raise SystemExit("Fullnode changed during local tests")
+        release_changes()
+        if not retry:
+            for path in original:
+                shutil.copyfile(root / path.relative_to(ROOT), path)
+        check()
+        return release_changes()
+
+
 def release(ver):
-    """Prepare and push a candidate commit for a manual Actions run."""
+    """Push the release marker to start the candidate build on main."""
     if not re.fullmatch(VERSION, ver):
         raise SystemExit("Expected a stable version such as 1.5.1")
     if git("branch", "--show-current") != "main":
@@ -320,18 +380,17 @@ def release(ver):
             raise SystemExit("Review the existing candidate commit first")
         check()
         if refs["refs/heads/main"] == head:
-            print("Candidate already pushed. Run 'Release candidate' manually on main in GitHub Actions.")
+            print("Candidate already pushed. Check Actions for the build and draft upload.")
             return
-    else:
-        files = prepare(ver, announce=False)
-        if git("rev-parse", "HEAD") != head:
-            raise SystemExit("HEAD changed during preparation")
+    files = tested_release(ver, head, retry=marked)
+    if not marked:
         subprocess.run(["git", "commit", "--allow-empty", "--only", "-m", message, "--", *files],
                        cwd=ROOT, check=True)
     if git("log", "-1", "--format=%B") != message or version() != ver:
         raise SystemExit("Release marker or version changed during commit. Review HEAD before pushing.")
+    check()
     push_main()
-    print(f"Candidate v{ver} pushed. Run 'Release candidate' manually on main in GitHub Actions.")
+    print(f"Candidate v{ver} pushed. Actions will build and upload a draft. Review it under Releases before publishing.")
 
 
 def push_main():

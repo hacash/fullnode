@@ -13,6 +13,65 @@ import github
 import repos
 
 
+class ReleaseGateTests(unittest.TestCase):
+    def test_dependency_status_and_published_history(self):
+        parent = Path(self.enterContext(TemporaryDirectory()))
+        repo = parent / "sdk"
+        repo.mkdir()
+        self.enterContext(patch.object(repos, "ROOT", parent / "fullnode"))
+        self.enterContext(patch.object(repos, "REPOS", ("sdk",)))
+
+        def git(*args):
+            return repos.git(*args, cwd=repo)
+
+        git("init", "-q", "-b", "main")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.org")
+        git("config", "commit.gpgsign", "false")
+        source = repo / "source.rs"
+        source.write_text("first")
+        for stage in (False, True):
+            if stage:
+                git("add", source.name)
+            with self.assertRaisesRegex(SystemExit, "sdk: uncommitted"):
+                repos.local_heads()
+        git("commit", "-qm", "first")
+        first = repos.local_heads()
+        source.write_text("second")
+        with self.assertRaisesRegex(SystemExit, "sdk: uncommitted"):
+            repos.local_heads()
+        git("commit", "-qam", "second")
+        second = repos.local_heads()
+        remote = parent / "published.git"
+        git("clone", "-q", "--bare", str(repo), str(remote))
+        git("commit", "-qm", "local only", "--allow-empty")
+        unpublished = repos.local_heads()
+        # Exercise real Git history without contacting GitHub.
+        with patch.dict(os.environ, GIT_CONFIG_COUNT="1",
+                        GIT_CONFIG_KEY_0=f"url.{remote.as_uri()}.insteadOf",
+                        GIT_CONFIG_VALUE_0="https://github.com/hacash/sdk.git"):
+            repos.verify_remote(first)
+            repos.verify_remote(second)
+            with self.assertRaisesRegex(SystemExit, "sdk: unpushed"):
+                repos.verify_remote(unpublished)
+
+    def test_build_failure_blocks_commit_and_push_including_retry(self):
+        for retry in (False, True):
+            history = ["main", "base\trefs/heads/main", "local" if retry else "base",
+                       "Release candidate v1.5.1" if retry else "ordinary"]
+            if retry:
+                history.extend(["base", ""])
+            with self.subTest(retry=retry), patch("repos.git", side_effect=history), \
+                    patch("repos.version", return_value="1.5.1"), patch("repos.check"), \
+                    patch("repos.tested_release", side_effect=SystemExit("build failed")) as gate, \
+                    patch("repos.subprocess.run") as command, patch("repos.push_main") as push:
+                with self.assertRaisesRegex(SystemExit, "build failed"):
+                    repos.release("1.5.1")
+                gate.assert_called_once_with("1.5.1", "local" if retry else "base", retry=retry)
+                command.assert_not_called()
+                push.assert_not_called()
+
+
 @patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main",
             GITHUB_REPOSITORY="hacash/fullnode", OPERATION="draft",
             CANDIDATE_RUN="123", CANDIDATE_ATTEMPT="2", CANDIDATE_ID="777",
@@ -70,10 +129,6 @@ class DraftTests(unittest.TestCase):
                            ("event", "pull_request"), ("run_attempt", 3)]:
             with self.subTest(key=key), patch.dict(self.run_data, {key: value}), self.assertRaises(SystemExit):
                 github.approved()
-        for operation in ("draft", "publish"):
-            with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_run", OPERATION=operation), \
-                    self.assertRaisesRegex(SystemExit, "manual workflow dispatch"):
-                github.approved()
         with patch.dict(self.run_data, event="push"):
             github.approved()
             with patch("repos.git", return_value="ordinary commit"), self.assertRaises(SystemExit):
@@ -82,7 +137,22 @@ class DraftTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             github.approved()
 
+    @patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_run")
+    def test_automatic_draft_requires_successful_push_and_cannot_publish(self):
+        with self.assertRaises(SystemExit):
+            github.approved()  # Manual preview
+        with patch.dict(self.run_data, event="push"):
+            github.approved()
+            with patch.dict(os.environ, OPERATION="publish"), self.assertRaises(SystemExit):
+                github.approved()
+            with patch.dict(self.run_data, conclusion="failure"), self.assertRaises(SystemExit):
+                github.approved()
+            with patch("repos.git", return_value="ordinary commit"), self.assertRaises(SystemExit):
+                github.approved()
+
+    @patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_run")
     def test_assemble_and_resume_draft(self):
+        self.run_data["event"] = "push"
         # Simulate a runtime-only rerun with all ten packages from attempt one.
         self.enterContext(chdir(self.enterContext(TemporaryDirectory())))
         os.environ["GITHUB_STEP_SUMMARY"] = "summary"
