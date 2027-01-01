@@ -23,7 +23,7 @@ pub(super) fn print_config(host: &FullnodeConfig, config: &Config, presentation:
         .collect::<Vec<_>>()
         .join(", ");
     println!(
-                "# Effective storage: {}\n{}\n\n[txpool]\n# Normal and HACD capacities (0 means unlimited).\nmaxs = {}\nmin_fee_purity = {}\n\n[chain]\nsupply_audit = {}\nheight_max = {}\nunstable_block = {}\nfast_sync = {}\nside_tree_capacity = {}\n\n[display]\nenable = {}\nrecent_blocks = {}\naverage_fee_purity = {}\nshow_miner_name = {}",
+                "# Effective storage: {}\n{}\n\n[txpool]\n# Normal and HACD capacities (0 means unlimited).\nmaxs = {}\nmin_fee_purity = {}\n\n[chain]\nsupply_audit = {}\nheight_max = {}\nunstable_block = {}\nfast_sync = {}\nside_tree_capacity = {}\nrecent_blocks = {}\naverage_fee_purity = {}\ndiamond_form = {}\n\n[display]\nquiet = {}\nshow_miner_name = {}",
                 plan.name(),
                 config.supported(plan.backend()),
                 capacities,
@@ -33,9 +33,10 @@ pub(super) fn print_config(host: &FullnodeConfig, config: &Config, presentation:
                 host.chain.unstable_block,
                 p2p.fast_sync,
                 host.chain.options.side_tree_capacity,
-                host.display.enable,
                 host.chain.options.recent_blocks,
                 host.chain.options.average_fee_purity,
+                host.chain.diamond_form,
+                !host.display.enable,
                 host.display.show_miner_name,
             );
     #[cfg(feature = "http-api")]
@@ -48,12 +49,12 @@ pub(super) fn print_config(host: &FullnodeConfig, config: &Config, presentation:
     }
     let receipt = &presentation.receipt_config;
     println!(
-        "\n[receipt]\nenable = {}\nopen_height = {}\nkeep_blocks = {}",
-        presentation.receipt_enable, receipt.open_height, receipt.keep_blocks,
+        "\n[receipt]\nopen_height = {}\nkeep_blocks = {}",
+        receipt.open_height, receipt.keep_blocks,
     );
     for &(name, flags) in COLLECTIONS {
         println!("\n[{name}]");
-        for &(key, group, _) in flags {
+        for &(key, group) in flags {
             println!("{key} = {}", receipt.features.any(group));
         }
     }
@@ -65,13 +66,13 @@ pub(super) fn print_config(host: &FullnodeConfig, config: &Config, presentation:
     );
     println!(
         concat!(
-            "\n[p2p]\nenable = {}\nlisten_ip = {}\nlisten_port = {}",
+            "\n[p2p]\noffline = {}\nlisten_ip = {}\nlisten_port = {}",
             "\nblock_queue_cap = {}\nsync_window = {}\nsync_max_blocks = {}",
             "\nsync_max_bytes = {}\nserve_max_blocks = {}\nserve_max_bytes = {}\nboot_nodes = {}\nnode_name = {}",
-            "\nfind_nodes = {}\naccept_nodes = {}\nuse_stable_nodes = {}",
+            "\ndisable_discovery = {}\noutbound_only = {}\nignore_stable_nodes = {}",
             "\nbackbone_peers = {}\noffshoot_peers = {}"
         ),
-        p2p.enable,
+        !p2p.enable,
         p2p.listen_ip,
         p2p.listen_port,
         p2p.block_queue_cap,
@@ -86,9 +87,9 @@ pub(super) fn print_config(host: &FullnodeConfig, config: &Config, presentation:
             p2p.boot_nodes.join(", ")
         },
         ini_quote_value(&p2p.node_name),
-        p2p.find_nodes,
-        p2p.accept_nodes,
-        p2p.use_stable_nodes,
+        !p2p.find_nodes,
+        !p2p.accept_nodes,
+        !p2p.use_stable_nodes,
         p2p.backbone_peers,
         p2p.offshoot_peers
     );

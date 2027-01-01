@@ -24,20 +24,14 @@ impl Extensions<mainnet::MainnetChain> for RunningServices {
     fn indexed(&mut self, app: &App) -> sys::Rerr {
         let host = &self.host;
         let handle = &app.handle();
-        if host.display.enable {
-            let (block, diamond) = host.miner_availability();
-            let mut message = Message::default();
-            write!(message, "ready=false phase=node-ready storage={} txpool=true engine=true chain=true node=true indexer=false p2p=false", host.storage);
-            flush!(
-                message,
-                " block_miner_available={} diamond_miner_available={} auto_bid_running=false",
-                block,
-                diamond
-            );
-        }
-
         let node = &host.node;
         if host.display.enable {
+            if let Ok(head) = node.node.reader().head() {
+                status_line(&format!(
+                    "[Chain] Opened {} at height {}",
+                    host.storage, head.height
+                ));
+            }
             self.display = Some(DisplayService::start(node, &host.display)?);
         }
         check_running(handle)?;
@@ -73,8 +67,11 @@ impl Extensions<mainnet::MainnetChain> for RunningServices {
         #[cfg(feature = "mining")]
         if let Some(bidder) = &host.auto_bidder {
             let failure = handle.clone();
-            self.auto_bid =
-                Some(bidder.start(move |error| failure.report_failure("diamond bidder", error))?);
+            self.auto_bid = Some(
+                bidder.start_with_display(host.display.enable, move |error| {
+                    failure.report_failure("diamond bidder", error)
+                })?,
+            );
         }
         check_running(handle)?;
         #[cfg(feature = "http-api")]
@@ -130,28 +127,52 @@ impl Extensions<mainnet::MainnetChain> for RunningServices {
         #[cfg(not(feature = "mining"))]
         let auto_bid = false;
         let status = host.node.node.status()?;
-        let sync = status.sync;
-        let production_allowed = status.production_allowed;
-        let storage = host.storage;
-        let active = network.is_some();
-        let phase = if active { "p2p-ready" } else { "offline-ready" };
-        let listener = network.and_then(|network| network.local_addr());
-        let outbound = network.is_some_and(|network| network.has_outbound());
         if host.display.enable {
-            let (block, diamond) = host.miner_availability();
+            use node::SyncStatus::*;
+            let sync = match status.sync {
+                LocalReady => "local chain ready",
+                NetworkPending | NetworkReady => "waiting for peers",
+                Synchronizing => "synchronizing",
+                Synced => "synced",
+                HeightLimited => "height limit reached",
+                Publishing => "publishing chain head",
+            };
+            let mode = if network.is_some() {
+                "online"
+            } else {
+                "offline"
+            };
+            let production = if status.production_allowed {
+                "allowed"
+            } else {
+                "paused"
+            };
             let mut message = Message::default();
-            write!(message,"ready=true phase={phase} sync_status={sync:?} production_allowed={production_allowed} storage={storage} txpool=true engine=true chain=true node=true");
-            let listener = listener
-                .map(|address| address.to_string())
-                .unwrap_or_else(|| "disabled".into());
-            write!(message," p2p={active} listener={listener} outbound={outbound} indexer={} api={} service={}",index,self.api.is_some(),external);
-            flush!(
+            write!(
                 message,
-                " block_miner_available={} diamond_miner_available={} auto_bid_running={}",
-                block,
-                diamond,
-                auto_bid
+                "[Node] Ready ({mode}) | {sync} | block production {production}"
             );
+            #[cfg(feature = "http-api")]
+            if self.api.is_some() {
+                let address =
+                    std::net::SocketAddr::new(host.server.listen_ip, host.server.listen_port);
+                write!(message, "\n[API] Listening on http://{address}");
+            }
+            let (block, diamond) = host.miner_availability();
+            let services = [
+                (index, "indexer"),
+                (external, "external service"),
+                (block, "block miner"),
+                (diamond, "diamond miner"),
+                (auto_bid, "auto bid"),
+            ]
+            .into_iter()
+            .filter_map(|(enabled, name)| enabled.then_some(name))
+            .collect::<Vec<_>>();
+            if !services.is_empty() {
+                write!(message, "\n[Services] {}", services.join(", "));
+            }
+            flush!(message);
         }
         Ok(())
     }
@@ -188,7 +209,7 @@ impl Extensions<mainnet::MainnetChain> for RunningServices {
 
     fn stopped(&mut self) {
         if self.host.display.enable {
-            status_line("ready=false phase=stopped");
+            status_line("[Node] Stopped");
         }
     }
 }

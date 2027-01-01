@@ -6,7 +6,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{BufWriter, Write},
-    path::PathBuf,
     process::ExitCode,
 };
 use sys::{errf, Ret};
@@ -24,9 +23,9 @@ pub(super) fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Ret<Exi
         match key.to_str() {
             Some("--data-dir" | "--snapshot") if dir.is_none() => {
                 snapshot = key == "--snapshot";
-                dir = Some(PathBuf::from(next()?));
+                dir = Some(sys::ini::executable_path(next()?)?);
             }
-            Some("--dump") => dump = Some(PathBuf::from(next()?)),
+            Some("--dump") => dump = Some(sys::ini::executable_path(next()?)?),
             Some("--top") => {
                 top = next()?
                     .to_string_lossy()
@@ -39,7 +38,7 @@ pub(super) fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Ret<Exi
             }
             Some(arg) if !arg.starts_with('-') && dir.is_none() => {
                 snapshot = true;
-                dir = Some(PathBuf::from(arg));
+                dir = Some(sys::ini::executable_path(arg)?);
             }
             _ => return Err(errf!("unknown argument {:?}", key)),
         }

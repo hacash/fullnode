@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 import candidate
 import repos
@@ -24,10 +25,38 @@ def pages(path):
     return [item for page in api(path, "--paginate", "--slurp") for item in page]
 
 
-def latest(sha, workflow="release", event="workflow_dispatch"):
-    runs = api(f"actions/workflows/{workflow}.yml/runs?event={event}&branch=main"
-               f"&head_sha={sha}&per_page=1")["workflow_runs"]
-    return runs[0] if runs else None
+def latest(sha, workflow="release", event=None):
+    query = f"actions/workflows/{workflow}.yml/runs?branch=main&head_sha={sha}"
+    if event:
+        query += f"&event={event}"
+    runs = api(query + "&per_page=10")["workflow_runs"]
+    return next((r for r in runs if r["conclusion"] != "skipped"), None)
+
+
+def require_ci():
+    # Manual previews normally reuse the independent CI run. Release pushes
+    # run CI in plan itself, so their standalone CI workflow has no check job.
+    deadline = time.monotonic() + 35 * 60
+    missing = 0
+    while time.monotonic() < deadline:
+        ci = latest(os.environ["GITHUB_SHA"], "ci", "push")
+        if ci and (ci.get("head_commit") or {}).get("message", "").startswith("Release candidate v"):
+            ci = None
+        if ci:
+            missing = 0
+            if ci["conclusion"] == "success":
+                print("Using successful CI", ci["html_url"])
+                return
+            if ci["status"] == "completed":
+                raise SystemExit(f"CI {ci['conclusion']}: {ci['html_url']}. Fix or rerun CI first.")
+        elif os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+            missing += 1
+            if missing >= 4:
+                os.environ.pop("GH_TOKEN", None)
+                repos.ci()
+                return
+        time.sleep(10)
+    raise SystemExit("Timed out waiting for push CI. Retry the candidate after CI succeeds.")
 
 
 def preview(push, force):
@@ -71,7 +100,7 @@ def select(key=None):
             raise SystemExit("No preview for HEAD. Specify RUN_ID.ATTEMPT or run preview.")
     workflow, _, ref = run["path"].partition("@")
     if (workflow != ".github/workflows/release.yml" or ref not in ("", "main", "refs/heads/main", run["head_sha"])
-            or run["event"] != "workflow_dispatch"
+            or run["event"] not in ("workflow_dispatch", "push")
             or run["head_branch"] != "main" or not re.fullmatch("[0-9a-f]{40}", run["head_sha"])
             or run["head_repository"]["full_name"] != run["repository"]["full_name"]):
         raise SystemExit("Expected a release preview from this repository's main branch")
@@ -90,8 +119,9 @@ def artifact(run):
 
 def retry(target, run_id, job_id):
     if target == "draft":
-        runs = api("actions/workflows/draft.yml/runs?branch=main&event=workflow_dispatch&per_page=50")
+        runs = api("actions/workflows/draft.yml/runs?branch=main&per_page=50")
         run = next((r for r in runs["workflow_runs"] if r["display_title"].startswith("Draft ")
+                    and r["conclusion"] != "skipped"
                     and (not run_id or r["id"] == run_id)), None)
         if not run or run["conclusion"] not in ("failure", "timed_out", "cancelled"):
             raise SystemExit("No failed draft selected. Publishing must be requested explicitly.")
@@ -186,6 +216,13 @@ def approved():
             or run["repository"]["full_name"] != os.environ["GITHUB_REPOSITORY"]):
         raise SystemExit("Only a successful main candidate can be promoted")
     subprocess.run(["git", "merge-base", "--is-ancestor", run["head_sha"], "HEAD"], cwd=repos.ROOT, check=True)
+    if os.getenv("GITHUB_EVENT_NAME") == "workflow_run" and (
+            run["event"] != "push" or os.environ["OPERATION"] != "draft"):
+        raise SystemExit("Automatic promotion only creates drafts from release pushes")
+    if run["event"] == "push":
+        message = repos.git("log", "-1", "--format=%B", run["head_sha"])
+        if not re.fullmatch("Release candidate v" + repos.VERSION, message):
+            raise SystemExit("Not a release candidate push")
     return run, artifact(run)
 
 
@@ -301,11 +338,6 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["artifacts"]:
         print(",".join(accepted_ids()))
     elif sys.argv[1:] == ["ci"]:
-        ci = latest(os.environ["GITHUB_SHA"], "ci", "push")
-        if ci and ci["conclusion"] == "success":
-            print("Using successful CI", ci["html_url"])
-        else:
-            os.environ.pop("GH_TOKEN", None)
-            repos.ci()
+        require_ci()
     else:
         raise SystemExit("Expected select, promote or ci")

@@ -54,6 +54,7 @@ impl FullnodeConfig {
                     chain.unstable_block,
                     || stop.is_stopping(),
                     chain.options,
+                    chain.diamond_form,
                     display::recovery(display.enable),
                 )
             },
@@ -63,7 +64,9 @@ impl FullnodeConfig {
         )?;
         if supply_audit {
             check_running(handle)?;
-            sys::display::line("[SupplyAudit] Checking restored canonical state...");
+            if display.enable {
+                sys::display::line("[SupplyAudit] Checking restored canonical state...");
+            }
             let result = node.node.reader().read_canonical(|head, state| {
                 let tip = head.tip();
                 let mut audit = mainnet::supply::Audit::new(tip.height, tip.block_hash, state)?;
@@ -75,7 +78,11 @@ impl FullnodeConfig {
             });
             check_running(handle)?;
             match result {
-                Ok(report) if report.balanced => sys::display::line(&report.summary),
+                Ok(report) if report.balanced => {
+                    if display.enable {
+                        sys::display::line(&report.summary);
+                    }
+                }
                 Ok(report) => sys::notice!("{}", report.summary),
                 Err(error) => sys::notice!("[SupplyAudit] ERROR: {error}"),
             }

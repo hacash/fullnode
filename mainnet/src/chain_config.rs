@@ -27,7 +27,7 @@ pub fn boot_chain(
     window: u64,
     stopping: impl Fn() -> bool + Sync,
 ) -> sys::Ret<Chain> {
-    boot_chain_with_options(store, window, stopping, Default::default(), |_| {})
+    boot_chain_with_options(store, window, stopping, Default::default(), false, |_| {})
 }
 
 pub fn boot_chain_with_options(
@@ -35,12 +35,13 @@ pub fn boot_chain_with_options(
     window: u64,
     stopping: impl Fn() -> bool + Sync,
     options: chain::ChainOptions,
+    diamond_form: bool,
     notify: impl Fn(chain::RecoveryProgress),
 ) -> sys::Ret<Chain> {
     Chain::boot_with_options(
         store,
         STATE_DB_VERSION,
-        || Mainnet,
+        || Mainnet { diamond_form },
         MainnetRules::new(),
         MainnetHooks::live(params::mint_params()),
         base::consensus::LongestHeightForkChoice,

@@ -160,10 +160,14 @@ def compile_native(kind, stage, component=None):
 
 def config_file(program, directory):
     dest = directory / (CONFIGS[program] + ".config.ini")
+    reference = directory / (dest.name + ".example")
+    source = HASCAN if program == "hascan" else ROOT / "doc"
+    # Only refresh the reference. Local configurations may contain credentials.
     if not dest.exists():
-        source = HASCAN if program == "hascan" else ROOT / "doc"
-        shutil.copyfile(source / (dest.name + ".example"), dest)
-    return dest
+        minimal = source / "config" if program == "hascan" else source
+        shutil.copyfile(minimal / dest.name, dest)
+    shutil.copyfile(source / reference.name, reference)
+    return [dest, reference]
 
 
 def local(item):
@@ -252,13 +256,15 @@ def package(kind, stage):
         archive = Path(tmp) / dest.name
         if kind != "sdk":
             # Only ship repository templates, never a local node's credentials.
-            files.extend(config_file(name, Path(tmp)) for name in CONFIGS)
+            for name in CONFIGS:
+                files.extend(config_file(name, Path(tmp)))
             if not cross:
                 for name in names:
-                    program = name.removesuffix("_redb")
-                    if program in ("fullnode", "hascan"):
-                        subprocess.run([stage / (name + EXE), "--check-config", "--config",
-                                        Path(tmp) / (CONFIGS[program] + ".config.ini")], cwd=tmp, check=True)
+                    program = name.removesuffix("_redb").removesuffix("_opencl")
+                    if program in CONFIGS:
+                        for suffix in (".config.ini", ".config.ini.example"):
+                            subprocess.run([stage / (name + EXE), "--check-config", "--config",
+                                            Path(tmp) / (CONFIGS[program] + suffix)], cwd=tmp, check=True)
             sums = Path(tmp) / "SHA256SUMS"
             checksums(files, sums)
             files.append(sums)

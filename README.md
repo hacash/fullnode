@@ -36,28 +36,34 @@ Official Linux builds use LevelDB. The musl archive also includes a separate red
 
 ### Configure and start
 
-Copy the [mainnet example](doc/hacash.config.ini.example), check the settings, then start the node:
+Copy the [minimal mainnet configuration](doc/hacash.config.ini), check the settings, then start the node:
 
 ```sh
-cp doc/hacash.config.ini.example ./hacash.config.ini
+cp doc/hacash.config.ini ./hacash.config.ini
 ./target/release/fullnode --config "$PWD/hacash.config.ini" --check-config
 ./target/release/fullnode --config "$PWD/hacash.config.ini"
 ```
 
-Use `--print-config` to inspect effective settings. Both inspection commands return before opening storage or starting services.
+The release includes both the runnable INI and the [annotated reference](doc/hacash.config.ini.example) for each program. Every omitted boolean is false. The runnable node template explicitly enables HTTP. Workers need their corresponding mining service and your own payout settings.
 
-- **Paths.** The node looks for `hacash.config.ini` beside the executable and resolves relative config paths there. Relative data paths resolve from the working directory.
+When upgrading, start from the new templates. Old names are rejected. Replace disabled P2P options with `offline`, `disable_discovery`, `outbound_only` and `ignore_stable_nodes` as appropriate. Use `[display] quiet=true` to suppress routine output on stdout, including sync progress, P2P summaries and automatic bids. Warnings and errors still go to stderr. Under `[chain]`, enable `recent_blocks` for /block/recent and `average_fee_purity` for sampled fee quotes. Both may change on restart. Set `diamond_form=true` at initialization for address-based HACD name lists. Databases created with the previous always-on index require this setting on every restart. To change the choice, initialize a separate data directory. The index has no contract interface. Remove `[mint]`, the receipt master switch and the core group. Explicitly select any previously implicit categories. Automatic bidding now requires `[diamond_miner] auto_bid=true` even when mining is enabled.
+
+Use `--print-config` to inspect effective settings with secrets omitted. Use `--check-config` for static validation and read-only checks of an existing offline database. If the state is busy or cannot be inspected, the command warns that startup still needs to verify it. Neither command starts services.
+
+Use lowercase `true` and `false` for booleans, including database environment overrides. Repeated sections or keys, unknown names and empty boolean values are errors. Ports must be in the range 1–65535.
+
+- **Paths.** The node looks for `hacash.config.ini` beside the executable and resolves relative config paths there. All relative paths in INI files, command arguments and environment overrides resolve beside the executable. Use absolute paths to retain data stored elsewhere.
 - **Storage.** The example stores data in `./hacash_mainnet_data`. The lookup order is `--data-dir`, `HACASH_DATA_DIR`, then `[database].data_dir`. Use `--memory` for a temporary node.
-- **Networking.** The example listens on `0.0.0.0:3337`. In `[p2p]`, set `listen_port = 0` for outbound connections only or `enable = false` to run offline.
-- **Sync.** Keep `fast_sync = false` under `[chain]` for full historical validation. Lowering `height_max` to a positive value below the local tip truncates canonical history on startup.
+- **Networking.** The example listens on `0.0.0.0:3337`. In `[p2p]`, set `outbound_only = true` for outbound connections only or `offline = true` to run offline.
+- **Sync.** Keep `fast_sync = false` under `[chain]` for full historical validation. A positive `height_max` below the stored tip prevents startup. To discard newer canonical blocks, stop the node and run `fullnode --config PATH --rewind-to HEIGHT` once. This exits without starting services. Set the sync limit separately if the node should stay at that height.
 - **HTTP.** The bundled configuration enables `[server]` on `127.0.0.1:8081`. Check `/status` for node status and `/capabilities` or `/openapi.json` for available routes.
-- **Receipts.** Set `enable = true` under `[receipt]` and select the fields to store under `[receipt.collect]` and its subsections.
+- **Receipts.** Select each category explicitly under `[receipt.collect]` or its subsections. The first selection enables storage. Changes only affect future execution.
 
 ### Check HAC supply
 
 Set `supply_audit = true` in `[chain]` to check the restored canonical head once at startup, before networking starts. The default is off. The scan includes blocks above the stable checkpoint and may delay startup. It reads balances, open channel deposits, and the exact `_hac.reconcile` record. Rebuild any state created before this record was introduced.
 
-The node prints the height, block hash, holdings, expected supply including the genesis allocation, and the exact difference in HAC. A mismatch or read error prints a warning and startup continues. The check is independent of receipt collection and `[display].enable`.
+The node prints the height, block hash, holdings, expected supply including the genesis allocation, and the exact difference in HAC. A mismatch or read error prints a warning and startup continues. The check runs independently of receipt collection and `[display].quiet`. Quiet mode hides successful audit reports and retains warnings.
 
 For a separate inspection of the stable checkpoint, the same executable also supports the following commands. Stop the node before using `--data-dir`. On Unix, `--snapshot` can read a running node's published snapshot.
 
@@ -76,7 +82,9 @@ The node serves mining work over HTTP. Separate workers perform the hashing.
 cargo build --release --locked -p worker --bins
 ```
 
-Enable the HTTP server and configure `[miner]` for [poworker](doc/poworker.config.ini.example) or `[diamond_miner]` for [diaworker](doc/diaworker.config.ini.example). Set the reward address and, for diamond mining, the bid password. For GPU mining, install the OpenCL development libraries, add `--features opencl` to the worker build, and set `use_opencl = true` under `[gpu]` in the worker configuration.
+Worker configuration uses `[worker]` with `connect`, `threads`, `notice_wait_secs`, `pending_dir` and `nonce_chunk`. Run either worker with `--check-config` to validate the file without opening the pending queue or contacting the node.
+
+Enable the HTTP server and configure `[miner]` for [poworker](doc/poworker.config.ini.example) or `[diamond_miner]` for [diaworker](doc/diaworker.config.ini.example). Set the reward address and, for diamond mining, the bid password. For GPU mining, install the OpenCL development libraries, add `--features opencl` to the worker build, and set `enable = true` under `[gpu]` in the worker configuration.
 
 ## Architecture
 
@@ -117,3 +125,31 @@ Implement `chain::Indexer<mainnet::MainnetChain>` and register its factory with 
 
 - Add HTTP routes with [Fullnode::with_routes](src/fullnode.rs) or attach a background service with `Fullnode::with_service` before startup.
 - Tune pool capacities and minimum fee purity in `[txpool]`. Use `FullnodeConfig::with_pool_policy` to replace the admission policy.
+
+## Prepare a GitHub release
+
+Start on a clean, published `main` in fullnode. Commit and push the intended
+revisions of all ten sibling repositories listed in `release/dependencies.toml`.
+Use Python 3.11+, Cargo and Git with push access to main. The release command
+does not require GitHub CLI. For private siblings, configure the Actions secret
+`HACASH_REPOS_TOKEN` with read access to their contents.
+
+```sh
+./release.sh release 1.5.1
+```
+
+On Windows use `release.bat release 1.5.1`. The command snapshots the local
+sibling commits automatically, checks that GitHub can serve them, updates
+the workspace version and Cargo.lock, and pushes a `Release candidate v1.5.1`
+commit to main. Reserve this commit subject for releases. The command exits
+after pushing. You can close the terminal.
+
+[Actions](https://github.com/hacash/fullnode/actions) runs CI once on the release
+checkout, builds and tests ten packages, then creates a draft with the packages,
+manifest and checksums. Edit the notes in [Releases](https://github.com/hacash/fullnode/releases)
+and click **Publish release** to create the tag and publish.
+
+If the push failed, repeat the same command. If Actions failed, rerun the failed
+jobs there. For a failed draft upload, rerun **Promote release candidate** to
+resume without rebuilding. An existing draft for a different commit requires
+review. Manual `preview` remains a build-only option and uses GitHub CLI.

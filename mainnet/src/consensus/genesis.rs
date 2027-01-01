@@ -35,13 +35,19 @@ pub fn genesis() -> Ret<BlockRef> {
     Ok(genesis)
 }
 
-pub fn genesis_state_rows() -> Ret<Vec<(Vec<u8>, Vec<u8>)>> {
+pub fn genesis_state_rows(diamond_form: bool) -> Ret<Vec<(Vec<u8>, Vec<u8>)>> {
     let balances = crate::supply::genesis_balances();
     let mut rows = Vec::with_capacity(balances.len() + 1);
     for (readable, amount) in balances {
         let addr = Address::from_readable(readable, crate::params::address_policy().context())?;
-        rows.push((balance_key(&addr).to_vec(), Balance::hac(amount).encode()));
+        rows.push((
+            balance_key(&addr).to_vec(),
+            Balance::hac(amount).checked()?.encode(),
+        ));
     }
-    rows.push((b"_consensus.diamond_form".to_vec(), vec![1]));
+    rows.push((
+        base::corestate::DIAMOND_FORM_KEY.to_vec(),
+        vec![u8::from(diamond_form)],
+    ));
     Ok(rows)
 }

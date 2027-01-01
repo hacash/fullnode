@@ -48,7 +48,7 @@ pub struct Adapter(ClDevice);
 
 pub fn devices(platform: usize) -> Result<Vec<Adapter>> {
     let platforms = get_platforms().context(
-        "OpenCL unavailable: install the OpenCL loader and GPU driver or disable use_opencl",
+        "OpenCL unavailable: install the OpenCL loader and GPU driver or omit [gpu].enable",
     )?;
     let platform = platforms.get(platform).context("invalid OpenCL platform")?;
     Ok(platform

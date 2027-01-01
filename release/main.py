@@ -1,6 +1,7 @@
 """Local builds, verified release candidates and GitHub drafts."""
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 
@@ -28,6 +29,8 @@ def main():
         default="all")
     commands.add_parser("pack", help="Build, verify and package release artifacts without publishing").add_argument(
         "target", nargs="?", choices=targets, default="all")
+    commands.add_parser("release", help="Snapshot dependencies, push main and build a GitHub draft").add_argument(
+        "version", metavar="X.Y.Z")
     commands.add_parser("prepare", help="Pin clean, published dependencies and update Cargo versions").add_argument(
         "version", nargs="?", default=build.version(), metavar="X.Y.Z")
     commands.add_parser("check", help="Check clean sibling checkouts against the release lock")
@@ -48,10 +51,14 @@ def main():
     commands.add_parser("fetch", help="CI: check out locked siblings into empty paths").add_argument(
         "target", nargs="?", choices=targets, default="all")
     args = parser.parse_args()
+    if args.command in ("preview", "retry", "draft", "publish", "status") and not shutil.which("gh"):
+        parser.error("This command needs GitHub CLI. Use release X.Y.Z for a draft with Git alone.")
     if args.command == "local":
         build.local(args.target)
     elif args.command == "pack":
         build.pack(args.target)
+    elif args.command == "release":
+        repos.release(args.version)
     elif args.command == "prepare":
         repos.prepare(args.version)
     elif args.command == "check":

@@ -36,7 +36,11 @@ impl EngineConfig for Mainnet {
     }
 
     fn flags_at(&self, height: u64) -> UpgradeFlags {
-        params::flags_at(height)
+        let mut flags = params::flags_at(height);
+        if self.diamond_form {
+            flags.0 |= hacash_params::DIAMOND_FORM_FLAG;
+        }
+        flags
     }
 
     fn protocol_rules_at(&self, height: u64) -> ProtocolRules {
@@ -48,7 +52,34 @@ impl EngineConfig for Mainnet {
     }
 
     fn genesis_state_rows(&self) -> Ret<Vec<(Vec<u8>, Vec<u8>)>> {
-        genesis::genesis_state_rows()
+        genesis::genesis_state_rows(self.diamond_form)
+    }
+
+    fn validate_state(&self, state: &dyn engine::state::StateRead) -> sys::Rerr {
+        self.validate_diamond_form(state.get(base::corestate::DIAMOND_FORM_KEY)?.as_deref())
+    }
+}
+
+impl Mainnet {
+    /// Check the same persistent marker at startup and during offline inspection.
+    pub fn validate_diamond_form(&self, marker: Option<&[u8]>) -> sys::Rerr {
+        let stored = match marker {
+            Some([0]) => false,
+            Some([1]) => true,
+            _ => {
+                return Err(sys::errc(
+                    "diamond_form_invalid",
+                    "missing or invalid diamond_form state marker",
+                ))
+            }
+        };
+        if stored != self.diamond_form {
+            return Err(sys::errc("diamond_form_mismatch", format!(
+                "[chain].diamond_form={} conflicts with this database (diamond_form={stored}). Restore the original setting or initialize a separate data directory.",
+                self.diamond_form
+            )));
+        }
+        Ok(())
     }
 }
 

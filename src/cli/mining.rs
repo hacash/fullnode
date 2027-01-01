@@ -1,30 +1,26 @@
 //! Parse mining and bidding options. Keep secret material out of the printed configuration.
 
+use super::settings::reward_address;
 use crate::{BidSettings, MiningConfig};
-use field::{Address, Amount, Fixed16};
+use field::{Amount, Fixed16};
 use std::num::NonZeroU64;
 use sys::{ini::Ini, Ret};
 
 impl MiningConfig {
     pub(super) fn parse(ini: &mut Ini<'_>) -> Ret<(Self, String)> {
         let mut section = ini.take("miner");
-        let enable = section.flag("enable", false)?;
-        let reward = section.take("reward");
+        let enable = section.flag("enable")?;
+        let reward = section
+            .take("reward")
+            .map(|v| reward_address(&section, "reward", v))
+            .transpose()?;
         let message = section.take("message").unwrap_or_default();
-        let refresh = section.take("refresh_after_secs");
+        let refresh = section.value("refresh_after_secs", 0u64)?;
         let block = if enable {
-            let address = reward.ok_or_else(|| section.invalid("reward"))?;
-            let reward =
-                Address::from_readable(address, mainnet::params::address_policy().context())
-                    .map_err(|_| section.invalid("reward"))?;
+            let reward = reward.ok_or_else(|| section.invalid("reward"))?;
             let mut bytes = [b' '; 16];
             let len = bytes.len().min(message.len());
             bytes[..len].copy_from_slice(&message.as_bytes()[..len]);
-            let refresh = refresh
-                .map(str::parse::<u64>)
-                .transpose()
-                .map_err(|_| section.invalid("refresh_after_secs"))?
-                .unwrap_or(0);
             let mut config = miner::BlockMinerConfig::new(reward, Fixed16::from(bytes))?;
             config.refresh_after = NonZeroU64::new(refresh);
             Some(config)
@@ -34,45 +30,40 @@ impl MiningConfig {
         section.finish()?;
 
         let mut section = ini.take("diamond_miner");
-        let diamond = section.flag("enable", false)?;
-        let auto_bid = section.flag("auto_bid", diamond)?;
-        let reward = section.take("reward");
-        let rewards = section.take("bid_rewards");
+        let diamond = section.flag("enable")?;
+        let auto_bid = section.flag("auto_bid")?;
+        let reward = section
+            .take("reward")
+            .map(|v| reward_address(&section, "reward", v))
+            .transpose()?;
+        let rewards = section
+            .take("bid_rewards")
+            .map(|list| {
+                list.split(',')
+                    .map(|v| reward_address(&section, "bid_rewards", v))
+                    .collect::<Ret<Vec<_>>>()
+            })
+            .transpose()?;
         let password = section.take("bid_password");
-        let minimum = section.take("bid_min");
-        let maximum = section.take("bid_max");
-        let step = section.take("bid_step");
+        let mut amount = |key| {
+            section
+                .take(key)
+                .map(Amount::from)
+                .transpose()
+                .map_err(|_| section.invalid(key))
+        };
+        let minimum = amount("bid_min")?;
+        let maximum = amount("bid_max")?;
+        let step = amount("bid_step")?;
         let bid = if diamond || auto_bid {
-            let address = reward.ok_or_else(|| section.invalid("reward"))?;
-            let reward =
-                Address::from_readable(address, mainnet::params::address_policy().context())
-                    .map_err(|_| section.invalid("reward"))?;
+            let reward = reward.ok_or_else(|| section.invalid("reward"))?;
             let password = password
                 .filter(|value| !value.trim().is_empty())
                 .ok_or_else(|| section.invalid("bid_password"))?;
-            let amount = |key, value: Option<&str>| {
-                value
-                    .map(Amount::from)
-                    .transpose()
-                    .map_err(|_| section.invalid(key))
-            };
-            let minimum = amount("bid_min", minimum)?;
-            let maximum = amount("bid_max", maximum)?;
-            let step = amount("bid_step", step)?;
             let account =
                 sys::Account::create_by(password).map_err(|_| section.invalid("bid_password"))?;
             let config = miner::BidConfig::new(reward, minimum, maximum, step)?;
-            let config = if let Some(list) = rewards {
-                let addresses = list
-                    .split(',')
-                    .map(|value| {
-                        Address::from_readable(
-                            value.trim(),
-                            mainnet::params::address_policy().context(),
-                        )
-                        .map_err(|_| section.invalid("bid_rewards"))
-                    })
-                    .collect::<Ret<Vec<_>>>()?;
+            let config = if let Some(addresses) = rewards {
                 config
                     .with_bid_rewards(addresses)
                     .map_err(|_| section.invalid("bid_rewards"))?

@@ -13,6 +13,8 @@ rustc-ice-*.txt
 !.env.example
 *.ini
 !*.ini.example
+# Release templates: credential-free minimal configurations shipped in doc/.
+!doc/*.config.ini
 /hacash_mainnet_data/
 /hascan_mainnet_data/
 /hacash_mainnet_data_*/

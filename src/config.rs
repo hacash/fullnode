@@ -57,7 +57,9 @@ impl FullnodeConfig {
                 ));
             }
         }
-        let p2p = p2p.validate(storage.data_dir())?;
+        let p2p = p2p
+            .validate(storage.data_dir())?
+            .with_quiet(!display.enable);
         #[cfg(feature = "mining")]
         if let Some(bid) = &mining.bid {
             if !bid.diamond && !bid.auto_bid {

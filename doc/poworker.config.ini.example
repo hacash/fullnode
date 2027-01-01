@@ -1,21 +1,30 @@
-[default]
+# Full reference for the PoW worker: every option with explanations.
+# Release packages ship this file next to the minimal usable template,
+# poworker.config.ini.
+
+[worker]
+# Requires the matching mining service on this HTTP endpoint.
 connect = 127.0.0.1:8081
-notice_wait = 45
-# Use a separate directory per worker on this node. Reuse it on restart.
+# Long-poll wait in seconds (1 to 300).
+notice_wait_secs = 45
+# Relative paths start beside the executable. Use a separate directory per worker. Reuse it on restart.
 pending_dir = worker-pending
 # Only for cargo build -p worker --bin poworker --features testsleep
-# One CPU thread, first valid proof, no GPU. Production builds ignore this.
+# One CPU thread, first valid proof, no GPU. Only accepted by that build.
 # block_interval_ms = 5000
-supervene = 2
+# CPU threads (1 to 512) and nonces per chunk (1 to 4096).
+threads = 2
 nonce_chunk = 4096
 # Nonce count starting at 0. 2^32 includes u32::MAX.
 nonce_max = 4294967296
 
 [gpu]
-use_opencl = false
+# Requires an OpenCL worker binary. Select a zero-based platform index.
+enable = false
 platform_id = 0
 # List comma-separated device IDs or leave blank for all devices on this platform that pass self-test.
 device_ids =
+# Work groups, threads per group and work units per thread.
 work_groups = 32
 local_size = 64
 unit_size = 1

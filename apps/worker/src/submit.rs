@@ -19,8 +19,8 @@ pub struct Outbox {
 }
 
 impl Outbox {
-    pub fn open(root: &str, url: &str, kind: &str) -> Result<Self> {
-        let dir = Path::new(root)
+    pub fn open(root: &Path, url: &str, kind: &str) -> Result<Self> {
+        let dir = root
             .join(sys::calculate_hash(url.as_bytes()).to_hex())
             .join(kind);
         fs::create_dir_all(&dir)?;

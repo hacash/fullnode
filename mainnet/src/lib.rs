@@ -49,7 +49,15 @@ pub use node_config::{
     HacashNetworkConfig, HacashNode, HacashPoolPolicy, MainnetNetworkConfig, MainnetNode,
     MainnetNodeConfig, PoolPolicyConfig, DIAMOND_RELAY_SERVICE_BIT,
 };
-pub struct Mainnet;
+#[derive(Clone, Copy, Default)]
+pub struct Mainnet {
+    /// Maintain the address-to-diamond index for this state database.
+    pub diamond_form: bool,
+}
+
+/// Default configuration for callers that only need the standard chain.
+#[allow(non_upper_case_globals)]
+pub const Mainnet: Mainnet = Mainnet { diamond_form: false };
 
 base::chain_types! {
     config: Mainnet,

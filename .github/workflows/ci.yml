@@ -8,12 +8,13 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
-
 jobs:
   check:
+    # The release plan runs this same check on its own resolved checkout.
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release candidate v')
+    concurrency:
+      group: ci-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -45,3 +46,4 @@ jobs:
         run: |
           (cd release && python3 -B -c 'import repos; repos.ci()')
           python3 -B release/candidate.py matrix
+          python3 -B -m unittest discover -s release

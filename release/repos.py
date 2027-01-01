@@ -191,7 +191,7 @@ LOCKFILES = (
     "desktop/ui/package-lock.json", "explorer/tools/assets/package-lock.json",
 )
 RESOURCES = (
-    "hascan/hascan.config.ini.example", "desktop/app/icons/icon.png", "desktop/scripts/linux-package.sh",
+    "hascan/config/hascan.config.ini", "hascan/hascan.config.ini.example", "desktop/app/icons/icon.png", "desktop/scripts/linux-package.sh",
     "explorer/tests/sdk-bridge.mjs", "explorer/assets/static/sdk/hacash_sdk.js",
     "explorer/assets/static/sdk/hacash_sdk.wasm", "explorer/assets/static/sdk/sdk-bridge.js",
     "sdk/pack.sh", "sdk/build.sh", "sdk/tests/packaged.mjs", "sdk/tests/compare-targets.mjs",
@@ -211,8 +211,9 @@ def check_inputs():
     from build import CONFIGS, check_sdk_version, SDK
     from candidate import formats
 
-    files = [*LOCKFILES, *RESOURCES, *(f"fullnode/doc/{v}.config.ini.example"
-                                      for k, v in CONFIGS.items() if k != "hascan")]
+    templates = [f"fullnode/doc/{v}.config.ini" for k, v in CONFIGS.items() if k != "hascan"]
+    files = [*LOCKFILES, *RESOURCES,
+             *(f"{name}.example" for name in templates), *templates]
     errors = []
     for name in files:
         path = ROOT.parent / name
@@ -266,7 +267,7 @@ def check_cargo(update=False):
                         "custom-protocol"], cwd=root, stdout=subprocess.DEVNULL, check=True)
 
 
-def prepare(ver):
+def prepare(ver, *, announce=True):
     if not re.fullmatch(VERSION, ver):
         raise SystemExit("Expected a version such as 1.5.1")
     heads = local_heads()
@@ -284,7 +285,7 @@ def prepare(ver):
         LOCK.write_text("".join(f'{name} = "{sha}"\n' for name, sha in heads.items()),
                         encoding="ascii", newline="\n")
         check()
-        release_changes()
+        files = release_changes()
     except BaseException:
         for path, content in original.items():
             if content is None:
@@ -292,7 +293,52 @@ def prepare(ver):
             else:
                 path.write_bytes(content)
         raise
-    print(f"Prepared v{ver}. Review Cargo.toml, Cargo.lock and {LOCK.relative_to(ROOT)} before preview --push.")
+    if announce:
+        print(f"Prepared v{ver}. Review Cargo.toml, Cargo.lock and {LOCK.relative_to(ROOT)} before preview --push.")
+    return files
+
+
+def release(ver):
+    """Prepare once and trigger Actions through an ordinary main push."""
+    if not re.fullmatch(VERSION, ver):
+        raise SystemExit("Expected a stable version such as 1.5.1")
+    if git("branch", "--show-current") != "main":
+        raise SystemExit("Release requires main")
+    remote = git("ls-remote", "origin", "refs/heads/main", f"refs/tags/v{ver}")
+    refs = {ref: sha for sha, ref in (line.split() for line in remote.splitlines())}
+    if f"refs/tags/v{ver}" in refs:
+        raise SystemExit(f"Tag v{ver} already exists")
+    message = f"Release candidate v{ver}"
+    head = git("rev-parse", "HEAD")
+    marked = git("log", "-1", "--format=%B") == message
+    # Recover a failed push without creating another candidate commit.
+    base = git("rev-parse", "HEAD^") if marked else head
+    if refs.get("refs/heads/main") not in (head, base):
+        raise SystemExit("Sync main first. Release only pushes the generated release commit.")
+    if marked:
+        if version() != ver or git("status", "--porcelain"):
+            raise SystemExit("Review the existing candidate commit first")
+        check()
+        if refs["refs/heads/main"] == head:
+            print("Candidate already pushed. Check Actions or re-run the failed jobs.")
+            return
+    else:
+        files = prepare(ver, announce=False)
+        if git("rev-parse", "HEAD") != head:
+            raise SystemExit("HEAD changed during preparation")
+        subprocess.run(["git", "commit", "--allow-empty", "--only", "-m", message, "--", *files],
+                       cwd=ROOT, check=True)
+    if git("log", "-1", "--format=%B") != message or version() != ver:
+        raise SystemExit("Release marker or version changed during commit. Review HEAD before pushing.")
+    push_main()
+    print(f"Candidate v{ver} pushed. Follow Actions, then edit the draft under Releases.")
+
+
+def push_main():
+    if git("status", "--porcelain"):
+        raise SystemExit("Worktree changed while preparing the preview")
+    subprocess.run(["git", "push", "--no-follow-tags", "origin", "HEAD:refs/heads/main"],
+                   cwd=ROOT, check=True)
 
 
 def push_preview():
@@ -306,7 +352,4 @@ def push_preview():
     if files:
         subprocess.run(["git", "commit", "--only", "-m", f"Prepare v{version()}", "--", *files],
                        cwd=ROOT, check=True)
-    if git("status", "--porcelain"):
-        raise SystemExit("Worktree changed while preparing the preview")
-    subprocess.run(["git", "push", "--no-follow-tags", "origin", "HEAD:refs/heads/main"],
-                   cwd=ROOT, check=True)
+    push_main()

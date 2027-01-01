@@ -1,6 +1,7 @@
 //! Manage the automatic bidding thread and wake it on chain head changes.
 
-use super::DiamondBidder;
+use super::{mint_action, DiamondBidder};
+use base::types::TxProtocol;
 use node::{HeadSubscription, HeadWait};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
@@ -8,7 +9,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use sys::{errc, Rerr, Ret};
-use txpool::StoreOutcome;
+use txpool::{PoolRejection, StoreOutcome};
 
 const BID_INTERVAL: Duration = Duration::from_millis(77);
 const BID_WARMUP: Duration = Duration::from_secs(15);
@@ -16,6 +17,14 @@ const BID_WARMUP: Duration = Duration::from_secs(15);
 impl DiamondBidder {
     pub fn start(
         self: &Arc<Self>,
+        on_failure: impl FnOnce(sys::Error) + Send + 'static,
+    ) -> Ret<DiamondAutoBidder> {
+        self.start_with_display(true, on_failure)
+    }
+
+    pub fn start_with_display(
+        self: &Arc<Self>,
+        display: bool,
         on_failure: impl FnOnce(sys::Error) + Send + 'static,
     ) -> Ret<DiamondAutoBidder> {
         let changes = self.node.transactions.maintained_heads();
@@ -35,13 +44,15 @@ impl DiamondBidder {
                 let _running = std::mem::DropGuard::new(&bidder.auto_running, |running| {
                     running.store(false, Ordering::Release);
                 });
-                let result = catch_unwind(AssertUnwindSafe(|| bidder.run_auto(&listener, epoch)))
-                    .unwrap_or_else(|_| {
-                        Err(errc(
-                            "miner_bid_worker",
-                            "automatic diamond bidding panicked",
-                        ))
-                    });
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    bidder.run_auto(&listener, epoch, display)
+                }))
+                .unwrap_or_else(|_| {
+                    Err(errc(
+                        "miner_bid_worker",
+                        "automatic diamond bidding panicked",
+                    ))
+                });
                 if let Err(error) = &result {
                     on_failure(error.clone());
                 }
@@ -57,7 +68,7 @@ impl DiamondBidder {
         })
     }
 
-    fn run_auto(&self, heads: &HeadSubscription, mut epoch: u64) -> Rerr {
+    fn run_auto(&self, heads: &HeadSubscription, mut epoch: u64, display: bool) -> Rerr {
         let started = Instant::now();
         loop {
             let remaining = BID_WARMUP.saturating_sub(started.elapsed());
@@ -77,14 +88,38 @@ impl DiamondBidder {
                 HeadWait::Timeout => {}
             }
             let delay = match self.step() {
-                Ok(Some(receipt))
-                    if matches!(receipt.submission.stored, StoreOutcome::NotStored(_)) =>
-                {
+                Ok(Some(receipt)) => match receipt.submission.stored {
+                    StoreOutcome::Stored | StoreOutcome::Replaced => {
+                        if display {
+                            if let Some(mint) = mint_action(&receipt.tx) {
+                                sys::display::line(&format!(
+                                    "[DiamondBid] {}({}) raise fee to {}",
+                                    mint.d.diamond.to_readable(),
+                                    mint.d.number.uint(),
+                                    receipt.tx.tx().fee().to_fin_string()
+                                ));
+                            }
+                        }
+                        BID_INTERVAL
+                    }
+                    StoreOutcome::Duplicate => BID_INTERVAL,
+                    StoreOutcome::NotStored(reason) => {
+                        let reason = match reason {
+                            PoolRejection::Capacity => "pool full",
+                            PoolRejection::UnderpricedReplacement => "replacement fee too low",
+                        };
+                        sys::display::warning(format_args!(
+                            "[DiamondBid] Bid not stored: {reason}"
+                        ));
+                        Duration::from_secs(1)
+                    }
+                },
+                Ok(None) => BID_INTERVAL,
+                Err(error) if runtime_error(&error) => return Err(error),
+                Err(error) => {
+                    sys::display::warning(format_args!("[DiamondBid] {error}"));
                     Duration::from_secs(1)
                 }
-                Ok(_) => BID_INTERVAL,
-                Err(error) if runtime_error(&error) => return Err(error),
-                Err(_) => Duration::from_secs(1),
             };
             match heads.wait_after(epoch, delay) {
                 HeadWait::Closed => return Ok(()),

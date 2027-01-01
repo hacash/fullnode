@@ -1,5 +1,7 @@
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use sys::display::{flush, write, Message};
+use sys::ToHex;
 
 use mainnet::{HacashChain, HacashEngine, HacashNode};
 use node::transactions::NodeTransactions;
@@ -81,7 +83,7 @@ fn display_block<E: HacashEngine>(
     let miner = if show_miner_name {
         match block.block().txs.first().map(|tx| tx.tx()) {
             Some(base::types::Transaction::Prelude(coinbase)) => format!(
-                " miner={} {}",
+                "\n[Miner] {} {}",
                 coinbase.address.to_readable(),
                 sys::left_readable_string(coinbase.message.as_ref()),
             ),
@@ -91,20 +93,33 @@ fn display_block<E: HacashEngine>(
         String::new()
     };
     let mut message = Message::default();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
     write!(
         message,
-        "block {height} {:?} txs={txs}{miner}",
-        block.hash()
+        "{}{miner}",
+        block_line(height, block.hash().as_array(), txs, now)
     );
     if height.is_multiple_of(15) {
         let pool = transactions.pool();
         if let (Ok(normal), Ok(diamond)) =
             (pool.count(mainnet::NORMAL), pool.count(mainnet::HACD_MINT))
         {
-            write!(message, "\ntxpool normal={normal} diamond={diamond}");
+            write!(message, "\n[TxPool] normal={normal} | diamond={diamond}");
         }
     }
     flush!(message);
+}
+
+fn block_line(height: u64, hash: &[u8; 32], txs: u32, now: u64) -> String {
+    let (h, m, s) = (now / 3600 % 24, now / 60 % 60, now % 60);
+    format!(
+        "[Block] {height} ...{}...{} | txs={txs} | {h:02}:{m:02}:{s:02} UTC",
+        hash[4..12].to_hex(),
+        hash[30..].to_hex()
+    )
 }
 
 pub(crate) use sys::display::line as status_line;
@@ -155,6 +170,20 @@ pub(crate) fn recovery(enabled: bool) -> impl Fn(chain::RecoveryProgress) {
         progress.update(
             height == target,
             format_args!("[{label}] height={height}/{target} ({percent:.2}%) start={start}"),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_summary_shows_hash_and_utc_time() {
+        let hash = std::array::from_fn(|i| i as u8);
+        assert_eq!(
+            block_line(15, &hash, 3, 86400 + 3723),
+            "[Block] 15 ...0405060708090a0b...1e1f | txs=3 | 01:02:03 UTC"
         );
     }
 }

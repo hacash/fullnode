@@ -19,7 +19,9 @@ impl FullnodeConfig {
         mainnet::Chain::rebuild_receipts(
             store.as_ref(),
             mainnet::STATE_DB_VERSION,
-            || mainnet::Mainnet,
+            || mainnet::Mainnet {
+                diamond_form: self.chain.diamond_form,
+            },
             stopping,
             display::recovery(self.display.enable),
         )
@@ -46,7 +48,7 @@ impl FullnodeConfig {
             Some(host) => Ok(host),
             None => {
                 if display_enabled {
-                    status_line("ready=false phase=stopped");
+                    status_line("[Node] Stopped");
                 }
                 if let Some(reason) = handle.reason() {
                     reason.result()?;

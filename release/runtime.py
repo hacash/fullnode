@@ -62,6 +62,10 @@ def verify_program(path, name, version, label):
 
 def run(label, version):
     exe = ".exe" if os.name == "nt" else ""
+    for prefix in ("hacash", "hascan", "poworker", "diaworker"):
+        for suffix in (".config.ini", ".config.ini.example"):
+            if not Path(prefix + suffix).read_bytes():
+                raise SystemExit(f"Empty configuration: {prefix}{suffix}")
     for name in programs(label):
         path = Path.cwd() / (name + exe)
         check_links(path)
@@ -69,11 +73,15 @@ def run(label, version):
             import macos
             macos.check_binary(path, label)
         verify_program(path, name, version, label)
+        worker = name.removesuffix("_opencl")
+        if worker in ("poworker", "diaworker"):
+            for suffix in (".config.ini", ".config.ini.example"):
+                subprocess.run([path, "--check-config", "--config", worker + suffix], check=True, timeout=20)
         if name in ("fullnode", "fullnode_redb", "hascan"):
             verify_node(path, label)
     if label == "linux-x64":
         # The clean Linux image has no OpenCL ICD. Only GPU mode should require one.
-        Path("gpu.ini").write_text("[gpu]\nuse_opencl = true\n")
+        Path("gpu.ini").write_text("[gpu]\nenable = true\n")
         for name in ("poworker_opencl", "diaworker_opencl"):
             result = subprocess.run([Path.cwd() / name, "--config", "gpu.ini"], timeout=20,
                                     text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -91,13 +99,20 @@ def verify_node(node, label):
     if "sync = false" not in effective.split("[runtime]")[0].splitlines():
         raise SystemExit("Expected asynchronous database writes")
     # Only talk to loopback. Leave the packaged defaults untouched on disk.
+    # Templates may omit keys, so insert sanitized values when a line is absent.
     config = Path("hascan.config.ini" if node.stem == "hascan" else "hacash.config.ini").read_text()
     config = re.sub(r"(?m)^boot_nodes = .*", 'boot_nodes = ""', config)
+    if "\nlisten_ip" not in config:
+        config = config.replace("[p2p]\n", "[p2p]\nlisten_ip = 127.0.0.1\n", 1)
     config = config.replace("listen_ip = 0.0.0.0", "listen_ip = 127.0.0.1")
-    config = config.replace("find_nodes = true", "find_nodes = false")
+    if "\ndisable_discovery" not in config:
+        config = config.replace("[p2p]\n", "[p2p]\ndisable_discovery = true\n", 1)
+    config = config.replace("disable_discovery = false", "disable_discovery = true")
     start_node(node, config, backend, root)
     other = "leveldb" if backend == "redb" else "redb"
     explicit = config.replace("backend = auto", f"backend = {other}")
+    if "\nbackend" not in explicit:
+        explicit = config.replace("[database]\n", f"[database]\nbackend = {other}\n", 1)
     if dual_backend(label, node.stem):
         # Create the non-default format explicitly, then reopen it using auto.
         alternate = Path(node.stem + "_alternate")

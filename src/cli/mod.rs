@@ -1,4 +1,4 @@
-//! CLI dispatch. Configuration checks and printing stop before opening storage.
+//! CLI dispatch. Configuration inspection never opens a writable store.
 
 #[cfg(feature = "mining")]
 mod mining;
@@ -39,20 +39,12 @@ fn version(name: &str, backend: &str) -> String {
 
 fn usage(name: &str) -> String {
     format!("Usage: {name} [--config PATH | PATH] [--data-dir PATH] [--memory]\n\
+       {name} [--config PATH | PATH] [--data-dir PATH] --rewind-to HEIGHT (offline, discards newer blocks)\n\
        {name} [--config PATH | PATH] [--data-dir PATH] --check-config\n\
        {name} [--config PATH | PATH] [--data-dir PATH] --print-config\n\n\
   -h, --help       Show help\n\
   -V, --version    Show version\n\n\
 Configuration checks cover storage, chain, transaction pool, P2P, API and mining settings. Run restores the mainnet Chain and starts the Node, P2P service and configured mining services.")
-}
-
-/// Defaults applied before explicit INI settings and collection overrides.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ReceiptDefaults {
-    /// Collection disabled, with the standard feature subset preselected.
-    Standard,
-    /// Collection enabled with every registered feature selected.
-    All,
 }
 
 struct IniPresentation {
@@ -96,8 +88,7 @@ fn configure<T>(
     args: &Args,
     default_file: &str,
     default_backend: Backend,
-    receipt_defaults: ReceiptDefaults,
-    parse: impl FnOnce(&mut Ini<'_>, bool) -> Ret<T>,
+    parse: impl FnOnce(&mut Ini<'_>, bool, &engine::receipts::Features) -> Ret<T>,
 ) -> Ret<(FullnodeConfig, Config, T, IniPresentation)> {
     let names = ConfigNames {
         file: Path::new(default_file),
@@ -107,9 +98,9 @@ fn configure<T>(
     };
     let (source, ((mut settings, presentation), extra)) =
         Config::load_with(args, names, |ini, warnings| {
-            let settings = parse_settings(ini, warnings, receipt_defaults)?;
-            let extra = parse(ini, args.memory)?;
-            Ok((settings, extra))
+            let (settings, presentation) = parse_settings(ini, warnings)?;
+            let extra = parse(ini, args.memory, &presentation.receipt_config.features)?;
+            Ok(((settings, presentation), extra))
         })?;
     settings.runtime = source.runtime;
     settings.storage = storage_plan(
@@ -120,13 +111,73 @@ fn configure<T>(
             .receipt_enable
             .then(|| presentation.receipt_config.clone()),
     )?;
-    let host = FullnodeConfig::validate(settings, args.mode == Mode::Run).map_err(|mut error| {
+    let host = FullnodeConfig::new(settings).map_err(|mut error| {
         if error.is("database_data_dir_required") {
-            error.msg.push_str(". Set --data-dir PATH, HACASH_DATA_DIR, or [database].data_dir, or use --memory.");
+            error.msg.push_str(
+                ". Set --data-dir PATH, HACASH_DATA_DIR, or [database].data_dir, or use --memory.",
+            );
         }
+        error.msg = format!("{}: {}", source.source().display(), error.msg);
         error
     })?;
     Ok((host, source, extra, presentation))
+}
+
+#[cfg(any(feature = "leveldb", feature = "redb"))]
+fn check_existing_state(host: &FullnodeConfig) -> sys::Rerr {
+    use base::state::StateRead;
+    let StoragePlan::Persistent {
+        data_dir, backend, ..
+    } = &host.storage
+    else {
+        return Ok(());
+    };
+    let Some(existing) = db::Database::existing_backend(data_dir)? else {
+        return Ok(());
+    };
+    if existing != *backend {
+        return Err(sys::errf!(
+            "archive backend {} conflicts with {}",
+            existing.as_str(),
+            backend.as_str()
+        ));
+    }
+    let mainnet = mainnet::Mainnet {
+        diamond_form: host.chain.diamond_form,
+    };
+    let check = db::with_existing_state(
+        data_dir,
+        mainnet::STATE_DB_VERSION,
+        mainnet::params::address_policy().context(),
+        |state| {
+            let validation = || -> sys::Rerr {
+                state.verify_identity(
+                    mainnet::params::MAINNET_CHAIN_ID,
+                    mainnet::params::GENESIS_HASH.into(),
+                )?;
+                mainnet.validate_diamond_form(
+                    state.get(base::corestate::DIAMOND_FORM_KEY)?.as_deref(),
+                )?;
+                if host
+                    .chain
+                    .options
+                    .height_max
+                    .is_some_and(|max| max < state.checkpoint().height())
+                {
+                    return Err(sys::errf!("[chain].height_max is below the stored checkpoint. Use --rewind-to HEIGHT offline to discard newer blocks."));
+                }
+                Ok(())
+            };
+            Ok(validation())
+        },
+    );
+    match check {
+        Ok(validation) => validation,
+        Err(e) => {
+            eprintln!("warning: existing state not verified: {e}");
+            Ok(())
+        }
+    }
 }
 
 /// Parse command-line arguments, load settings and assemble the host for run mode.
@@ -134,28 +185,7 @@ pub fn launch<T>(
     name: &'static str,
     default_file: &'static str,
     default_backend: Backend,
-    parse: impl FnOnce(&mut sys::ini::Ini<'_>, bool) -> Ret<T>,
-    print: impl FnOnce(&T),
-    assemble: impl FnOnce(FullnodeConfig, T) -> Ret<Fullnode>,
-) -> ExitCode {
-    launch_with_receipt_defaults(
-        name,
-        default_file,
-        default_backend,
-        ReceiptDefaults::Standard,
-        parse,
-        print,
-        assemble,
-    )
-}
-
-/// Launch a host with its own defaults for omitted receipt settings.
-pub fn launch_with_receipt_defaults<T>(
-    name: &'static str,
-    default_file: &'static str,
-    default_backend: Backend,
-    receipt_defaults: ReceiptDefaults,
-    parse: impl FnOnce(&mut sys::ini::Ini<'_>, bool) -> Ret<T>,
+    parse: impl FnOnce(&mut sys::ini::Ini<'_>, bool, &engine::receipts::Features) -> Ret<T>,
     print: impl FnOnce(&T),
     assemble: impl FnOnce(FullnodeConfig, T) -> Ret<Fullnode>,
 ) -> ExitCode {
@@ -170,13 +200,32 @@ pub fn launch_with_receipt_defaults<T>(
             ExitCode::FAILURE
         });
     }
-    let args = match Args::parse(std::env::args_os().skip(1)) {
+    let mut rewind = None;
+    let args = match Args::parse_with(std::env::args_os().skip(1), |arg, values| {
+        if arg != "--rewind-to" {
+            return Ok(false);
+        }
+        if rewind.is_some() {
+            return Err(app::cli::ParseError::new("repeated --rewind-to"));
+        }
+        rewind = Some(
+            values
+                .next()
+                .and_then(|v| v.to_str()?.parse::<u64>().ok())
+                .ok_or_else(|| app::cli::ParseError::new("--rewind-to requires a height"))?,
+        );
+        Ok(true)
+    }) {
         Ok(args) => args,
         Err(error) => {
             eprintln!("{name}: {error} (see --help)");
             return ExitCode::from(2);
         }
     };
+    if rewind.is_some() && (args.mode != Mode::Run || args.memory) {
+        eprintln!("--rewind-to requires a separate command and persistent storage");
+        return ExitCode::from(2);
+    }
     match args.mode {
         Mode::Help => {
             println!("{}", usage(name));
@@ -193,19 +242,49 @@ pub fn launch_with_receipt_defaults<T>(
         _ => {}
     }
     let result = (|| -> sys::Rerr {
-        let (host, source, extra, presentation) = configure(
-            &args,
-            default_file,
-            default_backend,
-            receipt_defaults,
-            parse,
-        )?;
+        let (host, source, extra, presentation) =
+            configure(&args, default_file, default_backend, parse)?;
         for warning in source.warnings() {
             eprintln!("warning: {warning}");
         }
+        if let Some(target) = rewind {
+            #[cfg(any(feature = "leveldb", feature = "redb"))]
+            {
+                let root = host
+                    .storage
+                    .data_dir()
+                    .ok_or_else(|| sys::errf!("persistent storage required"))?;
+                if db::Database::existing_backend(root)?.is_none() {
+                    return Err(sys::errf!(
+                        "no existing block archive in {}",
+                        root.display()
+                    ));
+                }
+                let store = host.storage.open()?;
+                let mut options = host.chain.options;
+                options.height_max = None;
+                options.rewind_to = Some(target);
+                mainnet::boot_chain_with_options(
+                    store.as_ref(),
+                    host.chain.unstable_block,
+                    || false,
+                    options,
+                    host.chain.diamond_form,
+                    crate::display::recovery(true),
+                )?;
+                println!("Local chain rewound to {target}. External indexes may need rebuilding.");
+                return Ok(());
+            }
+            #[cfg(not(any(feature = "leveldb", feature = "redb")))]
+            return Err(sys::errf!(
+                "cannot rewind to {target} without persistent storage"
+            ));
+        }
         match args.mode {
             Mode::Check => {
-                println!("Configuration valid for supported settings. Other values are unchecked. Storage: {}", host.storage.name());
+                #[cfg(any(feature = "leveldb", feature = "redb"))]
+                check_existing_state(&host)?;
+                println!("Configuration valid. Storage: {}", host.storage.name());
                 Ok(())
             }
             Mode::Print => {
@@ -216,6 +295,23 @@ pub fn launch_with_receipt_defaults<T>(
             Mode::Run => {
                 if host.display.enable {
                     sys::display::line(&version(name, host.storage.name()));
+                }
+                if host.display.enable && presentation.receipt_enable {
+                    let receipt = &presentation.receipt_config;
+                    let mut names = vec![];
+                    for &(section, flags) in settings::COLLECTIONS {
+                        for &(key, group) in flags {
+                            if receipt.features.any(group) {
+                                let prefix = section.strip_prefix("receipt.collect.").unwrap_or("");
+                                names.push(if prefix.is_empty() {
+                                    key.to_owned()
+                                } else {
+                                    format!("{prefix}.{key}")
+                                });
+                            }
+                        }
+                    }
+                    sys::display::line(&format!("Receipts [{}] open_height={} keep_blocks={} (collection changes do not backfill history)", names.join(", "), receipt.open_height, receipt.keep_blocks));
                 }
                 drop(source);
                 drop(presentation);
@@ -231,7 +327,7 @@ pub fn launch_with_receipt_defaults<T>(
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{name}: {error}");
+            sys::notice!("{name}: {error}");
             ExitCode::FAILURE
         }
     }
@@ -242,14 +338,13 @@ pub mod test_support {
     use super::*;
 
     pub fn parse_receipt(ini: &mut Ini<'_>) -> Ret<(bool, ReceiptConfig)> {
-        settings::parse_receipt(ini, ReceiptDefaults::Standard)
+        settings::parse_receipt(ini)
     }
 
     pub fn parse_settings(
         ini: &mut Ini<'_>,
         warnings: &mut Vec<String>,
     ) -> Ret<crate::FullnodeSettings> {
-        super::parse_settings(ini, warnings, ReceiptDefaults::Standard)
-            .map(|(settings, _)| settings)
+        super::parse_settings(ini, warnings).map(|(settings, _)| settings)
     }
 }

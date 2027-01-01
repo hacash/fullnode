@@ -64,28 +64,45 @@ pub async fn run(miner: Miner) -> Result<()> {
     #[cfg(feature = "testsleep")]
     let version = format!("{version} testsleep=true");
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let text = match args.as_slice() {
-        [] => {
-            let path = std::env::current_exe()?.with_file_name(file);
-            if path.try_exists()? {
-                std::fs::read_to_string(path)?
-            } else {
-                String::new()
+    let mut args = args.iter();
+    let mut check = false;
+    let mut path = None;
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--version" | "-V" => {
+                println!("{version}");
+                return Ok(());
             }
+            "--help" | "-h" => {
+                println!("[--config {file}] [--check-config]   [worker] connect, threads, nonce_chunk, notice_wait_secs, pending_dir   [gpu] enable, platform_id, device_ids, work_groups, local_size, unit_size");
+                return Ok(());
+            }
+            "--check-config" if !check => check = true,
+            "--config" | "-c" if path.is_none() => {
+                path = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("missing config path"))?
+                        .as_str(),
+                )
+            }
+            _ => bail!("unexpected option {flag}"),
         }
-        [flag, path] if flag == "--config" || flag == "-c" => std::fs::read_to_string(path)?,
-        [flag] if flag == "--version" || flag == "-V" => {
-            println!("{version}");
-            return Ok(());
-        }
-        [flag] if flag == "--help" => {
-            println!("--config {file}   [default] connect, supervene, nonce_chunk, nonce_max, notice_wait, pending_dir   [gpu] use_opencl, platform_id, device_ids, work_groups, local_size, unit_size");
-            return Ok(());
-        }
-        _ => bail!("expected --config {file}"),
+    }
+    let source = sys::ini::executable_path(path.unwrap_or(file))?;
+    let text = if path.is_none() && !check && !source.try_exists()? {
+        String::new()
+    } else {
+        std::fs::read_to_string(&source)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", source.display()))?
     };
+    let settings = config::Settings::parse(miner, &text)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", source.display()))?;
+    if check {
+        println!("Configuration valid for {name}");
+        return Ok(());
+    }
     sys::display::line(&version);
-    let (worker, devices) = Worker::open(miner, &text).await?;
+    let (worker, devices) = Worker::open(miner, settings).await?;
     let run = async {
         loop {
             if let Err(e) = worker.cycle(&devices).await {
@@ -123,7 +140,8 @@ pub mod test_support {
         miner: Miner,
         text: &str,
     ) -> anyhow::Result<(Option<Duration>, Vec<Option<usize>>)> {
-        let (_worker, devices) = Worker::open(miner, text).await?;
+        let (_worker, devices) =
+            Worker::open(miner, super::config::Settings::parse(miner, text)?).await?;
         #[cfg(feature = "testsleep")]
         let interval = _worker.block_interval;
         #[cfg(not(feature = "testsleep"))]

@@ -11,7 +11,7 @@ fn main() -> ExitCode {
         "fullnode",
         "hacash.config.ini",
         default_backend,
-        |_, _| Ok(()),
+        |_, _, _| Ok(()),
         |_| {},
         |host, ()| {
             let app = fullnode::tokio_host::process(host.runtime_config())?;

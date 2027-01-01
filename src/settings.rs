@@ -43,6 +43,8 @@ impl PoolCapacities {
 pub struct ChainSettings {
     /// Scan the restored mainnet head once before network services start.
     pub supply_audit: bool,
+    /// Maintain the address-to-HACD index. Fixed at state initialization.
+    pub diamond_form: bool,
     pub unstable_block: u64,
     pub options: chain::ChainOptions,
 }
@@ -51,17 +53,26 @@ impl Default for ChainSettings {
     fn default() -> Self {
         Self {
             supply_audit: false,
+            diamond_form: false,
             unstable_block: 4,
             options: Default::default(),
         }
     }
 }
 
-#[derive(Default)]
 pub struct DisplayConfig {
-    /// Enable the block display and host lifecycle status lines.
+    /// Enable routine node, network, block, audit and bidding output. Warnings remain visible.
     pub enable: bool,
     pub show_miner_name: bool,
+}
+
+impl Default for DisplayConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            show_miner_name: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -93,6 +104,11 @@ impl FullnodeSettings {
             minimum_fee_purity: PoolPolicyConfig::default().minimum_fee_purity,
             p2p: hacash_net::Config {
                 user_agent: "hacash/0.1",
+                // Each outstanding range retains decoded blocks and its wire buffer.
+                // Bound both small-block object counts and large-block payloads.
+                sync_window: 5,
+                sync_max_blocks: 2048,
+                sync_max_bytes: 8 * 1024 * 1024,
                 boot_nodes: MAINNET_BOOT_NODES
                     .iter()
                     .map(|node| (*node).to_owned())
@@ -103,7 +119,10 @@ impl FullnodeSettings {
             mining: MiningConfig::default(),
             display: DisplayConfig::default(),
             #[cfg(feature = "http-api")]
-            server: Default::default(),
+            server: crate::ServerConfig {
+                listen_port: 8081,
+                ..Default::default()
+            },
             #[cfg(feature = "http-api")]
             log_delete_auth_hash: None,
         }
