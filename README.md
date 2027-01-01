@@ -126,6 +126,13 @@ Implement `chain::Indexer<mainnet::MainnetChain>` and register its factory with 
 - Add HTTP routes with [Fullnode::with_routes](src/fullnode.rs) or attach a background service with `Fullnode::with_service` before startup.
 - Tune pool capacities and minimum fee purity in `[txpool]`. Use `FullnodeConfig::with_pool_policy` to replace the admission policy.
 
+## Run GitHub Actions
+
+Pushes and pull requests do not start workflows. In [Actions](https://github.com/hacash/fullnode/actions),
+select **CI** to check a branch or **Linux build images** to publish the build
+images, then click **Run workflow**. Run the image workflow on `main` after
+changing the Dockerfile, install.sh or musl.sh in `release/docker/`.
+
 ## Prepare a GitHub release
 
 Start on a clean, published `main` in fullnode. Commit and push the intended
@@ -141,15 +148,23 @@ does not require GitHub CLI. For private siblings, configure the Actions secret
 On Windows use `release.bat release 1.5.1`. The command snapshots the local
 sibling commits automatically, checks that GitHub can serve them, updates
 the workspace version and Cargo.lock, and pushes a `Release candidate v1.5.1`
-commit to main. Reserve this commit subject for releases. The command exits
-after pushing. You can close the terminal.
+commit to main. The command stops after pushing. Start each step separately.
 
-[Actions](https://github.com/hacash/fullnode/actions) runs CI once on the release
-checkout, builds and tests ten packages, then creates a draft with the packages,
-manifest and checksums. Edit the notes in [Releases](https://github.com/hacash/fullnode/releases)
-and click **Publish release** to create the tag and publish.
+1. In [Release candidate](https://github.com/hacash/fullnode/actions/workflows/release.yml),
+   click **Run workflow** on `main`. Optionally enter the full commit SHA in
+   `expected_sha` to ensure the branch has not moved. This runs CI, builds and
+   tests ten packages, and records the run ID and attempt in the job summary.
+2. In [Promote release candidate](https://github.com/hacash/fullnode/actions/workflows/draft.yml),
+   click **Run workflow** on `main`. Choose `draft`, leave `release_id` empty,
+   and enter the successful candidate's `run_id` and `attempt`. This creates
+   or resumes a draft with the packages, manifest and checksums.
+3. Edit the notes in [Releases](https://github.com/hacash/fullnode/releases)
+   and click **Publish release** to create the tag and publish.
+
+With GitHub CLI installed, you can also use `./release.sh preview` for step 1
+and `./release.sh draft RUN_ID.ATTEMPT` for step 2.
 
 If the push failed, repeat the same command. If Actions failed, rerun the failed
 jobs there. For a failed draft upload, rerun **Promote release candidate** to
 resume without rebuilding. An existing draft for a different commit requires
-review. Manual `preview` remains a build-only option and uses GitHub CLI.
+review.

@@ -264,14 +264,16 @@ pub fn launch<T>(
                 let mut options = host.chain.options;
                 options.height_max = None;
                 options.rewind_to = Some(target);
-                mainnet::boot_chain_with_options(
-                    store.as_ref(),
-                    host.chain.unstable_block,
-                    || false,
-                    options,
-                    host.chain.diamond_form,
-                    crate::display::recovery(true),
-                )?;
+                crate::display::with_recovery(true, |notify| {
+                    mainnet::boot_chain_with_options(
+                        store.as_ref(),
+                        host.chain.unstable_block,
+                        || false,
+                        options,
+                        host.chain.diamond_form,
+                        notify,
+                    )
+                })?;
                 println!("Local chain rewound to {target}. External indexes may need rebuilding.");
                 return Ok(());
             }

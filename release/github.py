@@ -6,7 +6,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import time
 
 import candidate
 import repos
@@ -25,38 +24,10 @@ def pages(path):
     return [item for page in api(path, "--paginate", "--slurp") for item in page]
 
 
-def latest(sha, workflow="release", event=None):
-    query = f"actions/workflows/{workflow}.yml/runs?branch=main&head_sha={sha}"
-    if event:
-        query += f"&event={event}"
+def latest(sha):
+    query = f"actions/workflows/release.yml/runs?branch=main&head_sha={sha}"
     runs = api(query + "&per_page=10")["workflow_runs"]
     return next((r for r in runs if r["conclusion"] != "skipped"), None)
-
-
-def require_ci():
-    # Manual previews normally reuse the independent CI run. Release pushes
-    # run CI in plan itself, so their standalone CI workflow has no check job.
-    deadline = time.monotonic() + 35 * 60
-    missing = 0
-    while time.monotonic() < deadline:
-        ci = latest(os.environ["GITHUB_SHA"], "ci", "push")
-        if ci and (ci.get("head_commit") or {}).get("message", "").startswith("Release candidate v"):
-            ci = None
-        if ci:
-            missing = 0
-            if ci["conclusion"] == "success":
-                print("Using successful CI", ci["html_url"])
-                return
-            if ci["status"] == "completed":
-                raise SystemExit(f"CI {ci['conclusion']}: {ci['html_url']}. Fix or rerun CI first.")
-        elif os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
-            missing += 1
-            if missing >= 4:
-                os.environ.pop("GH_TOKEN", None)
-                repos.ci()
-                return
-        time.sleep(10)
-    raise SystemExit("Timed out waiting for push CI. Retry the candidate after CI succeeds.")
 
 
 def preview(push, force):
@@ -211,14 +182,14 @@ def dispatch(operation, key):
 
 
 def approved():
+    if os.getenv("GITHUB_EVENT_NAME") != "workflow_dispatch":
+        raise SystemExit("Draft and publish require a manual workflow dispatch")
     run = select(os.environ["CANDIDATE_RUN"] + "." + os.environ["CANDIDATE_ATTEMPT"])
     if (os.environ["GITHUB_REF"] != "refs/heads/main" or run["conclusion"] != "success"
             or run["repository"]["full_name"] != os.environ["GITHUB_REPOSITORY"]):
         raise SystemExit("Only a successful main candidate can be promoted")
     subprocess.run(["git", "merge-base", "--is-ancestor", run["head_sha"], "HEAD"], cwd=repos.ROOT, check=True)
-    if os.getenv("GITHUB_EVENT_NAME") == "workflow_run" and (
-            run["event"] != "push" or os.environ["OPERATION"] != "draft"):
-        raise SystemExit("Automatic promotion only creates drafts from release pushes")
+    # Previously built push candidates can still be selected manually.
     if run["event"] == "push":
         message = repos.git("log", "-1", "--format=%B", run["head_sha"])
         if not re.fullmatch("Release candidate v" + repos.VERSION, message):
@@ -337,7 +308,5 @@ if __name__ == "__main__":
         promote()
     elif sys.argv[1:] == ["artifacts"]:
         print(",".join(accepted_ids()))
-    elif sys.argv[1:] == ["ci"]:
-        require_ci()
     else:
-        raise SystemExit("Expected select, promote or ci")
+        raise SystemExit("Expected select, promote or artifacts")

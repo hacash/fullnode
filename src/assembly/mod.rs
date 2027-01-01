@@ -16,15 +16,17 @@ impl FullnodeConfig {
     /// Rebuild stable receipts offline from the canonical block archive.
     pub fn rebuild_receipts(&self, stopping: impl Fn() -> bool + Sync) -> sys::Rerr {
         let store = self.storage.open()?;
-        mainnet::Chain::rebuild_receipts(
-            store.as_ref(),
-            mainnet::STATE_DB_VERSION,
-            || mainnet::Mainnet {
-                diamond_form: self.chain.diamond_form,
-            },
-            stopping,
-            display::recovery(self.display.enable),
-        )
+        display::with_recovery(self.display.enable, |notify| {
+            mainnet::Chain::rebuild_receipts(
+                store.as_ref(),
+                mainnet::STATE_DB_VERSION,
+                || mainnet::Mainnet {
+                    diamond_form: self.chain.diamond_form,
+                },
+                stopping,
+                notify,
+            )
+        })
     }
 
     pub fn runtime_config(&self) -> &crate::RuntimeConfig {

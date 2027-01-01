@@ -124,7 +124,10 @@ fn block_line(height: u64, hash: &[u8; 32], txs: u32, now: u64) -> String {
 
 pub(crate) use sys::display::line as status_line;
 
-pub(crate) fn recovery(enabled: bool) -> impl Fn(chain::RecoveryProgress) {
+pub(crate) fn with_recovery<T>(
+    enabled: bool,
+    boot: impl FnOnce(&dyn Fn(chain::RecoveryProgress)) -> sys::Ret<T>,
+) -> sys::Ret<T> {
     use chain::RecoveryPhase::*;
     use std::{
         cell::Cell,
@@ -132,7 +135,9 @@ pub(crate) fn recovery(enabled: bool) -> impl Fn(chain::RecoveryProgress) {
     };
     let progress = sys::display::Progress::default();
     let last = Cell::new(None::<Instant>);
-    move |event| {
+    // Keep every completed height, even when the terminal refresh is throttled.
+    let latest = Cell::new(None);
+    let result = boot(&|event| {
         if !enabled {
             return;
         }
@@ -142,41 +147,106 @@ pub(crate) fn recovery(enabled: bool) -> impl Fn(chain::RecoveryProgress) {
             height,
             target,
         } = event;
-        let label = match phase {
-            Rewind => {
-                status_line(&format!(
-                    "[Chain] Rewinding canonical history from {start} to {target}"
-                ));
-                return;
-            }
-            Rebuild => "Rebuild",
-            Replay => "Replay",
-            Receipts => "Receipts",
-        };
-        if height != start
-            && height != target
-            && last
-                .get()
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+        if phase == Rewind {
+            status_line(&format!(
+                "[Chain] Rewinding canonical history from {start} to {target}"
+            ));
+            return;
+        }
+        latest.set(Some(event));
+        if phase == Rebuild && height == start {
+            status_line(&format!(
+                "[Database] Rebuilding state from {target} blocks..."
+            ));
+        }
+        // Reaching the target precedes checkpoint validation and the final flush.
+        if height == target
+            || (height != start
+                && last
+                    .get()
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(1)))
         {
             return;
         }
         last.set(Some(Instant::now()));
-        let percent = if target == start {
-            100.0
-        } else {
-            100.0 * height.saturating_sub(start) as f64 / (target - start) as f64
-        };
-        progress.update(
-            height == target,
-            format_args!("[{label}] height={height}/{target} ({percent:.2}%) start={start}"),
-        );
+        progress.update(false, format_args!("{}", recovery_line(event, false)));
+    });
+    if let Some(event) = latest.get() {
+        match &result {
+            Err(error) if error.is(chain::codes::BOOT_CANCELLED) => {
+                progress.update(true, format_args!("{}", recovery_line(event, true)));
+            }
+            Ok(_) if event.height == event.target => {
+                drop(progress);
+                let mut line = recovery_line(event, false);
+                if event.phase == Rebuild {
+                    line.push_str("\n[Database] State rebuild finished.");
+                }
+                status_line(&line);
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
+fn recovery_line(event: chain::RecoveryProgress, stopped: bool) -> String {
+    use chain::RecoveryPhase::*;
+    let chain::RecoveryProgress {
+        phase,
+        start,
+        height,
+        target,
+    } = event;
+    if stopped && height == target {
+        return format!("[{phase:?}] {height}/{target} stopped before finalization.");
+    }
+    let percent = if height == target {
+        100.0
+    } else {
+        (100.0 * height.saturating_sub(start) as f64 / (target - start) as f64).min(99.99)
+    };
+    let suffix = if stopped { " stopped." } else { "" };
+    match phase {
+        Rebuild => format!("[Rebuild] {height}/{target} ({percent:.2}%){suffix}"),
+        Replay | Receipts => {
+            format!("[{phase:?}] height={height}/{target} ({percent:.2}%) start={start}{suffix}")
+        }
+        Rewind => unreachable!("rewind is a one-time notice"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_recovery_uses_the_latest_height() {
+        let mut event = chain::RecoveryProgress {
+            phase: chain::RecoveryPhase::Rebuild,
+            start: 0,
+            height: 813425,
+            target: 813426,
+        };
+        assert_eq!(
+            recovery_line(event, true),
+            "[Rebuild] 813425/813426 (99.99%) stopped."
+        );
+        let last = chain::RecoveryProgress {
+            height: event.target,
+            ..event
+        };
+        assert_eq!(
+            recovery_line(last, true),
+            "[Rebuild] 813426/813426 stopped before finalization."
+        );
+        event.phase = chain::RecoveryPhase::Replay;
+        event.start = 813424;
+        assert_eq!(
+            recovery_line(event, true),
+            "[Replay] height=813425/813426 (50.00%) start=813424 stopped."
+        );
+    }
 
     #[test]
     fn block_summary_shows_hash_and_utc_time() {

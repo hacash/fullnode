@@ -1,19 +1,15 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   check:
-    # The release plan runs this same check on its own resolved checkout.
-    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release candidate v')
     concurrency:
-      group: ci-${{ github.event.pull_request.number || github.ref }}
+      group: ci-${{ github.ref }}
       cancel-in-progress: true
     runs-on: ubuntu-24.04
     timeout-minutes: 30

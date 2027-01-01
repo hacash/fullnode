@@ -299,7 +299,7 @@ def prepare(ver, *, announce=True):
 
 
 def release(ver):
-    """Prepare once and trigger Actions through an ordinary main push."""
+    """Prepare and push a candidate commit for a manual Actions run."""
     if not re.fullmatch(VERSION, ver):
         raise SystemExit("Expected a stable version such as 1.5.1")
     if git("branch", "--show-current") != "main":
@@ -320,7 +320,7 @@ def release(ver):
             raise SystemExit("Review the existing candidate commit first")
         check()
         if refs["refs/heads/main"] == head:
-            print("Candidate already pushed. Check Actions or re-run the failed jobs.")
+            print("Candidate already pushed. Run 'Release candidate' manually on main in GitHub Actions.")
             return
     else:
         files = prepare(ver, announce=False)
@@ -331,7 +331,7 @@ def release(ver):
     if git("log", "-1", "--format=%B") != message or version() != ver:
         raise SystemExit("Release marker or version changed during commit. Review HEAD before pushing.")
     push_main()
-    print(f"Candidate v{ver} pushed. Follow Actions, then edit the draft under Releases.")
+    print(f"Candidate v{ver} pushed. Run 'Release candidate' manually on main in GitHub Actions.")
 
 
 def push_main():

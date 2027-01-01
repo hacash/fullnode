@@ -13,36 +13,7 @@ import github
 import repos
 
 
-@patch.dict(os.environ, GITHUB_SHA="a" * 40, GITHUB_EVENT_NAME="workflow_dispatch")
-@patch("github.time.sleep")
-@patch("github.repos.ci")
-@patch("github.latest")
-class CiTests(unittest.TestCase):
-    def test_release_marker_does_not_reuse_empty_standalone_ci(self, latest, compile_ci, sleep):
-        latest.return_value = dict(conclusion="success", head_commit=dict(message="Release candidate v1.5.1"))
-        github.require_ci()
-        compile_ci.assert_called_once_with()
-
-    def test_wait_for_push(self, latest, compile_ci, sleep):
-        latest.side_effect = [None, dict(status="queued", conclusion=None),
-                              dict(conclusion="success", html_url="CI")]
-        github.require_ci()
-        self.assertEqual(sleep.call_count, 2)
-        compile_ci.assert_not_called()
-
-    def test_failure_stops_release(self, latest, compile_ci, sleep):
-        latest.return_value = dict(status="completed", conclusion="failure", html_url="CI")
-        with self.assertRaisesRegex(SystemExit, "CI failure"):
-            github.require_ci()
-        compile_ci.assert_not_called()
-
-    def test_manual_without_push_ci(self, latest, compile_ci, sleep):
-        latest.return_value = None
-        github.require_ci()
-        compile_ci.assert_called_once_with()
-
-
-@patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_run", GITHUB_REF="refs/heads/main",
+@patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main",
             GITHUB_REPOSITORY="hacash/fullnode", OPERATION="draft",
             CANDIDATE_RUN="123", CANDIDATE_ATTEMPT="2", CANDIDATE_ID="777",
             GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2", GITHUB_SHA="a" * 40)
@@ -50,7 +21,7 @@ class DraftTests(unittest.TestCase):
     def setUp(self):
         repo = dict(full_name="hacash/fullnode")
         self.run_data = dict(id=123, run_attempt=2, path=".github/workflows/release.yml",
-                             event="push", head_branch="main", head_sha="a" * 40,
+                             event="workflow_dispatch", head_branch="main", head_sha="a" * 40,
                              head_repository=repo, repository=repo, status="completed",
                              conclusion="success")
         self.artifact = dict(id=777, name="candidate-123-2", expired=False, digest="sha256:test")
@@ -78,16 +49,35 @@ class DraftTests(unittest.TestCase):
             self.fail(f"Unexpected API call {path} {args}")
         return self.drafts[0]
 
-    def test_automatic_guards(self):
+    def test_preview_only_dispatches_candidate(self):
+        sha = self.run_data["head_sha"]
+        with patch("github.repos.git", side_effect=["", sha]), patch("github.gh") as gh, \
+                patch("github.api", side_effect=[{"sha": sha}, {"workflow_runs": []}]):
+            github.preview(push=False, force=False)
+            gh.assert_called_once_with("workflow", "run", "release.yml", "--ref", "main",
+                                       "-f", f"expected_sha={sha}")
+
+    def test_dispatch_draft_for_exact_attempt(self):
+        self.artifact["expires_at"] = "later"
+        with patch("github.gh") as gh:
+            github.dispatch("draft", "123.2")
+            gh.assert_called_once_with("workflow", "run", "draft.yml", "--ref", "main",
+                                       "-f", "operation=draft", "-f", "run_id=123", "-f", "attempt=2")
+
+    def test_manual_promotion_guards(self):
         github.approved()
         for key, value in [("head_branch", "feature"), ("conclusion", "failure"),
-                           ("event", "workflow_dispatch"), ("run_attempt", 3)]:
+                           ("event", "pull_request"), ("run_attempt", 3)]:
             with self.subTest(key=key), patch.dict(self.run_data, {key: value}), self.assertRaises(SystemExit):
                 github.approved()
-        with patch.dict(os.environ, OPERATION="publish"), self.assertRaises(SystemExit):
+        for operation in ("draft", "publish"):
+            with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_run", OPERATION=operation), \
+                    self.assertRaisesRegex(SystemExit, "manual workflow dispatch"):
+                github.approved()
+        with patch.dict(self.run_data, event="push"):
             github.approved()
-        with patch("repos.git", return_value="ordinary commit"), self.assertRaises(SystemExit):
-            github.approved()
+            with patch("repos.git", return_value="ordinary commit"), self.assertRaises(SystemExit):
+                github.approved()
         self.artifact["expired"] = True
         with self.assertRaises(SystemExit):
             github.approved()

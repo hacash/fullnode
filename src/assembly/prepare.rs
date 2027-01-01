@@ -49,14 +49,16 @@ impl FullnodeConfig {
                 indexer,
             },
             |store, stop| {
-                mainnet::boot_chain_with_options(
-                    store,
-                    chain.unstable_block,
-                    || stop.is_stopping(),
-                    chain.options,
-                    chain.diamond_form,
-                    display::recovery(display.enable),
-                )
+                display::with_recovery(display.enable, |notify| {
+                    mainnet::boot_chain_with_options(
+                        store,
+                        chain.unstable_block,
+                        || stop.is_stopping(),
+                        chain.options,
+                        chain.diamond_form,
+                        notify,
+                    )
+                })
             },
             pool_groups,
             pool_policy,

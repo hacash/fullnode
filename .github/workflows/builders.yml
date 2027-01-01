@@ -1,9 +1,6 @@
 name: Linux build images
 
 on:
-  push:
-    branches: [main]
-    paths: ['release/docker/Dockerfile', 'release/docker/install.sh', 'release/docker/musl.sh']
   workflow_dispatch:
 
 permissions:

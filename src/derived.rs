@@ -100,14 +100,16 @@ impl<E: HacashEngine + Clone> DerivedConfig<E> {
                 indexer: self.indexer,
             },
             |store, stop| {
-                HacashChain::boot_derived(
-                    self.engine,
-                    store,
-                    config.chain.unstable_block,
-                    || stop.is_stopping(),
-                    config.chain.options,
-                    display::recovery(display.enable),
-                )
+                display::with_recovery(display.enable, |notify| {
+                    HacashChain::boot_derived(
+                        self.engine,
+                        store,
+                        config.chain.unstable_block,
+                        || stop.is_stopping(),
+                        config.chain.options,
+                        notify,
+                    )
+                })
             },
             config.pool_groups,
             policy,

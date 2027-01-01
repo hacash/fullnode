@@ -2,8 +2,6 @@ name: Release candidate
 run-name: Preview ${{ github.ref_name }} at ${{ github.sha }}
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       expected_sha:
@@ -22,7 +20,6 @@ concurrency:
 
 jobs:
   plan:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Release candidate v')
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     outputs:
@@ -39,10 +36,6 @@ jobs:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
           [[ "$GITHUB_REF" == refs/heads/main ]]
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            version=$(cd fullnode/release && python3 -B -c 'import build; print(build.version())')
-            [[ "$(git -C fullnode log -1 --format=%B)" == "Release candidate v$version" ]]
-          fi
           [[ -z "$EXPECTED_SHA" || "$EXPECTED_SHA" == "$GITHUB_SHA" ]]
       - name: Resolve all locked sources
         working-directory: fullnode
@@ -63,7 +56,6 @@ jobs:
             echo "$group=$matrix" >> "$GITHUB_OUTPUT"
           done
       - name: Run CI on the release checkout
-        if: github.event_name == 'push'
         working-directory: fullnode
         env:
           RUSTUP_TOOLCHAIN: '1.100.1'
@@ -71,15 +63,6 @@ jobs:
         run: |
           (cd release && python3 -B -c 'import repos; repos.ci()')
           python3 -B -m unittest discover -s release
-      - name: Reuse push CI for a manual preview
-        if: github.event_name == 'workflow_dispatch'
-        working-directory: fullnode
-        env:
-          RUSTUP_TOOLCHAIN: '1.100.1'
-          CMAKE_POLICY_VERSION_MINIMUM: '3.5'
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: python3 -B release/github.py ci
 
   native:
     needs: plan

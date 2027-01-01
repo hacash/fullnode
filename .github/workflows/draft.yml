@@ -1,11 +1,7 @@
 name: Promote release candidate
-run-name: ${{ inputs.operation == 'publish' && 'Publish' || 'Draft' }} from preview ${{ inputs.run_id || github.event.workflow_run.id }} attempt ${{ inputs.attempt || github.event.workflow_run.run_attempt }}
+run-name: ${{ inputs.operation == 'publish' && 'Publish' || 'Draft' }} from preview ${{ inputs.run_id }} attempt ${{ inputs.attempt }}
 
 on:
-  workflow_run:
-    workflows: [Release candidate]
-    branches: [main]
-    types: [completed]
   workflow_dispatch:
     inputs:
       operation:
@@ -33,12 +29,7 @@ permissions:
 
 jobs:
   draft:
-    if: >-
-      github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.event == 'push' &&
-        github.event.workflow_run.head_repository.full_name == github.repository))
+    if: github.ref == 'refs/heads/main'
     concurrency:
       group: release-draft
       cancel-in-progress: false
@@ -48,11 +39,11 @@ jobs:
       actions: read
       contents: write
     env:
-      OPERATION: ${{ inputs.operation || 'draft' }}
+      OPERATION: ${{ inputs.operation }}
       RELEASE_ID: ${{ inputs.release_id }}
       GH_REPO: ${{ github.repository }}
-      CANDIDATE_RUN: ${{ inputs.run_id || github.event.workflow_run.id }}
-      CANDIDATE_ATTEMPT: ${{ inputs.attempt || github.event.workflow_run.run_attempt }}
+      CANDIDATE_RUN: ${{ inputs.run_id }}
+      CANDIDATE_ATTEMPT: ${{ inputs.attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,7 +59,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           github-token: ${{ github.token }}
-          run-id: ${{ inputs.run_id || github.event.workflow_run.id }}
+          run-id: ${{ inputs.run_id }}
           artifact-ids: ${{ steps.source.outputs.id }}
           merge-multiple: true
           path: assets
