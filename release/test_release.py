@@ -10,10 +10,37 @@ from unittest.mock import patch
 import build
 import candidate
 import github
+import local_check
+import main
 import repos
 
 
 class ReleaseGateTests(unittest.TestCase):
+    def test_build_flag_is_opt_in(self):
+        for options in ([], ["--build"]):
+            with self.subTest(options=options), chdir(build.ROOT), patch("repos.release") as release, \
+                    patch("sys.argv", ["release.sh", "release", "1.5.1", *options]):
+                main.main()
+                release.assert_called_once_with("1.5.1", build_local=bool(options))
+
+    def test_default_release_checks_without_packaging(self):
+        with patch("repos.prepare") as prepare, patch("repos.check") as check, \
+                patch("repos.verify_remote") as remote, patch("repos.preflight") as preflight, \
+                patch("local_check.build_and_test") as full, patch("repos.check_rust") as rust:
+            ver = build.version()
+            local_check.run(ver, retry=False, build_local=False)
+            prepare.assert_called_once_with(ver, announce=False)
+            rust.assert_called_once_with()
+            rust.reset_mock()
+            local_check.run(ver, retry=True, build_local=False)
+            check.assert_called()
+            remote.assert_called_once_with(repos.pins())
+            preflight.assert_called_once_with()
+            rust.assert_called_once_with()
+            full.assert_not_called()
+            local_check.run(ver, retry=False, build_local=True)
+            full.assert_called_once_with()
+
     def test_dependency_status_and_published_history(self):
         parent = Path(self.enterContext(TemporaryDirectory()))
         repo = parent / "sdk"
@@ -66,8 +93,8 @@ class ReleaseGateTests(unittest.TestCase):
                     patch("repos.tested_release", side_effect=SystemExit("build failed")) as gate, \
                     patch("repos.subprocess.run") as command, patch("repos.push_main") as push:
                 with self.assertRaisesRegex(SystemExit, "build failed"):
-                    repos.release("1.5.1")
-                gate.assert_called_once_with("1.5.1", "local" if retry else "base", retry=retry)
+                    repos.release("1.5.1", build_local=True)
+                gate.assert_called_once_with("1.5.1", "local" if retry else "base", retry=retry, build_local=True)
                 command.assert_not_called()
                 push.assert_not_called()
 
@@ -249,6 +276,8 @@ class ConfigurationTests(unittest.TestCase):
                         self.assertIn("hascan.server", parsed)
                     for section in parsed.sections():
                         for key, value in parsed.items(section):
-                            if value in ("true", "false"):
+                            if (name, section, key) == ("hascan.config.ini", "database", "small_machine"):
+                                self.assertEqual(value, "false")
+                            elif value in ("true", "false"):
                                 self.assertEqual(value, "true" if name.endswith(".ini") else "false",
                                                  f"{name} [{section}] {key}")

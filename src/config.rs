@@ -4,13 +4,25 @@ use crate::{FullnodeConfig, FullnodeSettings};
 use sys::Ret;
 
 impl FullnodeConfig {
+    /// Effective API listener after applying the configuration and CLI overrides.
+    #[cfg(feature = "http-api")]
+    pub fn server_config(&self) -> crate::ServerConfig {
+        self.server
+    }
+
     /// Validate explicit settings before opening any storage or network resources.
     pub fn new(settings: FullnodeSettings) -> Ret<Self> {
         Self::validate(settings, true)
     }
 
     pub(super) fn validate(settings: FullnodeSettings, require_path: bool) -> Ret<Self> {
-        Self::validate_for(settings, require_path, mainnet::params::mint_params())
+        let mut host = Self::validate_for(settings, require_path, mainnet::params::mint_params())?;
+        if host.small_machine() {
+            // Overlap one download with execution while bounding decoded
+            // object counts and accepting a maximum-size legal block.
+            host.limit_block_batches(2, 512, mainnet::params::MAX_BLOCK_SIZE as u32 + 100)?;
+        }
+        Ok(host)
     }
 
     pub(super) fn validate_for(
@@ -99,6 +111,36 @@ impl FullnodeConfig {
             indexer: None,
             pool_policy: None,
         })
+    }
+
+    /// The persistent storage mode after applying environment overrides.
+    pub fn small_machine(&self) -> bool {
+        matches!(
+            self.storage,
+            crate::StoragePlan::Persistent {
+                small_machine: true,
+                ..
+            }
+        )
+    }
+
+    /// Narrow validated network limits without enlarging a user's smaller
+    /// batch or rejecting a legal block. Embedded indexers can narrow further.
+    pub fn limit_block_batches(&mut self, window: usize, blocks: u32, bytes: u32) -> sys::Rerr {
+        let required = mainnet::params::mint_params().max_block_size + 100;
+        if (bytes as usize) < required {
+            return Err(sys::errf!("batch budget cannot hold a legal mainnet block"));
+        }
+        let mut network = self.p2p.config().clone();
+        network.sync_window = network.sync_window.min(window);
+        network.sync_max_blocks = network.sync_max_blocks.min(blocks);
+        network.sync_max_bytes = network.sync_max_bytes.min(bytes);
+        network.serve_max_blocks = network.serve_max_blocks.min(blocks);
+        network.serve_max_bytes = network.serve_max_bytes.min(bytes);
+        self.p2p = network
+            .validate(self.storage.data_dir())?
+            .with_quiet(!self.display.enable);
+        Ok(())
     }
 
     /// Replace the default local transaction policy. The factory is called

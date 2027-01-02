@@ -151,10 +151,21 @@ does not require GitHub CLI. For private siblings, configure the Actions secret
 On Windows use `release.bat release 1.5.1`. Keep the terminal open until the
 push finishes. Each sibling must have a clean working tree, including staged
 and untracked files, and its HEAD must be reachable from a branch on GitHub
-under `hacash/<repo>`. The command rechecks these conditions after testing.
+under `hacash/<repo>`. The command rechecks these conditions before committing.
 
 The command prepares the version and dependency locks in temporary checkouts.
-It builds the optimized SDK, reports WASM sizes, tests the SDK and
+By default it verifies release inputs and runs `cargo check` on all targets
+in the fullnode workspace. GitHub handles release builds and packaging.
+On Linux, `release.sh release` automatically loads `../../p2-env/env.sh`
+relative to the script when available, unless `PKG_CONFIG_SYSROOT_DIR` is set.
+
+For a full local build and test before pushing, use
+
+```sh
+./release.sh release 1.5.1 --build
+```
+
+This mode builds the optimized SDK, reports WASM sizes, tests the SDK and
 Explorer bridge, runs the release tooling and fullnode workspace tests, and
 packages native tools, workers and Desktop for the host. Linux x64 also builds
 the musl package. Install the [SDK build tools](https://github.com/hacash/sdk#readme),

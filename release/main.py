@@ -29,8 +29,11 @@ def main():
         default="all")
     commands.add_parser("pack", help="Build, verify and package release artifacts without publishing").add_argument(
         "target", nargs="?", choices=targets, default="all")
-    commands.add_parser("release", help="Test locally, then push a version commit for a GitHub draft").add_argument(
-        "version", metavar="X.Y.Z")
+    release = commands.add_parser("release", help="Check locally, then push a version commit for a GitHub draft",
+                                  description="Verify dependencies, run cargo check and push the candidate to main for a GitHub draft.")
+    release.add_argument("version", metavar="X.Y.Z")
+    release.add_argument("--build", action="store_true",
+                         help="Also build, test and package the release locally before pushing")
     commands.add_parser("prepare", help="Pin clean, published dependencies and update Cargo versions").add_argument(
         "version", nargs="?", default=build.version(), metavar="X.Y.Z")
     commands.add_parser("check", help="Check clean sibling checkouts against the release lock")
@@ -58,7 +61,7 @@ def main():
     elif args.command == "pack":
         build.pack(args.target)
     elif args.command == "release":
-        repos.release(args.version)
+        repos.release(args.version, build_local=args.build)
     elif args.command == "prepare":
         repos.prepare(args.version)
     elif args.command == "check":

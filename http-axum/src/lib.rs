@@ -84,17 +84,23 @@ async fn dispatch(
 ) -> Response {
     let (parts, body) = request.into_parts();
     service
-        .dispatch(parts.method, parts.uri, peer, |limit| async move {
-            axum::body::to_bytes(body, limit).await.map_err(|error| {
-                if std::error::Error::source(&error)
-                    .is_some_and(|cause| cause.is::<http_body_util::LengthLimitError>())
-                {
-                    StatusCode::PAYLOAD_TOO_LARGE
-                } else {
-                    StatusCode::BAD_REQUEST
-                }
-            })
-        })
+        .dispatch_with_headers(
+            parts.method,
+            parts.uri,
+            parts.headers,
+            peer,
+            |limit| async move {
+                axum::body::to_bytes(body, limit).await.map_err(|error| {
+                    if std::error::Error::source(&error)
+                        .is_some_and(|cause| cause.is::<http_body_util::LengthLimitError>())
+                    {
+                        StatusCode::PAYLOAD_TOO_LARGE
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    }
+                })
+            },
+        )
         .await
         .map(axum::body::Body::from)
 }

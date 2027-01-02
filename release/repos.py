@@ -256,11 +256,18 @@ def check_inputs():
     formats()
 
 
-def ci(*, workspace_tests=False):
-    features = "leveldb,worker/opencl,worker/cx16rs"
+CHECK_FEATURES = "leveldb,worker/opencl,worker/cx16rs"
+
+
+def check_rust():
     subprocess.run(["cargo", "check", "--workspace", "--locked", "--all-targets", "--features",
-                    features], cwd=ROOT, check=True)
-    tests = ["--workspace", "--features", features] if workspace_tests else ["-p", "runtime-tokio", "--test", "adapter"]
+                    CHECK_FEATURES], cwd=ROOT, check=True)
+
+
+def ci(*, workspace_tests=False):
+    check_rust()
+    tests = (["--workspace", "--features", CHECK_FEATURES] if workspace_tests
+             else ["-p", "runtime-tokio", "--test", "adapter"])
     subprocess.run(["cargo", "test", "--locked", *tests], cwd=ROOT, check=True)
 
 
@@ -317,12 +324,13 @@ def prepare(ver, *, announce=True):
     return files
 
 
-def tested_release(ver, head, *, retry):
+def tested_release(ver, head, *, retry, build_local):
     """Only copy version files back after the exact release sources pass locally."""
     heads = local_heads()
     release_changes()
     original = {p: p.read_bytes() for p in (MANIFEST, CARGO_LOCK, LOCK)}
-    print(f"Testing v{ver} locally before commit and push", flush=True)
+    action = "Checking and building" if build_local else "Checking"
+    print(f"{action} v{ver} locally before commit and push", flush=True)
     with tempfile.TemporaryDirectory() as tmp:
         parent = Path(tmp).resolve()
         for name, sha in {**heads, "fullnode": head}.items():
@@ -334,12 +342,14 @@ def tested_release(ver, head, *, retry):
             (root / path.relative_to(ROOT)).write_bytes(data)
         env = dict(os.environ, CARGO_TARGET_DIR=str(ROOT / "target"))
         env.setdefault("CMAKE_POLICY_VERSION_MINIMUM", "3.5")
-        for directory in ("sdk", "desktop/ui"):
-            tool = ROOT.parent / directory / "node_modules/.bin/esbuild"
-            if tool.is_file():
-                env.setdefault("SDK_MINIFIER", str(tool))
-                break
         command = [sys.executable, "-B", "release/local_check.py", ver]
+        if build_local:
+            command.append("--build")
+            for directory in ("sdk", "desktop/ui"):
+                tool = ROOT.parent / directory / "node_modules/.bin/esbuild"
+                if tool.is_file():
+                    env.setdefault("SDK_MINIFIER", str(tool))
+                    break
         if retry:
             command.append("--retry")
         if subprocess.run(command, cwd=root, env=env).returncode:
@@ -358,7 +368,7 @@ def tested_release(ver, head, *, retry):
         return release_changes()
 
 
-def release(ver):
+def release(ver, *, build_local=False):
     """Push the release marker to start the candidate build on main."""
     if not re.fullmatch(VERSION, ver):
         raise SystemExit("Expected a stable version such as 1.5.1")
@@ -382,7 +392,7 @@ def release(ver):
         if refs["refs/heads/main"] == head:
             print("Candidate already pushed. Check Actions for the build and draft upload.")
             return
-    files = tested_release(ver, head, retry=marked)
+    files = tested_release(ver, head, retry=marked, build_local=build_local)
     if not marked:
         subprocess.run(["git", "commit", "--allow-empty", "--only", "-m", message, "--", *files],
                        cwd=ROOT, check=True)

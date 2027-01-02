@@ -189,6 +189,28 @@ pub fn launch<T>(
     print: impl FnOnce(&T),
     assemble: impl FnOnce(FullnodeConfig, T) -> Ret<Fullnode>,
 ) -> ExitCode {
+    launch_with_policy(
+        name,
+        default_file,
+        default_backend,
+        parse,
+        |_, _| Ok(()),
+        print,
+        assemble,
+    )
+}
+
+/// Apply an embedding application's resource policy after validation and
+/// environment overrides. Printing and running use the same effective limits.
+pub fn launch_with_policy<T>(
+    name: &'static str,
+    default_file: &'static str,
+    default_backend: Backend,
+    parse: impl FnOnce(&mut sys::ini::Ini<'_>, bool, &engine::receipts::Features) -> Ret<T>,
+    policy: impl FnOnce(&mut FullnodeConfig, &mut T) -> sys::Rerr,
+    print: impl FnOnce(&T),
+    assemble: impl FnOnce(FullnodeConfig, T) -> Ret<Fullnode>,
+) -> ExitCode {
     #[cfg(any(feature = "leveldb", feature = "redb"))]
     if name == "fullnode"
         && std::env::args_os()
@@ -242,8 +264,13 @@ pub fn launch<T>(
         _ => {}
     }
     let result = (|| -> sys::Rerr {
-        let (host, source, extra, presentation) =
+        let (mut host, source, mut extra, presentation) =
             configure(&args, default_file, default_backend, parse)?;
+        policy(&mut host, &mut extra)?;
+        #[cfg(all(target_os = "linux", feature = "leveldb"))]
+        if host.small_machine() {
+            db::configure_node_process();
+        }
         for warning in source.warnings() {
             eprintln!("warning: {warning}");
         }

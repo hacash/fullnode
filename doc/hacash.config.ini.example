@@ -5,11 +5,14 @@
 # Use true or false for flags. Duplicate or unknown keys and sections are errors.
 [database]
 data_dir = ./hacash_mainnet_data
-# redb caches up to 128 MiB for state (32 MiB with small_machine)
-# and budgets 32 MiB each for blocks and optional receipts.
-# For LevelDB, small_machine sets max_open_files to 128 and both the block
-# cache and write buffer to 2 MiB per database. This can reduce mapped
-# file memory on Linux but slow random reads across many .ldb files.
+# Without small_machine the standalone node uses the configured P2P
+# settings below. redb allows 128 MiB for state and 32 MiB per archive.
+# small_machine limits mainnet downloads to two batches. Downloads and
+# responses are capped at 512 blocks and one maximum legal block + 100
+# bytes per batch. Stricter values win. Verify with --print-config.
+# In this mode redb uses 8 MiB for state and 2 MiB per archive. LevelDB
+# sets max_open_files to 128 and its cache and write buffer to 2 MiB each.
+# Linux LevelDB executables also use pread in this mode.
 small_machine = false
 # Asynchronous redb writes since the last durable commit may be lost on a crash.
 sync = false
@@ -38,7 +41,7 @@ sync_max_bytes = 8388608
 serve_max_blocks = 10000
 serve_max_bytes = 20971520
 # Mainnet bootstrap peers. To clear the list, replace this line with boot_nodes = "".
-boot_nodes = 182.92.163.225:3337,3.145.123.7:3337,54.219.80.127:3337
+boot_nodes = 182.92.163.225:3337,3.145.123.7:3337,54.219.80.127:3337,194.163.146.166:3337
 node_name =
 # Discovery off also clears the built-in boot list unless boot_nodes is supplied.
 disable_discovery = false

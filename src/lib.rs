@@ -18,7 +18,9 @@ pub mod tokio_host;
 pub use app::App;
 
 pub use app::config::RuntimeConfig;
-pub use cli::launch;
+pub use cli::{launch, launch_with_policy};
+#[cfg(all(target_os = "linux", feature = "leveldb"))]
+pub use db::configure_node_process;
 pub use db::{Backend, StoragePlan};
 pub use mainnet::params::{GENESIS_HASH as MAINNET_GENESIS, MAINNET_CHAIN_ID};
 #[cfg(feature = "mining")]

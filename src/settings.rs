@@ -82,10 +82,11 @@ pub struct MiningConfig {
     pub bid: Option<BidSettings>,
 }
 
-pub(crate) const MAINNET_BOOT_NODES: [&str; 3] = [
+pub(crate) const MAINNET_BOOT_NODES: [&str; 4] = [
     "182.92.163.225:3337",
     "3.145.123.7:3337",
     "54.219.80.127:3337",
+    "194.163.146.166:3337",
 ];
 
 impl FullnodeSettings {

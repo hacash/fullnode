@@ -1,4 +1,5 @@
-"""Build and test the prepared release in a disposable checkout before committing."""
+"""Check release inputs in a disposable checkout and optionally build them."""
+import argparse
 import os
 import subprocess
 import sys
@@ -8,10 +9,7 @@ import desktop
 import repos
 
 
-def run(ver, retry):
-    root = build.ROOT
-    bridge = build.DIST / "bridge"
-    explorer = root.parent / "explorer"
+def run(ver, *, retry, build_local):
     if retry:
         repos.check()
         repos.verify_remote(repos.pins())
@@ -19,6 +17,19 @@ def run(ver, retry):
     else:
         repos.prepare(ver, announce=False)
     inputs = {p: p.read_bytes() for p in (repos.MANIFEST, repos.CARGO_LOCK, repos.LOCK)}
+    if build_local:
+        build_and_test()
+    else:
+        repos.check_rust()
+    repos.check()
+    if build.version() != ver or any(p.read_bytes() != data for p, data in inputs.items()):
+        raise SystemExit("Version or lock files changed during local checks")
+
+
+def build_and_test():
+    root = build.ROOT
+    bridge = build.DIST / "bridge"
+    explorer = root.parent / "explorer"
     # Use the same stable, optimized SDK as the Linux release.
     for key in ("HACASH_PACKAGE", "HACASH_DOCKER", "HACASH_MACOS_TARGET"):
         os.environ.pop(key, None)
@@ -38,13 +49,15 @@ def run(ver, retry):
     if build.LINUX_X64:
         build.pack("musl")
     desktop.pack(local_bridge=bridge)
-    repos.check()
-    if build.version() != ver or any(p.read_bytes() != data for p, data in inputs.items()):
-        raise SystemExit("Version or lock files changed during local tests")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("version")
+    parser.add_argument("--retry", action="store_true")
+    parser.add_argument("--build", action="store_true")
+    args = parser.parse_args()
     try:
-        run(sys.argv[1], "--retry" in sys.argv)
+        run(args.version, retry=args.retry, build_local=args.build)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(str(error))
