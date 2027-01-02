@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "fullnode"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "app",
  "base",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "fullnode-api"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "api-service",
  "base",
@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "http-axum"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "axum",
  "hacash-api",
@@ -1042,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "hvm-api"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "api-service",
  "base",
@@ -1329,7 +1329,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mainnet"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "base",
  "chain",
@@ -1408,7 +1408,7 @@ checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
 name = "miner"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "base",
  "chain",
@@ -2413,7 +2413,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "worker"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "anyhow",
  "base",
@@ -2431,7 +2431,7 @@ dependencies = [
 
 [[package]]
 name = "worker-opencl"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "anyhow",
  "hacash-sys",
